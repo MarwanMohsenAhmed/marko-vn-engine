@@ -1,0 +1,53 @@
+=== GOOGLE FLOW AGENT RUN 1: HOSNY SAMPLE GATE (HARD STOP) ===
+RUN GOAL: Prove Google Flow / Nano Banana 3 real PNG alpha, zero dark-background halo fringe, identity consistency across expression and outfit swaps, baseline alignment, and mobile readability over the Café Night background plate.
+EXACT OUTPUT COUNT: 4 images (generate in exact order 1 to 4; no extra images)
+ATTACH THESE REFERENCE FILES BEFORE SENDING: None
+
+GLOBAL RULES (MANDATORY — APPLY TO EVERY IMAGE IN THIS RUN):
+1. Exact Count & Order: Generate ONLY the exact number of images listed below, in the exact numbered order. Do NOT generate extra variations, bonus images, or skipped outputs.
+2. One Subject Per Character Image: Every character sprite and portrait bust (char_*.png) MUST contain strictly ONE character per image. NO collages, NO expression sheets, NO turnaround grids, NO split panels.
+3. Icon Sheets Format: Asset icon sheets (sheet_*.png) MUST keep their specified 2x2 (4 icons) or 3x2 (6 icons) grid layout with generous empty transparent spacing between isolated items, no overlapping edges, and no drawn grid lines.
+4. Real Alpha Transparency: Every character sprite, PC bust, and icon sheet MUST be output as a transparent PNG with real 8-bit alpha (RGBA) — NO background, NO floor, NO drop shadow, NO white matte, NO baked checkerboard pattern. Background plates (bg_*.png) are opaque 16:9 PNGs.
+5. Exact Canvas Sizes (Do Not Downscale Masters):
+   - Full-body character sprites: Portrait 1024x1536, transparent PNG.
+   - PC Nour portrait busts: Square 512x512, transparent PNG.
+   - Background plates: Landscape 1920x1080, opaque PNG (wide 16:9).
+   - Asset icon sheets: Square 1024x1024, transparent PNG.
+6. Framing & Baseline Lock: All full-body character sprites MUST be centered with feet resting on the bottom-edge baseline (96% height) and the exact top head margin stated in each prompt. Background plates MUST keep the lower third unobstructed for character sprites.
+7. Verbatim Style & Identity Locks: Follow each prompt's prepended Style Lock and Identity Lock verbatim. Do NOT drift facial structure, age, skin tone, hair, build, or gouache-and-ink line weight away from the referenced master.
+8. Strict Negative Constraints: No text, no readable words or signs, no numbers, no labels, no watermark, no logo, no photorealism, no anime chibi proportions.
+9. Reference Binding: Use ONLY the exact reference image specified for each item (either an attached file or the named earlier output in this run). If Reference is "None", generate from text alone.
+
+ORDERED GENERATION LIST:
+
+--- IMAGE 1 of 4 [Source 1.1] ---
+Target Filename: char_hosny_tram_uniform_standing_neutral.png
+Canvas: Portrait `1024x1536`, transparent PNG
+Reference: None (generate from text prompt alone)
+Prompt: Warm hand-painted 2D visual-novel character sprite, soft gouache and ink outlines, cozy Mediterranean night palette (deep teal, warm amber, muted cream), gentle storybook realism, clean readable silhouette for mobile, no photorealism, no anime chibi proportions, no text, no watermark, no logo. Full body standing three-quarter view facing slightly right of the same 64-year-old Egyptian man from Alexandria: warm medium-brown skin, kind tired eyes with soft crow's feet, thick grey moustache, short grey hair at the sides, slightly stooped shoulders, gentle nostalgic smile lines, average height, soft belly, large work-worn hands. He wears a faded navy-blue Raml tram driver uniform jacket with aged brass buttons, a matching peaked tram cap with no badge text, cream collared shirt, dark navy trousers, worn brown leather shoes, holding a small antique brass pocket watch in his right hand. Neutral warm closed-mouth expression, looking slightly toward the viewer. Entire character centered, feet at the bottom edge baseline (96% height), generous empty margin above the head (12% top margin), transparent background PNG with real alpha, no background, no floor, no shadow, no checkerboard pattern, no white matte.
+
+--- IMAGE 2 of 4 [Source 1.2] ---
+Target Filename: char_hosny_tram_uniform_standing_warm.png
+Canvas: Portrait `1024x1536`, transparent PNG
+Reference: Use Output #1 from this run (char_hosny_tram_uniform_standing_neutral.png) — generate Output #1 first and pass that exact image as the reference.
+Production Note: Note: Keeps torso/feet locked and right hand holding pocket watch to avoid baseline drift; only left hand gestures slightly if natural.
+Prompt: Warm hand-painted 2D visual-novel character sprite, soft gouache and ink outlines, cozy Mediterranean night palette (deep teal, warm amber, muted cream), gentle storybook realism, clean readable silhouette for mobile, no photorealism, no anime chibi proportions, no text, no watermark, no logo. Same character, same face, same navy Raml tram uniform and peaked cap, same full-body standing three-quarter pose, same canvas framing, same feet baseline as the reference image. The same 64-year-old Egyptian man from Alexandria: warm medium-brown skin, kind tired eyes with soft crow's feet, thick grey moustache, short grey hair at the sides, slightly stooped shoulders, gentle nostalgic smile lines, average height, soft belly, large work-worn hands. Change only the expression to a warm laughing smile, eyes crinkled with joy, welcoming warmth, holding his brass pocket watch comfortably. Entire character centered, feet at the bottom edge baseline (96% height), generous empty margin above the head (12% top margin), transparent background PNG with real alpha, no background, no floor, no shadow, no checkerboard pattern, no white matte.
+
+--- IMAGE 3 of 4 [Source 1.3] ---
+Target Filename: char_hosny_casual_cardigan_standing_neutral.png
+Canvas: Portrait `1024x1536`, transparent PNG
+Reference: Use Output #1 from this run (char_hosny_tram_uniform_standing_neutral.png) — generate Output #1 first and pass that exact image as the reference.
+Prompt: Warm hand-painted 2D visual-novel character sprite, soft gouache and ink outlines, cozy Mediterranean night palette (deep teal, warm amber, muted cream), gentle storybook realism, clean readable silhouette for mobile, no photorealism, no anime chibi proportions, no text, no watermark, no logo. Same character, same face, same full-body standing three-quarter pose, same canvas framing, same feet baseline as the reference image. The same 64-year-old Egyptian man from Alexandria: warm medium-brown skin, kind tired eyes with soft crow's feet, thick grey moustache, short grey hair at the sides, slightly stooped shoulders, gentle nostalgic smile lines, average height, soft belly, large work-worn hands. Change only the clothes and prop: remove the tram cap showing short grey hair receding slightly at the temples, replace the uniform with a worn olive knitted button cardigan over a cream collarless galabeya-style cotton shirt, dark trousers, worn brown leather shoes, holding a small clear faceted Egyptian glass of hot koshary tea. Neutral warm expression. Entire character centered, feet at the bottom edge baseline (96% height), generous empty margin above the head (12% top margin), transparent background PNG with real alpha, no background, no floor, no shadow, no checkerboard pattern, no white matte.
+
+--- IMAGE 4 of 4 [Source 1.4] ---
+Target Filename: bg_cafe_floor_night.png
+Canvas: Landscape `1920x1080`, opaque PNG
+Reference: None (generate from text prompt alone)
+Prompt: Warm hand-painted 2D visual-novel background plate, soft gouache and ink outlines, cozy Mediterranean palette, gentle storybook realism, empty of people, no characters, no text, no signs with readable words, no watermark, no logo, wide 16:9 composition. Interior of a tiny six-table Alexandrian seaside ahwa cafe at 1 AM: checkered cream-and-charcoal terrazzo floor tiles, worn marble-topped tables and bentwood chairs pushed to the mid-ground, a dark wooden service counter on the left with shelves of glass tea tumblers, spice tins, an old wall radio covered with a crochet doily, a dusty wooden oud hanging on the timber wall, and framed black-and-white photos of old blue Raml trams; on the right by a tall open arched harbor window sits an empty marble table with a tiny plain brass plaque glinting on its rim under a single warm amber pendant lamp; through the open window stretches the dark Bahary Corniche, the deep teal Mediterranean Sea, and a distant Ras El-Tin lighthouse glow. Warm amber lamplight against deep teal night, clear unobstructed tiled floor space across the lower third (y 70%–100%) for character sprites, no people, no readable text.
+
+HARD STOP AFTER RUN 1: Do NOT proceed to Run 2 until Marwan and Marko inspect and approve all 4 images:
+  - Real 8-bit PNG RGBA alpha channel on #1–#3 (zero checkerboard, zero white matte, zero halo over #000000 and #FFFFFF).
+  - Identity lock across #1, #2, and #3 (same 64-year-old man, moustache, eyes, build).
+  - Baseline stability: overlay #1–#3 at 50% opacity (feet baseline within +/-12 px, head crown within +/-20 px).
+  - Mobile readability: preview #1 downscaled to 640x960 over #4 at 360x640 phone viewport.
+  - Exact Flow credits consumed logged and reported.
