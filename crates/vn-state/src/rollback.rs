@@ -144,6 +144,11 @@ impl Rollback {
         self.redo_stack.len()
     }
 
+    /// Discards all pending redo history while keeping undo checkpoints intact.
+    pub fn clear_redo(&mut self) {
+        self.redo_stack.clear();
+    }
+
     /// Discards all undo checkpoints and redo history.
     pub fn clear(&mut self) {
         self.undo_stack.clear();

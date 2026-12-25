@@ -474,8 +474,35 @@ pub enum RuntimeError {
         /// Forbidden variable ID.
         var: Id,
     },
+    /// A registered host command handler panicked during dispatch.
+    ///
+    /// Note: `catch_unwind` recovery only protects builds compiled with `panic = "unwind"`;
+    /// `panic = "abort"` builds cannot be protected this way.
+    HostHandlerPanicked {
+        /// Execution phase.
+        phase: StepPhase,
+        /// Host effect ID whose handler panicked.
+        effect: Id,
+        /// Panic message extracted from the panic payload.
+        message: String,
+    },
+    /// A registered minigame factory or session panicked during execution.
+    ///
+    /// Note: `catch_unwind` recovery only protects builds compiled with `panic = "unwind"`;
+    /// `panic = "abort"` builds cannot be protected this way.
+    MinigamePanicked {
+        /// Minigame ID whose factory or session panicked.
+        minigame: Id,
+        /// Execution phase (`MinigameStart` or `MinigameStep`).
+        phase: StepPhase,
+        /// Panic message extracted from the panic payload.
+        message: String,
+    },
     /// Save or load was requested without an attached [`vn_save::SaveStore`].
     SaveStoreNotConfigured,
+    /// Attempted to persist the profile over an existing on-disk profile without
+    /// calling [`crate::Engine::load_profile`] first.
+    ProfileNotLoaded,
     /// A loaded save contained a variable name absent from the engine's `Interner`.
     ForeignSaveVariable {
         /// Foreign variable name found in the save.
@@ -648,7 +675,28 @@ impl fmt::Display for RuntimeError {
                     var.raw()
                 )
             }
+            Self::HostHandlerPanicked {
+                phase,
+                effect,
+                message,
+            } => write!(
+                f,
+                "[{phase}] host handler for effect id={} panicked: {message}",
+                effect.raw()
+            ),
+            Self::MinigamePanicked {
+                minigame,
+                phase,
+                message,
+            } => write!(
+                f,
+                "[{phase}] minigame id={} panicked: {message}",
+                minigame.raw()
+            ),
             Self::SaveStoreNotConfigured => f.write_str("save store is not configured"),
+            Self::ProfileNotLoaded => {
+                f.write_str("cannot overwrite existing on-disk profile before calling load_profile")
+            }
             Self::ForeignSaveVariable { name } => {
                 write!(f, "save contains foreign variable name `{name}`")
             }

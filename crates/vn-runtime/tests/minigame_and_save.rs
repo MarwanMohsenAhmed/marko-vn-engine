@@ -13,11 +13,11 @@ use vn_runtime::{
     ContentBundle, Engine, EngineCommand, EngineConfig, EngineEvent, HostRegistry,
     MinigameBudgetKind, MinigameError, MinigameFactory, MinigameFrame, MinigameInput,
     MinigameOutcome, MinigameRegistry, MinigameSession, MinigameStatus, MinigameStep, Mode,
-    RuntimeError, AUTOSAVE_SLOT,
+    RuntimeError, StepPhase, AUTOSAVE_SLOT,
 };
 use vn_save::{LoadSource, SaveStore};
 use vn_sim::{CurrencyDef, Grant, ItemDef, SimCatalog};
-use vn_story::{FrameKind, HostCommand, Instruction, ProgramBuilder};
+use vn_story::{FrameKind, HostCommand, Instruction, MenuOption, ProgramBuilder};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -624,6 +624,9 @@ fn save_load_roundtrip_generation_monotonicity_and_backup_fallback() {
     let next = eng2.step(EngineCommand::Continue).unwrap();
     assert_eq!(next.frame.as_ref().unwrap().kind, FrameKind::Say);
 
+    // Load existing profile before saving from fresh engine instance (P0-4 guard).
+    eng2.load_profile().unwrap();
+
     // Next save from eng2 must advance to gen = 3 (strictly monotonic).
     let sv3 = eng2.step(EngineCommand::Save { slot: 1 }).unwrap();
     assert!(matches!(
@@ -844,4 +847,360 @@ fn save_profile_roundtrip_and_program_hash_mismatch_rejected() {
             }
     ));
     assert_eq!(eng_diff.state_hash(), hash_before);
+}
+
+// ===========================================================================
+// P0 regression tests
+// ===========================================================================
+
+#[test]
+fn p0_2_load_reconstructs_resting_say_menu_and_implicit_end_frames() {
+    let dir = TempDir::new("p0_2_resume_frame");
+
+    let make_engine = |store: SaveStore| {
+        let mut i = Interner::new();
+        let prog_id = i.intern("p.resume");
+        let flag = i.intern("flag");
+        let n_say = i.intern("n_say");
+        let n_menu = i.intern("n_menu");
+        let n_after = i.intern("n_after");
+
+        let cond_flag = Expr::parse("flag == 1", &mut i).unwrap();
+        let set_flag = Expr::parse("1", &mut i).unwrap();
+
+        let prog = ProgramBuilder::new(prog_id)
+            .node(
+                i.intern("n_init"),
+                Instruction::Set {
+                    name: flag,
+                    expr: set_flag,
+                },
+            )
+            .node(
+                n_say,
+                Instruction::Say {
+                    speaker: Some(i.intern("spk")),
+                    face: None,
+                    text: i.intern("txt.say"),
+                },
+            )
+            .node(
+                n_menu,
+                Instruction::Menu {
+                    text: Some(i.intern("txt.menu")),
+                    options: vec![
+                        MenuOption {
+                            label: i.intern("opt.a"),
+                            condition: Some(cond_flag),
+                            effects: Vec::new(),
+                            target: None,
+                        },
+                        MenuOption {
+                            label: i.intern("opt.b"),
+                            condition: None,
+                            effects: Vec::new(),
+                            target: None,
+                        },
+                    ],
+                },
+            )
+            .node(
+                n_after,
+                Instruction::Say {
+                    speaker: None,
+                    face: None,
+                    text: i.intern("txt.after"),
+                },
+            )
+            .build()
+            .unwrap();
+
+        let bundle = ContentBundle::builder(prog, i).build();
+        let eng = Engine::with_save_store(bundle, EngineConfig::default(), 7, store).unwrap();
+        (eng, n_say, n_menu, n_after)
+    };
+
+    let (mut eng1, n_say, n_menu, n_after) = make_engine(SaveStore::open(&dir.path).unwrap());
+
+    // Advance to Say, capture frame, save slot 1.
+    let say_out = eng1.step(EngineCommand::Continue).unwrap();
+    let pre_save_say = say_out.frame.clone().unwrap();
+    assert_eq!(pre_save_say.kind, FrameKind::Say);
+    assert_eq!(pre_save_say.node, Some(n_say));
+    eng1.step(EngineCommand::Save { slot: 1 }).unwrap();
+
+    // Load slot 1 into fresh engine -> reconstructed frame equals pre-save Say frame,
+    // with zero cues and no seen-marking side effects.
+    let (mut eng_say, _, _, _) = make_engine(SaveStore::open(&dir.path).unwrap());
+    let ld_say = eng_say.step(EngineCommand::Load { slot: 1 }).unwrap();
+    assert_eq!(ld_say.frame.as_ref(), Some(&pre_save_say));
+    assert_eq!(eng_say.current_frame(), Some(&pre_save_say));
+    assert!(ld_say.cues.is_empty());
+    assert!(ld_say.visited.is_empty());
+    assert_eq!(eng_say.profile().seen_count(), 0);
+
+    // Advancing once from loaded Say moves exactly one step to Menu (no skipped/repeated line).
+    let after_say = eng_say.step(EngineCommand::Continue).unwrap();
+    assert_eq!(after_say.frame.as_ref().unwrap().kind, FrameKind::Menu);
+    assert_eq!(after_say.frame.as_ref().unwrap().node, Some(n_menu));
+
+    // Advance eng1 to Menu, capture frame, save slot 2.
+    let menu_out = eng1.step(EngineCommand::Continue).unwrap();
+    let pre_save_menu = menu_out.frame.clone().unwrap();
+    assert_eq!(pre_save_menu.kind, FrameKind::Menu);
+    assert_eq!(pre_save_menu.options.len(), 2);
+    eng1.step(EngineCommand::Save { slot: 2 }).unwrap();
+
+    // Load slot 2 into fresh engine -> reconstructed Menu frame equals pre-save Menu frame.
+    let (mut eng_menu, _, _, _) = make_engine(SaveStore::open(&dir.path).unwrap());
+    let ld_menu = eng_menu.step(EngineCommand::Load { slot: 2 }).unwrap();
+    assert_eq!(ld_menu.frame.as_ref(), Some(&pre_save_menu));
+    assert_eq!(eng_menu.current_frame(), Some(&pre_save_menu));
+
+    // Choosing option 0 advances exactly one step to n_after.
+    let after_menu = eng_menu.step(EngineCommand::Choose(0)).unwrap();
+    assert_eq!(after_menu.frame.as_ref().unwrap().kind, FrameKind::Say);
+    assert_eq!(after_menu.frame.as_ref().unwrap().node, Some(n_after));
+
+    // Advance eng1 through n_after -> implicit fall-off End, save slot 3, load into fresh engine.
+    eng1.step(EngineCommand::Choose(0)).unwrap();
+    let end_out = eng1.step(EngineCommand::Continue).unwrap();
+    assert_eq!(end_out.frame.as_ref().unwrap().kind, FrameKind::End);
+    assert_eq!(end_out.frame.as_ref().unwrap().node, None);
+    eng1.step(EngineCommand::Save { slot: 3 }).unwrap();
+
+    let (mut eng_end, _, _, _) = make_engine(SaveStore::open(&dir.path).unwrap());
+    let ld_end = eng_end.step(EngineCommand::Load { slot: 3 }).unwrap();
+    assert_eq!(ld_end.frame.as_ref().unwrap().kind, FrameKind::End);
+    assert_eq!(ld_end.frame.as_ref().unwrap().node, None);
+    assert!(matches!(
+        eng_end.step(EngineCommand::Continue).unwrap_err(),
+        RuntimeError::Story {
+            source: vn_story::StoryError::ProgramEnded { node: None },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn p0_4_fresh_engine_refuses_profile_overwrite_until_loaded_and_attach_resets_flag() {
+    let dir = TempDir::new("p0_4_profile_guard");
+
+    let make_engine = |store: SaveStore| {
+        let mut i = Interner::new();
+        let prog_id = i.intern("p.prof_guard");
+        let flag = i.intern("flag");
+        let ach_id = i.intern("ach.first");
+        let ach_title = i.intern("ach.first.title");
+
+        let set_flag = Expr::parse("1", &mut i).unwrap();
+        let ach_cond = Expr::parse("flag == 1", &mut i).unwrap();
+
+        let prog = ProgramBuilder::new(prog_id)
+            .node(
+                i.intern("n1"),
+                Instruction::Set {
+                    name: flag,
+                    expr: set_flag,
+                },
+            )
+            .node(
+                i.intern("n2"),
+                Instruction::Say {
+                    speaker: None,
+                    face: None,
+                    text: i.intern("t1"),
+                },
+            )
+            .node(i.intern("n3"), Instruction::End)
+            .build()
+            .unwrap();
+
+        let bundle = ContentBundle::builder(prog, i)
+            .achievements(vec![vn_runtime::AchievementDef {
+                id: ach_id,
+                title_key: ach_title,
+                condition: ach_cond,
+                reward: Vec::new(),
+            }])
+            .build();
+        let eng = Engine::with_save_store(bundle, EngineConfig::default(), 5, store).unwrap();
+        (eng, ach_id)
+    };
+
+    // Engine A unlocks achievement and saves profile + slot 1.
+    let (mut eng_a, ach_id) = make_engine(SaveStore::open(&dir.path).unwrap());
+    eng_a.step(EngineCommand::Continue).unwrap();
+    assert!(eng_a.profile().has_achievement(ach_id));
+    eng_a.step(EngineCommand::Save { slot: 1 }).unwrap();
+
+    let store_check = SaveStore::open(&dir.path).unwrap();
+    let profile_bytes_before = fs::read(store_check.profile_path()).unwrap();
+    assert!(!store_check.slot_path(2).exists());
+
+    // Fresh Engine B on same store tries save_profile and Save { slot: 2 } without load_profile.
+    let (mut eng_b, _) = make_engine(SaveStore::open(&dir.path).unwrap());
+    assert!(matches!(
+        eng_b.save_profile().unwrap_err(),
+        RuntimeError::ProfileNotLoaded
+    ));
+    assert_eq!(
+        fs::read(store_check.profile_path()).unwrap(),
+        profile_bytes_before
+    );
+
+    assert!(matches!(
+        eng_b.step(EngineCommand::Save { slot: 2 }).unwrap_err(),
+        RuntimeError::ProfileNotLoaded
+    ));
+    assert_eq!(
+        fs::read(store_check.profile_path()).unwrap(),
+        profile_bytes_before
+    );
+    assert!(
+        !store_check.slot_path(2).exists(),
+        "paired Save must not write run slot when profile guard refuses"
+    );
+
+    // Engine B loads profile -> achievement preserved, save succeeds.
+    eng_b.load_profile().unwrap();
+    assert!(eng_b.profile().has_achievement(ach_id));
+    let prof_gen = eng_b.save_profile().unwrap();
+    assert_eq!(prof_gen, 2);
+    eng_b.step(EngineCommand::Save { slot: 2 }).unwrap();
+    assert!(store_check.slot_path(2).exists());
+
+    // attach_save_store resets profile_loaded -> saving again without load_profile refuses.
+    eng_b.attach_save_store(SaveStore::open(&dir.path).unwrap());
+    assert!(matches!(
+        eng_b.save_profile().unwrap_err(),
+        RuntimeError::ProfileNotLoaded
+    ));
+}
+
+struct PanickingFactory;
+
+impl MinigameFactory for PanickingFactory {
+    fn create(
+        &self,
+        _params: &BTreeMap<Id, Value>,
+        _rng: Rng,
+    ) -> Result<Box<dyn MinigameSession>, MinigameError> {
+        panic!("factory boom");
+    }
+}
+
+struct PanickingStepSession;
+
+impl MinigameSession for PanickingStepSession {
+    fn step(&mut self, _input: MinigameInput) -> Result<MinigameStep, MinigameError> {
+        panic!("step boom");
+    }
+}
+
+struct PanickingStepFactory;
+
+impl MinigameFactory for PanickingStepFactory {
+    fn create(
+        &self,
+        _params: &BTreeMap<Id, Value>,
+        _rng: Rng,
+    ) -> Result<Box<dyn MinigameSession>, MinigameError> {
+        Ok(Box::new(PanickingStepSession))
+    }
+}
+
+#[test]
+fn p0_8_panicking_minigame_factory_and_step_restore_mode_and_state() {
+    let mut i = Interner::new();
+    let prog_id = i.intern("p.mg_panic");
+    let mg_factory_panic = i.intern("mg.factory_panic");
+    let mg_step_panic = i.intern("mg.step_panic");
+    let n1 = i.intern("n1");
+    let n2 = i.intern("n2");
+
+    let prog = ProgramBuilder::new(prog_id)
+        .node(
+            n1,
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: i.intern("t1"),
+            },
+        )
+        .node(
+            n2,
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: i.intern("t2"),
+            },
+        )
+        .node(i.intern("n_end"), Instruction::End)
+        .build()
+        .unwrap();
+
+    let mut mg_reg = MinigameRegistry::new();
+    mg_reg.register(mg_factory_panic, PanickingFactory).unwrap();
+    mg_reg
+        .register(mg_step_panic, PanickingStepFactory)
+        .unwrap();
+
+    let bundle = ContentBundle::builder(prog, i)
+        .minigame_registry(mg_reg)
+        .build();
+    let mut eng = Engine::new(bundle, EngineConfig::default(), 99).unwrap();
+
+    let out1 = eng.step(EngineCommand::Continue).unwrap();
+    assert_eq!(out1.frame.as_ref().unwrap().node, Some(n1));
+    let pre_hash = eng.state_hash();
+    let pre_frame = eng.current_frame().cloned();
+
+    // 1. Panicking factory -> typed error, mode stays Story, state bit-identical.
+    let err_fac = eng
+        .step(EngineCommand::StartMinigame {
+            id: mg_factory_panic,
+            params: BTreeMap::new(),
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err_fac,
+        RuntimeError::MinigamePanicked {
+            minigame,
+            phase: StepPhase::MinigameStart,
+            ref message,
+        } if minigame == mg_factory_panic && message.contains("factory boom")
+    ));
+    assert_eq!(eng.mode(), Mode::Story);
+    assert_eq!(eng.state_hash(), pre_hash);
+    assert_eq!(eng.current_frame().cloned(), pre_frame);
+
+    // 2. Panicking step -> typed error, mode restored to Story, no stuck session, state bit-identical.
+    eng.step(EngineCommand::StartMinigame {
+        id: mg_step_panic,
+        params: BTreeMap::new(),
+    })
+    .unwrap();
+    assert_eq!(eng.mode(), Mode::Minigame(mg_step_panic));
+
+    let err_step = eng
+        .step(EngineCommand::MinigameInput(MinigameInput::Tick {
+            elapsed_ms: 16,
+        }))
+        .unwrap_err();
+    assert!(matches!(
+        err_step,
+        RuntimeError::MinigamePanicked {
+            minigame,
+            phase: StepPhase::MinigameStep,
+            ref message,
+        } if minigame == mg_step_panic && message.contains("step boom")
+    ));
+    assert_eq!(eng.mode(), Mode::Story);
+    assert_eq!(eng.state_hash(), pre_hash);
+    assert_eq!(eng.current_frame().cloned(), pre_frame);
+
+    // Engine remains completely usable after panic recovery.
+    let out2 = eng.step(EngineCommand::Continue).unwrap();
+    assert_eq!(out2.frame.as_ref().unwrap().node, Some(n2));
 }

@@ -129,8 +129,8 @@ pub enum StoryError {
     },
     /// `advance` was called after the program had already ended.
     ProgramEnded {
-        /// Terminal node where the program ended.
-        node: Id,
+        /// Terminal node where the program ended (`None` for implicit fall-off termination).
+        node: Option<Id>,
     },
     /// All options on a `Menu` evaluated to false, leaving zero visible choices.
     NoVisibleOptions {
@@ -207,9 +207,10 @@ impl fmt::Display for StoryError {
                     "invalid input before program start: expected {expected}, received {received}"
                 ),
             },
-            Self::ProgramEnded { node } => {
-                write!(f, "program has already ended at node {node}")
-            }
+            Self::ProgramEnded { node } => match node {
+                Some(n) => write!(f, "program has already ended at node {n}"),
+                None => f.write_str("program has already ended"),
+            },
             Self::NoVisibleOptions { node } => {
                 write!(f, "menu at node {node} has zero visible options")
             }
@@ -323,7 +324,8 @@ mod tests {
                 expected: "Continue",
                 received: "Choose",
             },
-            StoryError::ProgramEnded { node: id(10) },
+            StoryError::ProgramEnded { node: Some(id(10)) },
+            StoryError::ProgramEnded { node: None },
             StoryError::NoVisibleOptions { node: id(11) },
             StoryError::ChoiceOutOfRange {
                 node: id(11),
@@ -346,8 +348,8 @@ mod tests {
         for err in &story_errors {
             assert!(!err.to_string().is_empty());
         }
-        assert!(story_errors[15].source().is_some());
         assert!(story_errors[16].source().is_some());
+        assert!(story_errors[17].source().is_some());
         assert!(story_errors[0].source().is_none());
     }
 }

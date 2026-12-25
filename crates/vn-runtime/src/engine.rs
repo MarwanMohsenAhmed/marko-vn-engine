@@ -51,6 +51,7 @@ struct ActiveMinigame {
     pre_entry_state: GameState,
     pre_entry_story: StorySnapshot,
     pre_entry_frame: Option<Frame>,
+    pre_entry_rendered_menu: Option<(Id, Vec<usize>)>,
     pre_entry_profile: PersistentProfile,
     pre_entry_mode: Mode,
 }
@@ -63,6 +64,14 @@ struct ActiveMinigame {
 /// must own the `Engine` on a single dedicated thread (or guard it externally) and wrap
 /// FFI calls with `std::panic::catch_unwind`. `Engine` itself never panics on hostile
 /// content, state, or commands.
+///
+/// # Panic Containment
+/// Host command handlers and minigame factories/sessions are invoked inside
+/// `std::panic::catch_unwind` so a panicking extension cannot leave engine mode,
+/// state, or an active minigame session inconsistent. On panic, pre-step state is
+/// restored and a typed [`RuntimeError::HostHandlerPanicked`] or
+/// [`RuntimeError::MinigamePanicked`] error is returned. Note that builds compiled
+/// with `panic = "abort"` cannot be protected by `catch_unwind`.
 pub struct Engine {
     actors: ActorCatalog,
     world: WorldCatalog,
@@ -84,6 +93,7 @@ pub struct Engine {
     save_store: Option<SaveStore>,
     run_generations: BTreeMap<u32, u64>,
     profile_generation: u64,
+    profile_loaded: bool,
 }
 
 impl std::fmt::Debug for Engine {
@@ -172,12 +182,17 @@ impl Engine {
             save_store,
             run_generations: BTreeMap::new(),
             profile_generation: 0,
+            profile_loaded: false,
         })
     }
 
     /// Attaches or replaces the [`SaveStore`] used by `Save`/`Load` and profile persistence.
+    ///
+    /// Resets the profile-loaded guard so persisting over an existing on-disk profile
+    /// requires calling [`Engine::load_profile`] on the newly attached store first.
     pub fn attach_save_store(&mut self, store: SaveStore) {
         self.save_store = Some(store);
+        self.profile_loaded = false;
     }
 
     /// Read-only access to the live [`GameState`].
@@ -358,10 +373,16 @@ impl Engine {
 
     /// Persists [`PersistentProfile`] to the attached [`SaveStore`] with a strictly
     /// monotonic generation counter, returning the written generation.
+    ///
+    /// Refuses with [`RuntimeError::ProfileNotLoaded`] if a profile already exists on
+    /// disk and this engine instance has never called [`Engine::load_profile`].
     pub fn save_profile(&mut self) -> Result<u64, RuntimeError> {
         let Some(store) = self.save_store.as_ref() else {
             return Err(RuntimeError::SaveStoreNotConfigured);
         };
+        if !self.profile_loaded && store.has_profile() {
+            return Err(RuntimeError::ProfileNotLoaded);
+        }
         let gen = next_monotonic_gen(
             store
                 .next_profile_generation()
@@ -379,6 +400,7 @@ impl Engine {
                 source,
             })?;
         self.profile_generation = gen;
+        self.profile_loaded = true;
         Ok(gen)
     }
 
@@ -403,6 +425,7 @@ impl Engine {
 
         self.profile = outcome.data;
         self.profile_generation = self.profile_generation.max(outcome.generation);
+        self.profile_loaded = true;
         Ok(LoadOutcome {
             data: (),
             source: outcome.source,
@@ -516,6 +539,7 @@ impl Engine {
         let pre_story = self.story.to_snapshot();
         let pre_profile = self.profile.clone();
         let pre_frame = self.current_frame.clone();
+        let pre_rendered_menu = self.story.rendered_menu_snapshot();
 
         let result = (|| -> Result<StoryStepResult, RuntimeError> {
             let outcome = self
@@ -553,12 +577,22 @@ impl Engine {
                 events,
             }) => {
                 self.current_frame = Some(frame);
-                self.rollback
-                    .commit_checkpoint(&pre_state, pre_story, pre_frame);
+                self.rollback.commit_checkpoint(
+                    &pre_state,
+                    pre_story,
+                    pre_frame,
+                    pre_rendered_menu,
+                );
                 Ok(self.build_output(cues, visited, events, None))
             }
             Err(err) => {
-                self.restore_pre_step(pre_state, &pre_story, pre_profile, pre_frame);
+                self.restore_pre_step(
+                    pre_state,
+                    &pre_story,
+                    pre_profile,
+                    pre_frame,
+                    pre_rendered_menu,
+                );
                 Err(err)
             }
         }
@@ -572,6 +606,7 @@ impl Engine {
         let pre_story = self.story.to_snapshot();
         let pre_profile = self.profile.clone();
         let pre_frame = self.current_frame.clone();
+        let pre_rendered_menu = self.story.rendered_menu_snapshot();
 
         let result = (|| -> Result<Vec<EngineEvent>, RuntimeError> {
             let mut events = Vec::new();
@@ -719,13 +754,25 @@ impl Engine {
         match result {
             Ok(events) => {
                 if self.config.checkpoint_policy == CheckpointPolicy::AllMutatingSteps {
-                    self.rollback
-                        .commit_checkpoint(&pre_state, pre_story, pre_frame);
+                    self.rollback.commit_checkpoint(
+                        &pre_state,
+                        pre_story,
+                        pre_frame,
+                        pre_rendered_menu,
+                    );
+                } else {
+                    self.rollback.clear_redo();
                 }
                 Ok(self.build_output(Vec::new(), Vec::new(), events, None))
             }
             Err(err) => {
-                self.restore_pre_step(pre_state, &pre_story, pre_profile, pre_frame);
+                self.restore_pre_step(
+                    pre_state,
+                    &pre_story,
+                    pre_profile,
+                    pre_frame,
+                    pre_rendered_menu,
+                );
                 Err(err)
             }
         }
@@ -749,18 +796,29 @@ impl Engine {
             }
             *dispatched = next_count;
 
-            let mut ctx = HostContext::new(
-                &self.interner,
-                &self.actors,
-                &self.world,
-                &self.sim,
-                &mut self.state,
-                &mut self.profile,
-                phase,
-            );
-            let mut emitted = self
-                .host_registry
-                .dispatch(&mut ctx, cmd.effect, cmd.arg.clone())?;
+            let dispatch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut ctx = HostContext::new(
+                    &self.interner,
+                    &self.actors,
+                    &self.world,
+                    &self.sim,
+                    &mut self.state,
+                    &mut self.profile,
+                    phase,
+                );
+                self.host_registry
+                    .dispatch(&mut ctx, cmd.effect, cmd.arg.clone())
+            }));
+            let mut emitted = match dispatch_result {
+                Ok(res) => res?,
+                Err(payload) => {
+                    return Err(RuntimeError::HostHandlerPanicked {
+                        phase,
+                        effect: cmd.effect,
+                        message: extract_panic_message(payload),
+                    });
+                }
+            };
             events.push(EngineEvent::HostCommandExecuted { effect: cmd.effect });
             events.append(&mut emitted);
         }
@@ -876,9 +934,11 @@ impl Engine {
         pre_story: &StorySnapshot,
         pre_profile: PersistentProfile,
         pre_frame: Option<Frame>,
+        pre_rendered_menu: Option<(Id, Vec<usize>)>,
     ) {
         self.state = pre_state;
         let _ = self.story.restore_snapshot(pre_story);
+        self.story.restore_rendered_menu(pre_rendered_menu);
         self.profile = pre_profile;
         self.current_frame = pre_frame;
     }
@@ -899,13 +959,17 @@ impl Engine {
         let pre_entry_state = self.state.clone();
         let pre_entry_story = self.story.to_snapshot();
         let pre_entry_frame = self.current_frame.clone();
+        let pre_entry_rendered_menu = self.story.rendered_menu_snapshot();
         let pre_entry_profile = self.profile.clone();
         let pre_entry_mode = self.mode;
 
         let child_rng = fork_rng(self.state.rng_mut(), id);
-        let session = match self.minigame_registry.create(id, params, child_rng) {
-            Ok(session) => session,
-            Err(Some(source)) => {
+        let create_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.minigame_registry.create(id, params, child_rng)
+        }));
+        let session = match create_result {
+            Ok(Ok(session)) => session,
+            Ok(Err(Some(source))) => {
                 self.state = pre_entry_state;
                 return Err(RuntimeError::MinigameFailed {
                     minigame: id,
@@ -913,9 +977,17 @@ impl Engine {
                     source,
                 });
             }
-            Err(None) => {
+            Ok(Err(None)) => {
                 self.state = pre_entry_state;
                 return Err(RuntimeError::UnknownMinigame { id });
+            }
+            Err(payload) => {
+                self.state = pre_entry_state;
+                return Err(RuntimeError::MinigamePanicked {
+                    minigame: id,
+                    phase: StepPhase::MinigameStart,
+                    message: extract_panic_message(payload),
+                });
             }
         };
 
@@ -926,6 +998,7 @@ impl Engine {
             pre_entry_state,
             pre_entry_story,
             pre_entry_frame,
+            pre_entry_rendered_menu,
             pre_entry_profile,
             pre_entry_mode,
         });
@@ -959,15 +1032,26 @@ impl Engine {
             });
         }
 
-        let step_result = match active.session.step(input) {
-            Ok(step) => step,
-            Err(source) => {
+        let step_result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            active.session.step(input)
+        })) {
+            Ok(Ok(step)) => step,
+            Ok(Err(source)) => {
                 let minigame = active.id;
                 self.abort_minigame_to_pre_entry(active);
                 return Err(RuntimeError::MinigameFailed {
                     minigame,
                     phase: StepPhase::MinigameStep,
                     source,
+                });
+            }
+            Err(payload) => {
+                let minigame = active.id;
+                self.abort_minigame_to_pre_entry(active);
+                return Err(RuntimeError::MinigamePanicked {
+                    minigame,
+                    phase: StepPhase::MinigameStep,
+                    message: extract_panic_message(payload),
                 });
             }
         };
@@ -1004,6 +1088,7 @@ impl Engine {
                             &active.pre_entry_state,
                             active.pre_entry_story,
                             active.pre_entry_frame,
+                            active.pre_entry_rendered_menu,
                         );
                         Ok(self.build_output(cues, Vec::new(), events, Some(mg_frame)))
                     }
@@ -1067,12 +1152,24 @@ impl Engine {
     }
 
     fn abort_minigame_to_pre_entry(&mut self, active: ActiveMinigame) {
-        self.state = active.pre_entry_state;
-        let _ = self.story.restore_snapshot(&active.pre_entry_story);
-        self.profile = active.pre_entry_profile;
-        self.current_frame = active.pre_entry_frame;
-        self.mode = active.pre_entry_mode;
+        let ActiveMinigame {
+            session,
+            pre_entry_state,
+            pre_entry_story,
+            pre_entry_frame,
+            pre_entry_rendered_menu,
+            pre_entry_profile,
+            pre_entry_mode,
+            ..
+        } = active;
+        self.state = pre_entry_state;
+        let _ = self.story.restore_snapshot(&pre_entry_story);
+        self.story.restore_rendered_menu(pre_entry_rendered_menu);
+        self.profile = pre_entry_profile;
+        self.current_frame = pre_entry_frame;
+        self.mode = pre_entry_mode;
         self.active_minigame = None;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(session)));
     }
 
     // -----------------------------------------------------------------------
@@ -1083,6 +1180,9 @@ impl Engine {
         let Some(store) = self.save_store.as_ref() else {
             return Err(RuntimeError::SaveStoreNotConfigured);
         };
+        if !self.profile_loaded && store.has_profile() {
+            return Err(RuntimeError::ProfileNotLoaded);
+        }
 
         let disk_run_next =
             store
@@ -1124,6 +1224,7 @@ impl Engine {
                 source,
             })?;
         self.profile_generation = prof_gen;
+        self.profile_loaded = true;
 
         Ok(self.build_output(
             Vec::new(),
@@ -1165,7 +1266,7 @@ impl Engine {
 
         // Validate StorySnapshot against current Program (checks program ID, content_hash,
         // call stack depth, and every return node ID).
-        let new_story = StoryMachine::from_snapshot_with_limits(
+        let mut new_story = StoryMachine::from_snapshot_with_limits(
             self.story.program().clone(),
             &loaded_snap,
             self.config.story_step_limit,
@@ -1178,6 +1279,14 @@ impl Engine {
 
         // Validate scene/anchor consistency with Program.
         validate_loaded_story_position(self.story.program(), &loaded_state, &new_story)?;
+
+        // Reconstruct the resting frame purely from anchor + loaded state (no effects/cues/seen).
+        let restored_frame = new_story
+            .reconstruct_frame(&loaded_state)
+            .map_err(|source| RuntimeError::Story {
+                phase: StepPhase::Load,
+                source,
+            })?;
 
         // Validate actor, world, and sim state invariants.
         let actor_report = self.actors.validate_state(&loaded_state);
@@ -1196,7 +1305,7 @@ impl Engine {
         self.story = new_story;
         self.mode = Mode::Story;
         self.active_minigame = None;
-        self.current_frame = None;
+        self.current_frame = restored_frame;
         self.rollback.clear();
 
         let entry = self.run_generations.entry(slot).or_insert(0);
@@ -1726,6 +1835,11 @@ fn validate_loaded_story_position(
                     reason: "unstarted story state cannot have a non-empty call stack",
                 });
             }
+            if machine.is_ended() {
+                return Err(RuntimeError::SaveStoryStateMismatch {
+                    reason: "unstarted story state cannot be ended",
+                });
+            }
             Ok(())
         }
         (None, Some(_)) => Err(RuntimeError::SaveStoryStateMismatch {
@@ -1751,5 +1865,15 @@ fn validate_loaded_story_position(
             }
             Ok(())
         }
+    }
+}
+
+fn extract_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
     }
 }

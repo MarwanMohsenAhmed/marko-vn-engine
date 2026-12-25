@@ -77,6 +77,102 @@ pub fn format_envelope(version: u32, kind: SaveKind, generation: u64, payload: &
     out
 }
 
+/// Parses only the envelope header line (`version`, `kind`, `generation`, and `fnv1a64`
+/// when present) without decoding or checksumming the payload.
+///
+/// Used by [`crate::SaveStore`] to classify on-disk files (such as future format versions
+/// or corrupt payloads with a readable header) before rotation or overwrite.
+pub fn parse_envelope_header(bytes: &[u8]) -> Result<EnvelopeHeader> {
+    if bytes.len() > MAX_SAVE_BYTES {
+        return Err(SaveError::InputTooLarge {
+            size: bytes.len(),
+            limit: MAX_SAVE_BYTES,
+        });
+    }
+
+    let Some(newline_idx) = bytes.iter().position(|&b| b == b'\n') else {
+        return Err(SaveError::InvalidHeader {
+            reason: "missing header newline",
+        });
+    };
+
+    let header_line = std::str::from_utf8(&bytes[..newline_idx])
+        .map_err(|source| SaveError::InvalidUtf8 { source })?;
+
+    if header_line.ends_with('\r') {
+        return Err(SaveError::InvalidHeader {
+            reason: "header line must use LF (\n), not CRLF",
+        });
+    }
+
+    let parts: Vec<&str> = header_line.split(' ').collect();
+    if parts.len() < 4 {
+        return Err(SaveError::InvalidHeader {
+            reason: "header must contain at least 4 space-separated fields",
+        });
+    }
+
+    if parts[0] != ENVELOPE_MAGIC {
+        return Err(SaveError::InvalidHeader {
+            reason: "invalid magic prefix",
+        });
+    }
+
+    let version_str = parts[1].strip_prefix('v').ok_or(SaveError::InvalidHeader {
+        reason: "version field must start with 'v'",
+    })?;
+    let version = parse_strict_u32(version_str).ok_or(SaveError::InvalidHeader {
+        reason: "invalid version number",
+    })?;
+
+    let kind = SaveKind::parse(parts[2])?;
+
+    let gen_str = parts[3]
+        .strip_prefix("gen=")
+        .ok_or(SaveError::InvalidHeader {
+            reason: "generation field must start with 'gen='",
+        })?;
+    let generation = parse_strict_u64(gen_str).ok_or(SaveError::InvalidHeader {
+        reason: "invalid generation number",
+    })?;
+
+    let fnv1a64 = if version <= CURRENT_FORMAT_VERSION {
+        if parts.len() != 5 {
+            return Err(SaveError::InvalidHeader {
+                reason: "header must contain exactly 5 space-separated fields",
+            });
+        }
+        let hex_str = parts[4]
+            .strip_prefix("fnv1a64=")
+            .ok_or(SaveError::InvalidHeader {
+                reason: "checksum field must start with 'fnv1a64='",
+            })?;
+        if hex_str.len() != 16 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SaveError::InvalidHeader {
+                reason: "fnv1a64 checksum must be exactly 16 ASCII hex digits",
+            });
+        }
+        u64::from_str_radix(hex_str, 16).map_err(|_| SaveError::InvalidHeader {
+            reason: "invalid fnv1a64 hex value",
+        })?
+    } else {
+        // Future format versions may evolve the trailing checksum field.
+        parts
+            .get(4)
+            .and_then(|field| field.strip_prefix("fnv1a64="))
+            .filter(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .unwrap_or(0)
+    };
+
+    Ok(EnvelopeHeader {
+        version,
+        kind,
+        generation,
+        fnv1a64,
+    })
+}
+
 /// Validates size, UTF-8 encoding, envelope header syntax, and FNV-1a 64-bit checksum,
 /// returning the parsed [`EnvelopeHeader`] and the exact payload UTF-8 slice.
 pub fn parse_envelope(bytes: &[u8]) -> Result<(EnvelopeHeader, &str)> {

@@ -12,8 +12,8 @@ use vn_runtime::host::builtin;
 use vn_runtime::{
     AchievementDef, AchievementRewardPolicy, ArgKind, CheckpointPolicy, ConditionOwner,
     ContentBundle, DeferredRewardReason, Engine, EngineCommand, EngineConfig, EngineEvent,
-    HostRegistry, MinigameFrame, MinigameInput, MinigameOutcome, MinigameRegistry, PresencePolicy,
-    RegistryError, RuntimeError, StartupIssue, StepPhase,
+    HostContext, HostHandler, HostRegistry, MinigameFrame, MinigameInput, MinigameOutcome,
+    MinigameRegistry, Mode, PresencePolicy, RegistryError, RuntimeError, StartupIssue, StepPhase,
 };
 use vn_sim::{
     CurrencyDef, Grant, ItemDef, LootEntry, LootReward, LootTableDef, ShopDef, ShopEntry,
@@ -2302,4 +2302,337 @@ fn builtin_host_handlers_and_arg_schema_mismatch() {
         }
     ));
     assert_eq!(eng2.state_hash(), h);
+}
+
+// ===========================================================================
+// P0 regression tests
+// ===========================================================================
+
+#[test]
+fn p0_3_runtime_menu_choice_honors_rendered_snapshot_after_management_command() {
+    let mut i = Interner::new();
+    let prog_id = i.intern("p.menu_snap");
+    let cur_gold = i.intern("cur.gold");
+    let v_gold = i.intern("v_gold");
+    let item_tea = i.intern("item.tea");
+    let v_tea = i.intern("v.tea");
+    let shop_cafe = i.intern("shop.cafe");
+    let picked = i.intern("picked");
+
+    let name_gold = i.intern("name.gold");
+    let name_tea = i.intern("name.tea");
+    let name_shop = i.intern("name.shop");
+    let sim = SimCatalog::builder()
+        .with_currency(CurrencyDef {
+            id: cur_gold,
+            name_key: name_gold,
+            balance_var: v_gold,
+            default_balance: 100,
+            max_balance: 1000,
+        })
+        .with_item(ItemDef {
+            id: item_tea,
+            name_key: name_tea,
+            description_key: None,
+            icon_asset: None,
+            count_var: v_tea,
+            default_count: 0,
+            max_stack: 10,
+            base_price: Some(60),
+            sell_permille: 500,
+        })
+        .with_shop(ShopDef {
+            id: shop_cafe,
+            name_key: name_shop,
+            currency: cur_gold,
+            entries: vec![ShopEntry {
+                item: item_tea,
+                price_override: Some(60),
+                stock: Stock::Unlimited,
+                condition: None,
+            }],
+        })
+        .build()
+        .unwrap();
+
+    let cond_rich = Expr::parse("v_gold >= 100", &mut i).unwrap();
+    let set_one = Expr::parse("1", &mut i).unwrap();
+    let set_two = Expr::parse("2", &mut i).unwrap();
+
+    let prog = ProgramBuilder::new(prog_id)
+        .node(
+            i.intern("n_menu"),
+            Instruction::Menu {
+                text: Some(i.intern("txt.menu")),
+                options: vec![
+                    MenuOption {
+                        label: i.intern("opt.vip"),
+                        condition: Some(cond_rich),
+                        effects: vec![Effect::Set {
+                            name: picked,
+                            expr: set_one,
+                        }],
+                        target: None,
+                    },
+                    MenuOption {
+                        label: i.intern("opt.regular"),
+                        condition: None,
+                        effects: vec![Effect::Set {
+                            name: picked,
+                            expr: set_two,
+                        }],
+                        target: None,
+                    },
+                ],
+            },
+        )
+        .node(i.intern("n_end"), Instruction::End)
+        .build()
+        .unwrap();
+
+    let bundle = ContentBundle::builder(prog, i).sim(sim).build();
+    let mut eng = Engine::new(bundle, EngineConfig::default(), 1).unwrap();
+
+    // Render menu while v.gold == 100 -> both options visible ([0: opt.vip, 1: opt.regular]).
+    let menu = eng.step(EngineCommand::Continue).unwrap();
+    assert_eq!(menu.frame.as_ref().unwrap().options.len(), 2);
+
+    // Spend 60 gold via management command -> v.gold is now 40 (< 100).
+    eng.step(EngineCommand::Buy {
+        shop: shop_cafe,
+        item: item_tea,
+        qty: 1,
+    })
+    .unwrap();
+    assert_eq!(eng.sim().balance(eng.state(), cur_gold).unwrap(), 40);
+
+    // Choose displayed index 0 -> must execute opt.vip (picked = 1), not silently remap to opt.regular (2).
+    let out = eng.step(EngineCommand::Choose(0)).unwrap();
+    assert_eq!(out.frame.as_ref().unwrap().kind, FrameKind::End);
+    assert_eq!(eng.state().get_int(picked), Ok(1));
+}
+
+#[test]
+fn p0_6_story_only_management_step_after_undo_clears_redo_and_preserves_change() {
+    let make_engine = |policy: CheckpointPolicy| {
+        let mut i = Interner::new();
+        let prog_id = i.intern("p.story_only_redo");
+        let cur_gold = i.intern("cur.gold");
+        let v_gold = i.intern("v_gold");
+
+        let name_gold = i.intern("name.gold");
+        let sim = SimCatalog::builder()
+            .with_currency(CurrencyDef {
+                id: cur_gold,
+                name_key: name_gold,
+                balance_var: v_gold,
+                default_balance: 100,
+                max_balance: 1000,
+            })
+            .build()
+            .unwrap();
+
+        let prog = ProgramBuilder::new(prog_id)
+            .node(
+                i.intern("n1"),
+                Instruction::Say {
+                    speaker: None,
+                    face: None,
+                    text: i.intern("t1"),
+                },
+            )
+            .node(
+                i.intern("n2"),
+                Instruction::Say {
+                    speaker: None,
+                    face: None,
+                    text: i.intern("t2"),
+                },
+            )
+            .node(i.intern("n3"), Instruction::End)
+            .build()
+            .unwrap();
+
+        let cfg = EngineConfig {
+            checkpoint_policy: policy,
+            ..EngineConfig::default()
+        };
+        let bundle = ContentBundle::builder(prog, i).sim(sim).build();
+        let eng = Engine::new(bundle, cfg, 7).unwrap();
+        (eng, cur_gold)
+    };
+
+    // StoryOnly: story step -> Undo -> management command -> redo cleared, management change preserved.
+    let (mut eng, cur_gold) = make_engine(CheckpointPolicy::StoryOnly);
+    eng.step(EngineCommand::Continue).unwrap();
+    eng.step(EngineCommand::Continue).unwrap();
+    eng.step(EngineCommand::Undo).unwrap();
+    assert!(eng.can_redo());
+
+    eng.step(EngineCommand::Grant {
+        grants: vec![Grant::Currency {
+            currency: cur_gold,
+            amount: 50,
+        }],
+    })
+    .unwrap();
+    assert_eq!(eng.sim().balance(eng.state(), cur_gold).unwrap(), 150);
+    assert!(!eng.can_redo());
+    assert!(matches!(
+        eng.step(EngineCommand::Redo).unwrap_err(),
+        RuntimeError::NothingToRedo
+    ));
+    assert_eq!(eng.sim().balance(eng.state(), cur_gold).unwrap(), 150);
+
+    // AllMutatingSteps behavior unchanged: management step records checkpoint and Undo/Redo work.
+    let (mut eng_all, cur_gold_all) = make_engine(CheckpointPolicy::AllMutatingSteps);
+    eng_all.step(EngineCommand::Continue).unwrap();
+    eng_all
+        .step(EngineCommand::Grant {
+            grants: vec![Grant::Currency {
+                currency: cur_gold_all,
+                amount: 25,
+            }],
+        })
+        .unwrap();
+    assert_eq!(
+        eng_all
+            .sim()
+            .balance(eng_all.state(), cur_gold_all)
+            .unwrap(),
+        125
+    );
+    eng_all.step(EngineCommand::Undo).unwrap();
+    assert_eq!(
+        eng_all
+            .sim()
+            .balance(eng_all.state(), cur_gold_all)
+            .unwrap(),
+        100
+    );
+    assert!(eng_all.can_redo());
+    eng_all.step(EngineCommand::Redo).unwrap();
+    assert_eq!(
+        eng_all
+            .sim()
+            .balance(eng_all.state(), cur_gold_all)
+            .unwrap(),
+        125
+    );
+}
+
+struct PanickingHostHandler {
+    var_to_dirty: Id,
+}
+
+impl HostHandler for PanickingHostHandler {
+    fn arg_kind(&self) -> ArgKind {
+        ArgKind::None
+    }
+
+    fn execute(
+        &self,
+        ctx: &mut HostContext<'_>,
+        _effect: Id,
+        _arg: Option<Value>,
+    ) -> Result<Vec<EngineEvent>, RuntimeError> {
+        let _ = ctx.state_mut().set(self.var_to_dirty, Value::Int(999));
+        panic!("host handler boom");
+    }
+}
+
+#[test]
+fn p0_8_panicking_host_handler_returns_typed_error_and_restores_state() {
+    let mut i = Interner::new();
+    let prog_id = i.intern("p.host_panic");
+    let eff_boom = i.intern("eff.boom");
+    let dirty_var = i.intern("dirty");
+    let lbl_safe = i.intern("lbl.safe");
+    let n_menu = i.intern("n_menu");
+    let n_boom = i.intern("n_boom");
+    let n_safe = i.intern("n_safe");
+
+    let prog = ProgramBuilder::new(prog_id)
+        .label(lbl_safe, n_safe)
+        .node(
+            n_menu,
+            Instruction::Menu {
+                text: Some(i.intern("txt.menu")),
+                options: vec![
+                    MenuOption {
+                        label: i.intern("opt.boom"),
+                        condition: None,
+                        effects: Vec::new(),
+                        target: None,
+                    },
+                    MenuOption {
+                        label: i.intern("opt.safe"),
+                        condition: None,
+                        effects: Vec::new(),
+                        target: Some(lbl_safe),
+                    },
+                ],
+            },
+        )
+        .node(
+            n_boom,
+            Instruction::Host {
+                effect: eff_boom,
+                arg: None,
+            },
+        )
+        .node(
+            n_safe,
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: i.intern("txt.safe"),
+            },
+        )
+        .node(i.intern("n_end"), Instruction::End)
+        .build()
+        .unwrap();
+
+    let mut host = HostRegistry::new();
+    host.register(
+        eff_boom,
+        PanickingHostHandler {
+            var_to_dirty: dirty_var,
+        },
+    )
+    .unwrap();
+
+    let bundle = ContentBundle::builder(prog, i)
+        .host_registry(host)
+        .external_vars(vec![dirty_var])
+        .build();
+    let mut eng = Engine::new(bundle, EngineConfig::default(), 42).unwrap();
+
+    let menu = eng.step(EngineCommand::Continue).unwrap();
+    assert_eq!(menu.frame.as_ref().unwrap().node, Some(n_menu));
+    let pre_hash = eng.state_hash();
+    let pre_frame = eng.current_frame().cloned();
+    let pre_undo_len = eng.undo_len();
+
+    // Choosing option 0 triggers the panicking host handler.
+    let err = eng.step(EngineCommand::Choose(0)).unwrap_err();
+    assert!(matches!(
+        err,
+        RuntimeError::HostHandlerPanicked {
+            phase: StepPhase::HostDispatch,
+            effect,
+            ref message,
+        } if effect == eff_boom && message.contains("host handler boom")
+    ));
+
+    // State, frame, mode, and rollback are bit-identical to before the panicking step.
+    assert_eq!(eng.state_hash(), pre_hash);
+    assert_eq!(eng.state().get(dirty_var), None);
+    assert_eq!(eng.current_frame().cloned(), pre_frame);
+    assert_eq!(eng.mode(), Mode::Story);
+    assert_eq!(eng.undo_len(), pre_undo_len);
+
+    // Next normal step succeeds cleanly.
+    let safe_out = eng.step(EngineCommand::Choose(1)).unwrap();
+    assert_eq!(safe_out.frame.as_ref().unwrap().node, Some(n_safe));
 }

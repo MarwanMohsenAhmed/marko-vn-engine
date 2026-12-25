@@ -95,6 +95,9 @@ pub fn serialize_run(
     w.write_key("call_stack", true);
     write_u32_array(&mut w, &story.call_stack);
 
+    w.write_key("ended", true);
+    w.write_bool(story.ended);
+
     w.write_key("scene", true);
     w.write_u32(snap.scene);
 
@@ -263,6 +266,17 @@ pub fn deserialize_run_with_migrations(
             field: "call_stack",
         }));
     }
+    let ended = match obj.remove("ended") {
+        None => false,
+        Some(JsonValue::Bool(b)) => b,
+        Some(other) => {
+            return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+                field: "ended",
+                expected: "boolean",
+                found: other.type_name(),
+            }));
+        }
+    };
 
     let scene = take_u32(&mut obj, "scene")?;
     let anchor = take_u32(&mut obj, "anchor")?;
@@ -320,6 +334,7 @@ pub fn deserialize_run_with_migrations(
         program,
         program_hash,
         call_stack,
+        ended,
     };
 
     Ok(ParsedSave {

@@ -202,6 +202,16 @@ engine, not out of product scope.
   platform bridge code follow the main engine. One team, Houda + Neon
   leading all code writing, Layla co-writing/reviewing (see division
   note below).
+- P0 fix round (post-deep-review triage, base `a1fe62c`): **done and
+  verified locally** — 194/194 workspace tests (+12 regression tests from
+  the 182 baseline), clippy `-D warnings` clean, fmt clean, `last-night-cafe-slice`
+  validates and plays to `0x4a8ba986c17e2ba4`. Fixed all nine P0 items
+  (implicit end persistence, load frame reconstruction, rendered menu choice
+  snapshots, profile overwrite guard, generation-aware/future-safe backup
+  rotation, `StoryOnly` redo clearing on management changes, in-process
+  `SaveStore` locking, host/minigame panic boundaries, and transactional
+  `vn-story::advance` with menu-effect step accounting); full breakdown and
+  pre-1.0 API breaks in `docs/reports/p0-fix-round-report.md`.
 - Layla's six extracted crates are published in this repo under
   `reference/layla-libraries/` with Marko's explicit permission
   (2026-12-25), as a verified snapshot (sha256 in that folder's README),

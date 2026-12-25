@@ -22,6 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use vn_core::Interner;
 use vn_state::{GameState, PersistentProfile};
@@ -31,7 +32,7 @@ use crate::codec::{
     deserialize_profile_with_migrations, deserialize_run_with_migrations, serialize_profile,
     serialize_run, ParsedSave, RunSaveData,
 };
-use crate::envelope::{SaveKind, MAX_SAVE_BYTES};
+use crate::envelope::{parse_envelope_header, SaveKind, CURRENT_FORMAT_VERSION, MAX_SAVE_BYTES};
 use crate::error::{Result, SaveError, SlotTarget};
 use crate::migrate::MigrationChain;
 
@@ -73,6 +74,7 @@ pub struct LoadOutcome<T> {
 pub struct SaveStore {
     root: PathBuf,
     migrations: MigrationChain,
+    lock: Arc<Mutex<()>>,
 }
 
 impl SaveStore {
@@ -100,7 +102,11 @@ impl SaveStore {
                 ),
             });
         }
-        Ok(Self { root, migrations })
+        Ok(Self {
+            root,
+            migrations,
+            lock: Arc::new(Mutex::new(())),
+        })
     }
 
     /// Returns the root directory of this save store.
@@ -133,38 +139,43 @@ impl SaveStore {
         self.root.join("profile.sav.bak")
     }
 
+    /// Returns `true` if either the primary or backup profile file currently exists on disk.
+    #[must_use]
+    pub fn has_profile(&self) -> bool {
+        let _guard = self.lock_store();
+        self.profile_path().exists() || self.profile_backup_path().exists()
+    }
+
     /// Computes the next monotonic generation (`max(valid existing) + 1`, or `1` if none)
     /// for run `slot`.
+    ///
+    /// Refuses with [`SaveError::UnsupportedVersion`] if the primary file carries a future
+    /// format version.
     pub fn next_run_generation(&self, slot: u32) -> Result<u64> {
+        let _guard = self.lock_store();
         let target = SlotTarget::Run(slot);
         let inspection = self.inspect_existing(
             SaveKind::Run,
             &self.slot_path(slot),
             &self.slot_backup_path(slot),
         )?;
-        match inspection.max_valid_gen {
-            Some(g) => g
-                .checked_add(1)
-                .ok_or(SaveError::GenerationOverflow { target }),
-            None => Ok(1),
-        }
+        next_gen_from_inspection(target, &inspection)
     }
 
     /// Computes the next monotonic generation (`max(valid existing) + 1`, or `1` if none)
     /// for the persistent profile.
+    ///
+    /// Refuses with [`SaveError::UnsupportedVersion`] if the primary file carries a future
+    /// format version.
     pub fn next_profile_generation(&self) -> Result<u64> {
+        let _guard = self.lock_store();
         let target = SlotTarget::Profile;
         let inspection = self.inspect_existing(
             SaveKind::Profile,
             &self.profile_path(),
             &self.profile_backup_path(),
         )?;
-        match inspection.max_valid_gen {
-            Some(g) => g
-                .checked_add(1)
-                .ok_or(SaveError::GenerationOverflow { target }),
-            None => Ok(1),
-        }
+        next_gen_from_inspection(target, &inspection)
     }
 
     /// Atomically saves a run (`GameState` + `StorySnapshot`) to `slot` with explicit `generation`.
@@ -248,6 +259,12 @@ impl SaveStore {
         )
     }
 
+    fn lock_store(&self) -> MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn atomic_save(
         &self,
         target: SlotTarget,
@@ -257,8 +274,30 @@ impl SaveStore {
         backup_path: &Path,
         bytes: &[u8],
     ) -> Result<()> {
-        // Check existing valid generations before writing anything to disk.
+        let _store_guard = self.lock_store();
+
+        // Step 1: Inspect existing files and enforce downgrade/generation protection before
+        // writing anything to disk.
         let existing = self.inspect_existing(kind, primary_path, backup_path)?;
+
+        if let FileClassification::FutureVersion { version, .. } = existing.primary {
+            return Err(SaveError::UnsupportedVersion {
+                version,
+                current: CURRENT_FORMAT_VERSION,
+            });
+        }
+        if let FileClassification::Corrupt {
+            header_generation: Some(hdr_gen),
+        } = existing.primary
+        {
+            if generation <= hdr_gen {
+                return Err(SaveError::GenerationRegression {
+                    target,
+                    provided: generation,
+                    existing: hdr_gen,
+                });
+            }
+        }
         if let Some(newest) = existing.max_valid_gen {
             if generation <= newest {
                 return Err(SaveError::GenerationRegression {
@@ -286,10 +325,22 @@ impl SaveStore {
         // Explicitly close handle before rename (required on Windows, clean on Unix).
         drop(temp_file);
 
-        // Step 3: If primary exists and is valid (or no valid backup would be destroyed),
-        // rotate primary -> .bak. If primary is corrupt while a valid .bak already exists,
-        // skip Step 3 so the valid .bak is never overwritten by corrupt bytes.
-        if primary_path.exists() && (existing.primary_valid || !existing.backup_valid) {
+        // Step 3: Rotate primary -> .bak ONLY if primary is valid and either backup is
+        // missing/corrupt or primary's generation is strictly greater than backup's generation.
+        // Never overwrite a backup whose generation >= primary, never overwrite a future-version
+        // backup, and never rotate a corrupt primary over a backup.
+        let should_rotate = match (&existing.primary, &existing.backup) {
+            (
+                FileClassification::Valid { .. },
+                FileClassification::Missing | FileClassification::Corrupt { .. },
+            ) => true,
+            (
+                FileClassification::Valid { generation: p_gen },
+                FileClassification::Valid { generation: b_gen },
+            ) => p_gen > b_gen,
+            _ => false,
+        };
+        if should_rotate && primary_path.exists() {
             fs::rename(primary_path, backup_path).map_err(|source| SaveError::Io {
                 path: primary_path.to_path_buf(),
                 operation: "rename_primary_to_backup",
@@ -316,25 +367,45 @@ impl SaveStore {
         primary_path: &Path,
         backup_path: &Path,
     ) -> Result<SlotInspection> {
-        let primary_gen = self.validate_file_generation(kind, primary_path)?;
-        let backup_gen = self.validate_file_generation(kind, backup_path)?;
-        let max_valid_gen = match (primary_gen, backup_gen) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let primary = self.classify_file(kind, primary_path)?;
+        let backup = self.classify_file(kind, backup_path)?;
+        let max_valid_gen = match (&primary, &backup) {
+            (
+                FileClassification::Valid { generation: a },
+                FileClassification::Valid { generation: b },
+            ) => Some((*a).max(*b)),
+            (FileClassification::Valid { generation: a }, _) => Some(*a),
+            (_, FileClassification::Valid { generation: b }) => Some(*b),
+            _ => None,
         };
         Ok(SlotInspection {
+            primary,
+            backup,
             max_valid_gen,
-            primary_valid: primary_gen.is_some(),
-            backup_valid: backup_gen.is_some(),
         })
     }
 
-    fn validate_file_generation(&self, kind: SaveKind, path: &Path) -> Result<Option<u64>> {
-        let Some(bytes) = read_file_bounded(path)? else {
-            return Ok(None);
+    fn classify_file(&self, kind: SaveKind, path: &Path) -> Result<FileClassification> {
+        let bytes = match read_file_bounded(path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(FileClassification::Missing),
+            Err(SaveError::InputTooLarge { .. }) => {
+                return Ok(FileClassification::Corrupt {
+                    header_generation: None,
+                });
+            }
+            Err(err) => return Err(err),
         };
+
+        let header = parse_envelope_header(&bytes).ok();
+        if let Some(hdr) = header {
+            if hdr.version > CURRENT_FORMAT_VERSION {
+                return Ok(FileClassification::FutureVersion {
+                    version: hdr.version,
+                });
+            }
+        }
+
         let mut scratch = Interner::new();
         let res = match kind {
             SaveKind::Run => {
@@ -346,7 +417,12 @@ impl SaveStore {
                     .map(|p| p.generation)
             }
         };
-        Ok(res.ok())
+        match res {
+            Ok(generation) => Ok(FileClassification::Valid { generation }),
+            Err(_) => Ok(FileClassification::Corrupt {
+                header_generation: header.filter(|h| h.kind == kind).map(|h| h.generation),
+            }),
+        }
     }
 
     fn load_pair<T, F>(
@@ -360,6 +436,7 @@ impl SaveStore {
     where
         F: Fn(&[u8], &mut Interner, &MigrationChain) -> Result<ParsedSave<T>>,
     {
+        let _store_guard = self.lock_store();
         let primary_state = probe_file(primary_path, &self.migrations, &decode);
         let backup_state = probe_file(backup_path, &self.migrations, &decode);
 
@@ -428,10 +505,39 @@ impl SaveStore {
     }
 }
 
+enum FileClassification {
+    Missing,
+    Valid { generation: u64 },
+    FutureVersion { version: u32 },
+    Corrupt { header_generation: Option<u64> },
+}
+
 struct SlotInspection {
+    primary: FileClassification,
+    backup: FileClassification,
     max_valid_gen: Option<u64>,
-    primary_valid: bool,
-    backup_valid: bool,
+}
+
+fn next_gen_from_inspection(target: SlotTarget, inspection: &SlotInspection) -> Result<u64> {
+    if let FileClassification::FutureVersion { version, .. } = inspection.primary {
+        return Err(SaveError::UnsupportedVersion {
+            version,
+            current: CURRENT_FORMAT_VERSION,
+        });
+    }
+    let mut floor = inspection.max_valid_gen;
+    if let FileClassification::Corrupt {
+        header_generation: Some(hdr_gen),
+    } = inspection.primary
+    {
+        floor = Some(floor.map_or(hdr_gen, |g| g.max(hdr_gen)));
+    }
+    match floor {
+        Some(g) => g
+            .checked_add(1)
+            .ok_or(SaveError::GenerationOverflow { target }),
+        None => Ok(1),
+    }
 }
 
 enum FileProbe {

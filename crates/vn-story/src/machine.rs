@@ -107,16 +107,18 @@ pub struct StepOutcome {
 /// live in [`GameState`], while monotonic seen-node tracking lives in [`PersistentProfile`].
 ///
 /// # Step Atomicity & Rollback
-/// Because `Set` instructions and choice effects mutate [`GameState`] as they run,
-/// callers that require atomic step rollback on error or player undo should checkpoint
-/// [`GameState`] via [`vn_state::Rollback::checkpoint`] **before** calling
-/// [`StoryMachine::advance`]. If rollback must cross `Call`/`Return` boundaries,
-/// pair each rollback checkpoint with [`StoryMachine::to_snapshot`] and restore via
-/// [`StoryMachine::restore_snapshot`].
+/// [`StoryMachine::advance`] is transactional: if any evaluation, menu, limit, or
+/// state error occurs during a step, [`GameState`], [`PersistentProfile`], the call
+/// stack, the ended flag, and the rendered menu snapshot are left bit-identically
+/// unchanged. Callers that support player undo/redo should checkpoint [`GameState`]
+/// via [`vn_state::Rollback::checkpoint`] **before** calling [`StoryMachine::advance`],
+/// pairing it with [`StoryMachine::to_snapshot`] and [`StoryMachine::restore_snapshot`].
 #[derive(Debug, Clone)]
 pub struct StoryMachine {
     program: Program,
     call_stack: Vec<Id>,
+    ended: bool,
+    rendered_menu: Option<(Id, Vec<usize>)>,
     step_limit: usize,
     max_call_depth: usize,
 }
@@ -129,6 +131,8 @@ impl StoryMachine {
         Self {
             program,
             call_stack: Vec::new(),
+            ended: false,
+            rendered_menu: None,
             step_limit: DEFAULT_STEP_LIMIT,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
         }
@@ -156,6 +160,8 @@ impl StoryMachine {
         Ok(Self {
             program,
             call_stack: Vec::new(),
+            ended: false,
+            rendered_menu: None,
             step_limit,
             max_call_depth,
         })
@@ -191,6 +197,8 @@ impl StoryMachine {
         Ok(Self {
             program,
             call_stack,
+            ended: snapshot.ended,
+            rendered_menu: None,
             step_limit,
             max_call_depth,
         })
@@ -210,6 +218,8 @@ impl StoryMachine {
     pub fn restore_snapshot(&mut self, snapshot: &StorySnapshot) -> Result<(), StoryError> {
         let call_stack = snapshot.validate(&self.program, self.max_call_depth)?;
         self.call_stack = call_stack;
+        self.ended = snapshot.ended;
+        self.rendered_menu = None;
         Ok(())
     }
 
@@ -261,6 +271,149 @@ impl StoryMachine {
         &self.call_stack
     }
 
+    /// Returns `true` if the program has terminated (explicitly or via implicit fall-off).
+    #[must_use]
+    pub const fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Returns a clone of the cached rendered-menu visible-option snapshot, if resting on a menu.
+    #[must_use]
+    pub fn rendered_menu_snapshot(&self) -> Option<(Id, Vec<usize>)> {
+        self.rendered_menu.clone()
+    }
+
+    /// Restores a previously captured rendered-menu snapshot (used by runtime rollback/error recovery).
+    pub fn restore_rendered_menu(&mut self, snapshot: Option<(Id, Vec<usize>)>) {
+        self.rendered_menu = snapshot;
+    }
+
+    /// Reconstructs the resting blocking [`Frame`] purely from `state` and this machine's
+    /// ended state, without executing any instructions, effects, cues, host commands, or
+    /// marking any node as seen.
+    ///
+    /// - Returns `Ok(None)` when the program has not started (`state.anchor().is_none() && !self.ended`).
+    /// - Returns `Ok(Some(FrameKind::End))` with `node: None` when the program ended implicitly.
+    /// - When resting on a `Menu`, evaluates option conditions against `state` and caches
+    ///   the resulting visible-option snapshot so a subsequent [`Input::Choose`] resolves
+    ///   against what was rendered.
+    pub fn reconstruct_frame(&mut self, state: &GameState) -> Result<Option<Frame>, StoryError> {
+        match state.anchor() {
+            None => {
+                if self.ended {
+                    if state.scene() != Some(self.program.id()) {
+                        return Err(StoryError::ProgramMismatch {
+                            expected: self.program.id(),
+                            found: state.scene(),
+                        });
+                    }
+                    self.rendered_menu = None;
+                    Ok(Some(Frame {
+                        node: None,
+                        kind: FrameKind::End,
+                        speaker: None,
+                        face: None,
+                        text: None,
+                        screen: None,
+                        options: Vec::new(),
+                    }))
+                } else {
+                    self.rendered_menu = None;
+                    Ok(None)
+                }
+            }
+            Some(anchor_id) => {
+                if state.scene() != Some(self.program.id()) {
+                    return Err(StoryError::ProgramMismatch {
+                        expected: self.program.id(),
+                        found: state.scene(),
+                    });
+                }
+                let anchor_idx = self
+                    .program
+                    .index_of(anchor_id)
+                    .ok_or(StoryError::UnknownNode { node: anchor_id })?;
+                let node = self
+                    .program
+                    .node_at(anchor_idx)
+                    .ok_or(StoryError::UnknownNode { node: anchor_id })?;
+
+                match &node.instruction {
+                    CompiledInstruction::Say {
+                        speaker,
+                        face,
+                        text,
+                    } => {
+                        self.rendered_menu = None;
+                        Ok(Some(Frame {
+                            node: Some(anchor_id),
+                            kind: FrameKind::Say,
+                            speaker: *speaker,
+                            face: *face,
+                            text: Some(*text),
+                            screen: None,
+                            options: Vec::new(),
+                        }))
+                    }
+                    CompiledInstruction::Menu { text, options } => {
+                        let visible_indices =
+                            collect_visible_option_indices(anchor_id, options, state)?;
+                        if visible_indices.is_empty() {
+                            return Err(StoryError::NoVisibleOptions { node: anchor_id });
+                        }
+                        let frame_options = visible_indices
+                            .iter()
+                            .enumerate()
+                            .map(|(visible_index, &authored_idx)| FrameOption {
+                                visible_index,
+                                label: options[authored_idx].label,
+                            })
+                            .collect();
+                        self.rendered_menu = Some((anchor_id, visible_indices));
+                        Ok(Some(Frame {
+                            node: Some(anchor_id),
+                            kind: FrameKind::Menu,
+                            speaker: None,
+                            face: None,
+                            text: *text,
+                            screen: None,
+                            options: frame_options,
+                        }))
+                    }
+                    CompiledInstruction::Screen { screen } => {
+                        self.rendered_menu = None;
+                        Ok(Some(Frame {
+                            node: Some(anchor_id),
+                            kind: FrameKind::Screen,
+                            speaker: None,
+                            face: None,
+                            text: None,
+                            screen: Some(*screen),
+                            options: Vec::new(),
+                        }))
+                    }
+                    CompiledInstruction::End | CompiledInstruction::Return => {
+                        self.rendered_menu = None;
+                        Ok(Some(Frame {
+                            node: Some(anchor_id),
+                            kind: FrameKind::End,
+                            speaker: None,
+                            face: None,
+                            text: None,
+                            screen: None,
+                            options: Vec::new(),
+                        }))
+                    }
+                    _ => Err(StoryError::InvalidInput {
+                        node: Some(anchor_id),
+                        expected: "blocking node anchor",
+                        received: "reconstruct_frame",
+                    }),
+                }
+            }
+        }
+    }
+
     /// Advances the story machine by one blocking step using `input`.
     ///
     /// - If `state.anchor()` is `None`, `Input::Continue` starts execution at
@@ -283,15 +436,55 @@ impl StoryMachine {
         profile: &mut PersistentProfile,
         input: Input,
     ) -> Result<StepOutcome, StoryError> {
+        let mut trial_state = state.clone();
+        let mut trial_profile = profile.clone();
+        let mut trial_call_stack = self.call_stack.clone();
+        let mut trial_ended = self.ended;
+        let mut trial_rendered_menu = self.rendered_menu.clone();
+
+        let outcome = self.advance_inner(
+            &mut trial_state,
+            &mut trial_profile,
+            &mut trial_call_stack,
+            &mut trial_ended,
+            &mut trial_rendered_menu,
+            input,
+        )?;
+
+        *state = trial_state;
+        *profile = trial_profile;
+        self.call_stack = trial_call_stack;
+        self.ended = trial_ended;
+        self.rendered_menu = trial_rendered_menu;
+        Ok(outcome)
+    }
+
+    fn advance_inner(
+        &self,
+        state: &mut GameState,
+        profile: &mut PersistentProfile,
+        call_stack: &mut Vec<Id>,
+        ended: &mut bool,
+        rendered_menu: &mut Option<(Id, Vec<usize>)>,
+        input: Input,
+    ) -> Result<StepOutcome, StoryError> {
         let mut cues = Vec::new();
         let mut host_commands = Vec::new();
         let mut visited = Vec::new();
+        let mut steps: usize = 0;
+
+        if *ended {
+            return Err(StoryError::ProgramEnded {
+                node: state.anchor(),
+            });
+        }
 
         // Phase 1: determine the starting node index for this step from current position + input.
         let mut pc: Option<usize> = match state.anchor() {
             None => match input {
                 Input::Continue => {
-                    self.call_stack.clear();
+                    call_stack.clear();
+                    *rendered_menu = None;
                     Some(self.program.entry_index())
                 }
                 Input::Choose(_) => {
@@ -321,7 +514,10 @@ impl StoryMachine {
                 match &resting.instruction {
                     CompiledInstruction::Say { .. } | CompiledInstruction::Screen { .. } => {
                         match input {
-                            Input::Continue => self.next_index(anchor_idx),
+                            Input::Continue => {
+                                *rendered_menu = None;
+                                self.next_index(anchor_idx)
+                            }
                             Input::Choose(_) => {
                                 return Err(StoryError::InvalidInput {
                                     node: Some(anchor_id),
@@ -333,23 +529,36 @@ impl StoryMachine {
                     }
                     CompiledInstruction::Menu { options, .. } => match input {
                         Input::Choose(visible_idx) => {
-                            let visible = collect_visible_options(anchor_id, options, state)?;
-                            if visible.is_empty() {
+                            let visible_indices = match rendered_menu {
+                                Some((menu_id, indices)) if *menu_id == anchor_id => {
+                                    indices.clone()
+                                }
+                                _ => collect_visible_option_indices(anchor_id, options, state)?,
+                            };
+                            if visible_indices.is_empty() {
                                 return Err(StoryError::NoVisibleOptions { node: anchor_id });
                             }
-                            let chosen =
-                                *visible
-                                    .get(visible_idx)
-                                    .ok_or(StoryError::ChoiceOutOfRange {
-                                        node: anchor_id,
-                                        index: visible_idx,
-                                        visible_count: visible.len(),
-                                    })?;
+                            let authored_idx = *visible_indices.get(visible_idx).ok_or(
+                                StoryError::ChoiceOutOfRange {
+                                    node: anchor_id,
+                                    index: visible_idx,
+                                    visible_count: visible_indices.len(),
+                                },
+                            )?;
+                            let chosen = &options[authored_idx];
 
                             for effect in &chosen.effects {
+                                if steps >= self.step_limit {
+                                    return Err(StoryError::StepLimitExceeded {
+                                        limit: self.step_limit,
+                                        node: anchor_id,
+                                    });
+                                }
+                                steps += 1;
                                 apply_effect(anchor_id, effect, state, &mut host_commands)?;
                             }
 
+                            *rendered_menu = None;
                             match &chosen.target {
                                 Some(target) => Some(target.index),
                                 None => self.next_index(anchor_idx),
@@ -364,7 +573,9 @@ impl StoryMachine {
                         }
                     },
                     CompiledInstruction::End | CompiledInstruction::Return => {
-                        return Err(StoryError::ProgramEnded { node: anchor_id });
+                        return Err(StoryError::ProgramEnded {
+                            node: Some(anchor_id),
+                        });
                     }
                     _ => {
                         // A valid machine never rests on a non-blocking instruction unless
@@ -380,7 +591,6 @@ impl StoryMachine {
         };
 
         // Phase 2: execute non-blocking instructions until a blocking frame or implicit end.
-        let mut steps: usize = 0;
         while let Some(idx) = pc {
             let node = self
                 .program
@@ -408,6 +618,8 @@ impl StoryMachine {
                     set_position(state, self.program.id(), Some(node_id))?;
                     mark_seen(profile, node_id)?;
                     visited.push(node_id);
+                    *ended = false;
+                    *rendered_menu = None;
                     return Ok(StepOutcome {
                         frame: Frame {
                             node: Some(node_id),
@@ -424,22 +636,24 @@ impl StoryMachine {
                     });
                 }
                 CompiledInstruction::Menu { text, options } => {
-                    let visible = collect_visible_options(node_id, options, state)?;
-                    if visible.is_empty() {
+                    let visible_indices = collect_visible_option_indices(node_id, options, state)?;
+                    if visible_indices.is_empty() {
                         return Err(StoryError::NoVisibleOptions { node: node_id });
                     }
-                    let frame_options = visible
+                    let frame_options = visible_indices
                         .iter()
                         .enumerate()
-                        .map(|(visible_index, opt)| FrameOption {
+                        .map(|(visible_index, &authored_idx)| FrameOption {
                             visible_index,
-                            label: opt.label,
+                            label: options[authored_idx].label,
                         })
                         .collect();
 
                     set_position(state, self.program.id(), Some(node_id))?;
                     mark_seen(profile, node_id)?;
                     visited.push(node_id);
+                    *ended = false;
+                    *rendered_menu = Some((node_id, visible_indices));
                     return Ok(StepOutcome {
                         frame: Frame {
                             node: Some(node_id),
@@ -458,6 +672,8 @@ impl StoryMachine {
                 CompiledInstruction::Screen { screen } => {
                     set_position(state, self.program.id(), Some(node_id))?;
                     visited.push(node_id);
+                    *ended = false;
+                    *rendered_menu = None;
                     return Ok(StepOutcome {
                         frame: Frame {
                             node: Some(node_id),
@@ -476,6 +692,8 @@ impl StoryMachine {
                 CompiledInstruction::End => {
                     set_position(state, self.program.id(), Some(node_id))?;
                     visited.push(node_id);
+                    *ended = true;
+                    *rendered_menu = None;
                     return Ok(StepOutcome {
                         frame: Frame {
                             node: Some(node_id),
@@ -509,19 +727,19 @@ impl StoryMachine {
                 }
                 CompiledInstruction::Call { target } => {
                     if let Some(return_idx) = self.next_index(idx) {
-                        if self.call_stack.len() >= self.max_call_depth {
+                        if call_stack.len() >= self.max_call_depth {
                             return Err(StoryError::CallStackOverflow {
                                 node: Some(node_id),
                                 max_depth: self.max_call_depth,
                             });
                         }
                         if let Some(return_node) = self.program.node_at(return_idx) {
-                            self.call_stack.push(return_node.id);
+                            call_stack.push(return_node.id);
                         }
                     }
                     pc = Some(target.index);
                 }
-                CompiledInstruction::Return => match self.call_stack.pop() {
+                CompiledInstruction::Return => match call_stack.pop() {
                     Some(return_node_id) => {
                         let return_idx = self.program.index_of(return_node_id).ok_or(
                             StoryError::UnknownNode {
@@ -533,6 +751,8 @@ impl StoryMachine {
                     None => {
                         set_position(state, self.program.id(), Some(node_id))?;
                         visited.push(node_id);
+                        *ended = true;
+                        *rendered_menu = None;
                         return Ok(StepOutcome {
                             frame: Frame {
                                 node: Some(node_id),
@@ -585,6 +805,8 @@ impl StoryMachine {
 
         // Fell off the end of the node list: implicit end.
         set_position(state, self.program.id(), None)?;
+        *ended = true;
+        *rendered_menu = None;
         Ok(StepOutcome {
             frame: Frame {
                 node: None,
@@ -607,13 +829,13 @@ impl StoryMachine {
     }
 }
 
-fn collect_visible_options<'a>(
+fn collect_visible_option_indices(
     node_id: Id,
-    options: &'a [CompiledMenuOption],
+    options: &[CompiledMenuOption],
     state: &GameState,
-) -> Result<Vec<&'a CompiledMenuOption>, StoryError> {
+) -> Result<Vec<usize>, StoryError> {
     let mut visible = Vec::with_capacity(options.len());
-    for opt in options {
+    for (idx, opt) in options.iter().enumerate() {
         let is_visible = match &opt.condition {
             Some(cond) => cond.eval_bool(state).map_err(|source| StoryError::Eval {
                 node: node_id,
@@ -622,7 +844,7 @@ fn collect_visible_options<'a>(
             None => true,
         };
         if is_visible {
-            visible.push(opt);
+            visible.push(idx);
         }
     }
     Ok(visible)
@@ -744,7 +966,7 @@ mod tests {
         assert_eq!(
             vm.advance(&mut state, &mut profile, Input::Continue)
                 .unwrap_err(),
-            StoryError::ProgramEnded { node: id(20) }
+            StoryError::ProgramEnded { node: Some(id(20)) }
         );
     }
 

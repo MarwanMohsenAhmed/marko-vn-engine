@@ -619,7 +619,7 @@ fn call_return_nesting_empty_return_depth_cap_step_limit_and_jump_if() {
             vm.advance(&mut state, &mut profile, Input::Continue)
                 .unwrap_err(),
             StoryError::ProgramEnded {
-                node: expected_end_node
+                node: Some(expected_end_node)
             }
         );
     }
@@ -1322,4 +1322,266 @@ fn tail_call_at_final_node_executes_and_ends_cleanly() {
         .unwrap();
     assert_eq!(o2.frame.kind, FrameKind::End);
     assert_eq!(o2.frame.node, Some(id(11)));
+}
+
+// ===========================================================================
+// P0 regression tests
+// ===========================================================================
+
+#[test]
+fn p0_1_implicit_falloff_end_does_not_restart_and_persists_across_snapshot() {
+    let prog = ProgramBuilder::new(id(10))
+        .node(
+            id(100),
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(500),
+            },
+        )
+        .build()
+        .unwrap();
+
+    let mut vm = StoryMachine::new(prog.clone());
+    let mut state = GameState::new(7);
+    let mut profile = PersistentProfile::new();
+
+    // Start -> Say
+    let out1 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(out1.frame.kind, FrameKind::Say);
+    assert!(!vm.is_ended());
+
+    // Continue -> implicit fall-off End
+    let out2 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(out2.frame.kind, FrameKind::End);
+    assert_eq!(out2.frame.node, None);
+    assert!(vm.is_ended());
+    let ended_hash = state.state_hash();
+
+    // Further Continue and Choose must return ProgramEnded, never restart.
+    assert_eq!(
+        vm.advance(&mut state, &mut profile, Input::Continue)
+            .unwrap_err(),
+        StoryError::ProgramEnded { node: None }
+    );
+    assert_eq!(
+        vm.advance(&mut state, &mut profile, Input::Choose(0))
+            .unwrap_err(),
+        StoryError::ProgramEnded { node: None }
+    );
+    assert_eq!(state.state_hash(), ended_hash);
+    assert_eq!(state.anchor(), None);
+
+    // Snapshot roundtrip preserves ended state and resting End frame.
+    let snap = vm.to_snapshot();
+    assert!(snap.ended);
+    let mut restored = StoryMachine::from_snapshot(prog, &snap).unwrap();
+    assert!(restored.is_ended());
+    let frame = restored.reconstruct_frame(&state).unwrap().unwrap();
+    assert_eq!(frame.kind, FrameKind::End);
+    assert_eq!(frame.node, None);
+    assert_eq!(
+        restored
+            .advance(&mut state, &mut profile, Input::Continue)
+            .unwrap_err(),
+        StoryError::ProgramEnded { node: None }
+    );
+}
+
+#[test]
+fn p0_3_menu_choice_resolves_against_rendered_snapshot_after_state_mutation() {
+    let mut interner = Interner::new();
+    let flag = interner.intern("flag");
+    let picked = interner.intern("picked");
+
+    let prog = ProgramBuilder::new(id(20))
+        .node(
+            id(100),
+            Instruction::Menu {
+                text: Some(id(500)),
+                options: vec![
+                    MenuOption {
+                        label: id(501),
+                        condition: Some(Expr::parse("flag == true", &mut interner).unwrap()),
+                        effects: vec![Effect::Set {
+                            name: picked,
+                            expr: Expr::parse("1", &mut interner).unwrap(),
+                        }],
+                        target: None,
+                    },
+                    MenuOption {
+                        label: id(502),
+                        condition: None,
+                        effects: vec![Effect::Set {
+                            name: picked,
+                            expr: Expr::parse("2", &mut interner).unwrap(),
+                        }],
+                        target: None,
+                    },
+                ],
+            },
+        )
+        .node(id(101), Instruction::End)
+        .build()
+        .unwrap();
+
+    let mut vm = StoryMachine::new(prog);
+    let mut state = GameState::new(11);
+    let mut profile = PersistentProfile::new();
+    state.set(flag, Value::Bool(true)).unwrap();
+    state.set(picked, Value::Int(0)).unwrap();
+
+    // Render menu while flag == true: both options visible ([0: opt A, 1: opt B]).
+    let menu = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(menu.frame.kind, FrameKind::Menu);
+    assert_eq!(menu.frame.options.len(), 2);
+
+    // Flip flag to false AFTER menu render, BEFORE Choose(0).
+    state.set(flag, Value::Bool(false)).unwrap();
+
+    // Out-of-range is judged against the rendered snapshot (2 options), not live state (1).
+    assert_eq!(
+        vm.advance(&mut state, &mut profile, Input::Choose(2))
+            .unwrap_err(),
+        StoryError::ChoiceOutOfRange {
+            node: id(100),
+            index: 2,
+            visible_count: 2,
+        }
+    );
+
+    // Choosing index 0 MUST run originally displayed Option A (picked = 1), not Option B (2).
+    let out = vm
+        .advance(&mut state, &mut profile, Input::Choose(0))
+        .unwrap();
+    assert_eq!(out.frame.kind, FrameKind::End);
+    assert_eq!(state.get_int(picked), Ok(1));
+}
+
+#[test]
+fn p0_9_advance_is_transactional_on_error_and_counts_menu_effects_toward_step_limit() {
+    let mut interner = Interner::new();
+    let counter = interner.intern("counter");
+    let unlock = interner.intern("unlock");
+
+    let lbl_menu2 = id(200);
+    let prog = ProgramBuilder::new(id(30))
+        .label(lbl_menu2, id(101))
+        .node(
+            id(100),
+            Instruction::Menu {
+                text: Some(id(500)),
+                options: vec![MenuOption {
+                    label: id(501),
+                    condition: None,
+                    effects: vec![Effect::Set {
+                        name: counter,
+                        expr: Expr::parse("counter + 10", &mut interner).unwrap(),
+                    }],
+                    target: Some(lbl_menu2),
+                }],
+            },
+        )
+        .node(
+            id(101),
+            Instruction::Menu {
+                text: Some(id(502)),
+                options: vec![MenuOption {
+                    label: id(503),
+                    condition: Some(Expr::parse("unlock == true", &mut interner).unwrap()),
+                    effects: Vec::new(),
+                    target: None,
+                }],
+            },
+        )
+        .node(id(102), Instruction::End)
+        .build()
+        .unwrap();
+
+    let mut vm = StoryMachine::new(prog.clone());
+    let mut state = GameState::new(13);
+    let mut profile = PersistentProfile::new();
+    state.set(counter, Value::Int(0)).unwrap();
+    state.set(unlock, Value::Bool(false)).unwrap();
+
+    let _ = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(state.anchor(), Some(id(100)));
+    let pre_hash = state.state_hash();
+
+    // Target menu has zero visible options -> error, and counter must remain 0.
+    assert_eq!(
+        vm.advance(&mut state, &mut profile, Input::Choose(0))
+            .unwrap_err(),
+        StoryError::NoVisibleOptions { node: id(101) }
+    );
+    assert_eq!(state.get_int(counter), Ok(0));
+    assert_eq!(state.state_hash(), pre_hash);
+    assert_eq!(state.anchor(), Some(id(100)));
+
+    // Fix condition and retry -> succeeds with effect applied exactly once.
+    state.set(unlock, Value::Bool(true)).unwrap();
+    let out = vm
+        .advance(&mut state, &mut profile, Input::Choose(0))
+        .unwrap();
+    assert_eq!(out.frame.kind, FrameKind::Menu);
+    assert_eq!(out.frame.node, Some(id(101)));
+    assert_eq!(state.get_int(counter), Ok(10));
+
+    // Menu effects must count toward step_limit and remain transactional on breach.
+    let prog_eff = ProgramBuilder::new(id(31))
+        .node(
+            id(100),
+            Instruction::Menu {
+                text: Some(id(500)),
+                options: vec![MenuOption {
+                    label: id(501),
+                    condition: None,
+                    effects: vec![
+                        Effect::Set {
+                            name: counter,
+                            expr: Expr::parse("counter + 1", &mut interner).unwrap(),
+                        },
+                        Effect::Set {
+                            name: counter,
+                            expr: Expr::parse("counter + 1", &mut interner).unwrap(),
+                        },
+                        Effect::Set {
+                            name: counter,
+                            expr: Expr::parse("counter + 1", &mut interner).unwrap(),
+                        },
+                    ],
+                    target: None,
+                }],
+            },
+        )
+        .node(id(101), Instruction::End)
+        .build()
+        .unwrap();
+
+    let mut limited_vm = StoryMachine::with_step_limit(prog_eff, 2).unwrap();
+    let mut st2 = GameState::new(15);
+    let mut pr2 = PersistentProfile::new();
+    st2.set(counter, Value::Int(0)).unwrap();
+    let _ = limited_vm
+        .advance(&mut st2, &mut pr2, Input::Continue)
+        .unwrap();
+
+    assert_eq!(
+        limited_vm
+            .advance(&mut st2, &mut pr2, Input::Choose(0))
+            .unwrap_err(),
+        StoryError::StepLimitExceeded {
+            limit: 2,
+            node: id(100),
+        }
+    );
+    assert_eq!(st2.get_int(counter), Ok(0));
 }

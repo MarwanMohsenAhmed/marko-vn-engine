@@ -41,8 +41,8 @@ pub use crate::codec::{
     RNG_ALGO_XOSHIRO256SS_V1,
 };
 pub use crate::envelope::{
-    format_envelope, parse_envelope, EnvelopeHeader, SaveKind, CURRENT_FORMAT_VERSION,
-    ENVELOPE_MAGIC, MAX_SAVE_BYTES,
+    format_envelope, parse_envelope, parse_envelope_header, EnvelopeHeader, SaveKind,
+    CURRENT_FORMAT_VERSION, ENVELOPE_MAGIC, MAX_SAVE_BYTES,
 };
 pub use crate::error::{ParseErrorKind, Result, SaveError, SchemaErrorKind, SlotTarget};
 pub use crate::json::{parse_json, JsonValue, MAX_JSON_DEPTH};

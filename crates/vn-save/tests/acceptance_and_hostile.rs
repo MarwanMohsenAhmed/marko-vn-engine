@@ -356,6 +356,7 @@ fn serialization_is_byte_deterministic_and_insertion_order_independent() {
         program: 10,
         program_hash: 0xdead_beef_cafe_babe,
         call_stack: vec![101, 102],
+        ended: false,
     };
 
     let bytes1 = serialize_run(1, &s1, &story, &int1).unwrap();
@@ -439,6 +440,7 @@ fn float_bit_exactness_and_non_finite_rejection() {
         program: 1,
         program_hash: 1,
         call_stack: vec![],
+        ended: false,
     };
 
     let bytes = serialize_run(1, &state, &story, &interner).unwrap();
@@ -1061,6 +1063,7 @@ fn store_save_load_generations_fallback_corruption_and_temp_cleanup() {
         program: 100,
         program_hash: 555,
         call_stack: vec![1001],
+        ended: false,
     };
 
     // Missing slot is NotFound (distinct from corrupt).
@@ -1232,6 +1235,7 @@ fn unicode_arabic_emoji_and_escapes_roundtrip_exactly() {
         program: 1,
         program_hash: 999,
         call_stack: vec![],
+        ended: false,
     };
 
     let bytes = serialize_run(1, &state, &story, &interner).unwrap();
@@ -1321,6 +1325,7 @@ fn profile_hostile_inputs_and_serialize_missing_name_rejected() {
         program: 1,
         program_hash: 1,
         call_stack: vec![],
+        ended: false,
     };
     assert!(matches!(
         serialize_run(1, &state, &story, &empty_interner),
@@ -1364,4 +1369,235 @@ fn profile_hostile_inputs_and_serialize_missing_name_rejected() {
             found: "run"
         })
     ));
+}
+
+// ===========================================================================
+// P0 regression tests
+// ===========================================================================
+
+#[test]
+fn p0_1_implicit_end_persists_through_save_load_and_old_saves_default_ended_false() {
+    let mut interner = Interner::new();
+    let coins = interner.intern("coins");
+    let mut state = GameState::new(42);
+    state.set(coins, Value::Int(5)).unwrap();
+    state.set_position(Some(id(100)), None).unwrap();
+
+    let ended_story = StorySnapshot {
+        program: 100,
+        program_hash: 0x1234_5678,
+        call_stack: Vec::new(),
+        ended: true,
+    };
+
+    let bytes = serialize_run(1, &state, &ended_story, &interner).unwrap();
+    let mut fresh = Interner::new();
+    let loaded = deserialize_run(&bytes, &mut fresh).unwrap();
+    assert!(loaded.data.story.ended);
+
+    // Old v1 save without "ended" field must still load with ended == false.
+    let legacy_payload = r#"{"version":1,"kind":"run","generation":"1","program":100,"program_hash":"1","call_stack":[],"scene":100,"anchor":0,"clock_minutes":"0","rng":"xoshiro256ss-v1","rng_state":["1","2","3","4"],"names":[],"vars":[]}"#;
+    let legacy_bytes = format_envelope(1, SaveKind::Run, 1, legacy_payload);
+    let mut fresh2 = Interner::new();
+    let legacy_loaded = deserialize_run(&legacy_bytes, &mut fresh2).unwrap();
+    assert!(!legacy_loaded.data.story.ended);
+}
+
+#[test]
+fn p0_5_backup_rotation_respects_generation_order_and_protects_future_and_corrupt_saves() {
+    let mut interner = Interner::new();
+    let coins = interner.intern("coins");
+    let story = StorySnapshot {
+        program: 100,
+        program_hash: 777,
+        call_stack: Vec::new(),
+        ended: false,
+    };
+    let make_bytes = |gen: u64, val: i64| -> Vec<u8> {
+        let mut st = GameState::new(11);
+        st.set(coins, Value::Int(val)).unwrap();
+        serialize_run(gen, &st, &story, &interner).unwrap()
+    };
+
+    // Case 1: primary gen 10, backup gen 5, incoming gen 11 -> backup becomes gen 10, primary becomes gen 11.
+    {
+        let tmp = TempTestDir::new("p0_5_case1");
+        let store = SaveStore::open(tmp.path()).unwrap();
+        fs::write(store.slot_path(0), make_bytes(10, 100)).unwrap();
+        fs::write(store.slot_backup_path(0), make_bytes(5, 50)).unwrap();
+
+        let mut st11 = GameState::new(11);
+        st11.set(coins, Value::Int(110)).unwrap();
+        store.save_run(0, 11, &st11, &story, &interner).unwrap();
+
+        let mut int_p = Interner::new();
+        let primary = deserialize_run(&fs::read(store.slot_path(0)).unwrap(), &mut int_p).unwrap();
+        let mut int_b = Interner::new();
+        let backup =
+            deserialize_run(&fs::read(store.slot_backup_path(0)).unwrap(), &mut int_b).unwrap();
+        assert_eq!(primary.generation, 11);
+        assert_eq!(backup.generation, 10);
+    }
+
+    // Case 2: primary gen 5, backup gen 10, incoming gen 11 -> backup stays gen 10, primary becomes gen 11.
+    {
+        let tmp = TempTestDir::new("p0_5_case2");
+        let store = SaveStore::open(tmp.path()).unwrap();
+        fs::write(store.slot_path(0), make_bytes(5, 50)).unwrap();
+        let gen10_bytes = make_bytes(10, 100);
+        fs::write(store.slot_backup_path(0), &gen10_bytes).unwrap();
+
+        let mut st11 = GameState::new(11);
+        st11.set(coins, Value::Int(110)).unwrap();
+        store.save_run(0, 11, &st11, &story, &interner).unwrap();
+
+        let mut int_p = Interner::new();
+        let primary = deserialize_run(&fs::read(store.slot_path(0)).unwrap(), &mut int_p).unwrap();
+        assert_eq!(primary.generation, 11);
+        assert_eq!(
+            fs::read(store.slot_backup_path(0)).unwrap(),
+            gen10_bytes,
+            "newer backup (gen 10) must not be overwritten by older primary (gen 5)"
+        );
+    }
+
+    // Case 3: future-version primary + valid backup -> save refused, both files byte-identical.
+    {
+        let tmp = TempTestDir::new("p0_5_case3");
+        let store = SaveStore::open(tmp.path()).unwrap();
+        let future_bytes = format_envelope(
+            CURRENT_FORMAT_VERSION + 1,
+            SaveKind::Run,
+            5,
+            r#"{"version":2,"kind":"run","generation":"5","future_field":true}"#,
+        );
+        let backup_bytes = make_bytes(3, 30);
+        fs::write(store.slot_path(0), &future_bytes).unwrap();
+        fs::write(store.slot_backup_path(0), &backup_bytes).unwrap();
+
+        let mut st11 = GameState::new(11);
+        st11.set(coins, Value::Int(110)).unwrap();
+        let err = store.save_run(0, 11, &st11, &story, &interner).unwrap_err();
+        assert!(matches!(
+            err,
+            SaveError::UnsupportedVersion {
+                version: 2,
+                current: 1
+            }
+        ));
+        assert_eq!(fs::read(store.slot_path(0)).unwrap(), future_bytes);
+        assert_eq!(fs::read(store.slot_backup_path(0)).unwrap(), backup_bytes);
+        assert_eq!(count_temp_files(tmp.path()), 0);
+    }
+
+    // Case 4: corrupt primary + valid backup -> backup preserved, new primary valid.
+    {
+        let tmp = TempTestDir::new("p0_5_case4");
+        let store = SaveStore::open(tmp.path()).unwrap();
+        let backup_bytes = make_bytes(5, 50);
+        fs::write(store.slot_path(0), b"totally corrupt garbage bytes").unwrap();
+        fs::write(store.slot_backup_path(0), &backup_bytes).unwrap();
+
+        let mut st6 = GameState::new(11);
+        st6.set(coins, Value::Int(60)).unwrap();
+        store.save_run(0, 6, &st6, &story, &interner).unwrap();
+
+        let mut int_p = Interner::new();
+        let primary = deserialize_run(&fs::read(store.slot_path(0)).unwrap(), &mut int_p).unwrap();
+        assert_eq!(primary.generation, 6);
+        assert_eq!(fs::read(store.slot_backup_path(0)).unwrap(), backup_bytes);
+    }
+
+    // Case 5: corrupt primary with readable header gen newer than incoming -> refused, both untouched.
+    {
+        let tmp = TempTestDir::new("p0_5_case5");
+        let store = SaveStore::open(tmp.path()).unwrap();
+        let corrupt_newer =
+            format_envelope(CURRENT_FORMAT_VERSION, SaveKind::Run, 20, "{not valid json");
+        let backup_bytes = make_bytes(5, 50);
+        fs::write(store.slot_path(0), &corrupt_newer).unwrap();
+        fs::write(store.slot_backup_path(0), &backup_bytes).unwrap();
+
+        let mut st6 = GameState::new(11);
+        st6.set(coins, Value::Int(60)).unwrap();
+        let err = store.save_run(0, 6, &st6, &story, &interner).unwrap_err();
+        assert!(matches!(
+            err,
+            SaveError::GenerationRegression {
+                target: SlotTarget::Run(0),
+                provided: 6,
+                existing: 20,
+            }
+        ));
+        assert_eq!(fs::read(store.slot_path(0)).unwrap(), corrupt_newer);
+        assert_eq!(fs::read(store.slot_backup_path(0)).unwrap(), backup_bytes);
+    }
+}
+
+#[test]
+fn p0_7_concurrent_saves_and_loads_are_serialized_with_highest_gen_primary() {
+    let tmp = TempTestDir::new("p0_7_concurrent");
+    let store = SaveStore::open(tmp.path()).unwrap();
+
+    let mut interner = Interner::new();
+    let coins = interner.intern("coins");
+    let story = StorySnapshot {
+        program: 100,
+        program_hash: 999,
+        call_stack: Vec::new(),
+        ended: false,
+    };
+
+    // Seed generation 1 so a backup is guaranteed once a higher save succeeds.
+    let mut seed_state = GameState::new(1);
+    seed_state.set(coins, Value::Int(1)).unwrap();
+    store
+        .save_run(0, 1, &seed_state, &story, &interner)
+        .unwrap();
+
+    let thread_count = 8usize;
+    let per_thread = 4u64;
+    let max_gen = 1 + (thread_count as u64) * per_thread;
+
+    let mut handles = Vec::new();
+    for t in 0..thread_count {
+        let store_clone = store.clone();
+        let story_clone = story.clone();
+        let interner_clone = interner.clone();
+        handles.push(std::thread::spawn(move || {
+            for k in 0..per_thread {
+                let gen = 2 + (k * (thread_count as u64)) + (t as u64);
+                let mut st = GameState::new(gen);
+                st.set(coins, Value::Int(gen as i64)).unwrap();
+                match store_clone.save_run(0, gen, &st, &story_clone, &interner_clone) {
+                    Ok(()) | Err(SaveError::GenerationRegression { .. }) => {}
+                    Err(other) => panic!("unexpected concurrent save error: {other}"),
+                }
+                let mut load_int = Interner::new();
+                let loaded = store_clone
+                    .load_run(0, &mut load_int)
+                    .expect("concurrent load must never observe torn file");
+                assert!(loaded.generation >= 1);
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("worker thread must not panic");
+    }
+
+    assert_eq!(count_temp_files(tmp.path()), 0);
+
+    let mut final_int = Interner::new();
+    let final_load = store.load_run(0, &mut final_int).unwrap();
+    assert_eq!(final_load.source, LoadSource::Primary);
+    assert!(!final_load.fell_back);
+    assert_eq!(final_load.generation, max_gen);
+
+    // Backup must exist and be a valid save strictly older than primary.
+    let bak_bytes = fs::read(store.slot_backup_path(0)).unwrap();
+    let mut bak_int = Interner::new();
+    let bak_parsed = deserialize_run(&bak_bytes, &mut bak_int).unwrap();
+    assert!(bak_parsed.generation < max_gen);
+    assert!(bak_parsed.generation >= 1);
 }

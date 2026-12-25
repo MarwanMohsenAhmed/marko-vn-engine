@@ -1,20 +1,23 @@
-//! Paired rollback synchronizing [`vn_state::Rollback`] with [`vn_story::StorySnapshot`]
-//! and resting [`vn_story::Frame`].
+//! Paired rollback synchronizing [`vn_state::Rollback`] with [`vn_story::StorySnapshot`],
+//! resting [`vn_story::Frame`], and cached rendered-menu snapshots.
 
 use std::collections::VecDeque;
 
+use vn_core::Id;
 use vn_state::{GameState, Rollback};
 use vn_story::{Frame, StoryMachine, StorySnapshot};
 
 use crate::error::{RuntimeError, StepPhase};
 
-/// Paired undo/redo checkpoint stack keeping `GameState`, `StorySnapshot`, and
-/// resting `Option<Frame>` in strict lockstep.
+type StoryCheckpoint = (StorySnapshot, Option<Frame>, Option<(Id, Vec<usize>)>);
+
+/// Paired undo/redo checkpoint stack keeping `GameState`, `StorySnapshot`, resting
+/// `Option<Frame>`, and rendered-menu snapshots in strict lockstep.
 #[derive(Debug, Clone)]
 pub(crate) struct PairedRollback {
     state_rollback: Rollback,
-    story_undo: VecDeque<(StorySnapshot, Option<Frame>)>,
-    story_redo: Vec<(StorySnapshot, Option<Frame>)>,
+    story_undo: VecDeque<StoryCheckpoint>,
+    story_redo: Vec<StoryCheckpoint>,
 }
 
 impl PairedRollback {
@@ -35,12 +38,19 @@ impl PairedRollback {
         state: &GameState,
         story: StorySnapshot,
         frame: Option<Frame>,
+        rendered_menu: Option<(Id, Vec<usize>)>,
     ) {
         self.state_rollback.checkpoint(state);
         if self.story_undo.len() == self.state_rollback.capacity() {
             self.story_undo.pop_front();
         }
-        self.story_undo.push_back((story, frame));
+        self.story_undo.push_back((story, frame, rendered_menu));
+        self.story_redo.clear();
+    }
+
+    /// Clears pending redo history without recording a new undo checkpoint.
+    pub(crate) fn clear_redo(&mut self) {
+        self.state_rollback.clear_redo();
         self.story_redo.clear();
     }
 
@@ -52,10 +62,11 @@ impl PairedRollback {
         story: &mut StoryMachine,
         current_frame: &mut Option<Frame>,
     ) -> Result<bool, RuntimeError> {
-        let Some((prev_story, prev_frame)) = self.story_undo.back().cloned() else {
+        let Some((prev_story, prev_frame, prev_menu)) = self.story_undo.back().cloned() else {
             return Ok(false);
         };
         let cur_story = story.to_snapshot();
+        let cur_menu = story.rendered_menu_snapshot();
         // Validate story restore before mutating GameState so undo is atomic.
         story
             .restore_snapshot(&prev_story)
@@ -63,12 +74,13 @@ impl PairedRollback {
                 phase: StepPhase::Rollback,
                 source,
             })?;
+        story.restore_rendered_menu(prev_menu);
         let restored = self.state_rollback.undo(state);
         debug_assert!(restored, "PairedRollback stacks must stay synchronized");
         let _ = self.story_undo.pop_back();
         let cur_frame = current_frame.take();
         *current_frame = prev_frame;
-        self.story_redo.push((cur_story, cur_frame));
+        self.story_redo.push((cur_story, cur_frame, cur_menu));
         Ok(true)
     }
 
@@ -79,22 +91,24 @@ impl PairedRollback {
         story: &mut StoryMachine,
         current_frame: &mut Option<Frame>,
     ) -> Result<bool, RuntimeError> {
-        let Some((next_story, next_frame)) = self.story_redo.last().cloned() else {
+        let Some((next_story, next_frame, next_menu)) = self.story_redo.last().cloned() else {
             return Ok(false);
         };
         let cur_story = story.to_snapshot();
+        let cur_menu = story.rendered_menu_snapshot();
         story
             .restore_snapshot(&next_story)
             .map_err(|source| RuntimeError::Story {
                 phase: StepPhase::Rollback,
                 source,
             })?;
+        story.restore_rendered_menu(next_menu);
         let restored = self.state_rollback.redo(state);
         debug_assert!(restored, "PairedRollback stacks must stay synchronized");
         let _ = self.story_redo.pop();
         let cur_frame = current_frame.take();
         *current_frame = next_frame;
-        self.story_undo.push_back((cur_story, cur_frame));
+        self.story_undo.push_back((cur_story, cur_frame, cur_menu));
         Ok(true)
     }
 
@@ -110,7 +124,7 @@ impl PairedRollback {
         self.state_rollback.can_undo()
     }
 
-    /// Returns `true` if at least one redo checkpoint is available.
+    /// Returns `true` if at least one redo state is available.
     pub(crate) fn can_redo(&self) -> bool {
         self.state_rollback.can_redo()
     }

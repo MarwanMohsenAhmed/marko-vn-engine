@@ -23,6 +23,8 @@ pub struct StorySnapshot {
     pub program_hash: u64,
     /// Raw [`Id::raw`] return node IDs on the call stack (bottom to top).
     pub call_stack: Vec<u32>,
+    /// Whether the program has terminated (explicitly or via implicit fall-off).
+    pub ended: bool,
 }
 
 impl StorySnapshot {
@@ -33,6 +35,7 @@ impl StorySnapshot {
             program: machine.program().id().raw(),
             program_hash: machine.program().content_hash(),
             call_stack: machine.call_stack().iter().map(|id| id.raw()).collect(),
+            ended: machine.is_ended(),
         }
     }
 
