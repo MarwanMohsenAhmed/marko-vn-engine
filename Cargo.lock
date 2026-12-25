@@ -12,3 +12,11 @@ version = "0.1.0"
 dependencies = [
  "vn-core",
 ]
+
+[[package]]
+name = "vn-story"
+version = "0.1.0"
+dependencies = [
+ "vn-core",
+ "vn-state",
+]

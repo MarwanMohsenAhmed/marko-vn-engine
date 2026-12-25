@@ -1,0 +1,9 @@
+[package]
+name = "vn-story"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic, pure visual-novel story virtual machine for the Marko VN Engine"
+
+[dependencies]
+vn-core = { path = "../vn-core" }
+vn-state = { path = "../vn-state" }

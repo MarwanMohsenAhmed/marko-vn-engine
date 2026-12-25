@@ -67,6 +67,21 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
   clean. Unified GameState + persistent profile (never rolled back) +
   atomic rollback ring buffer + snapshot DTOs with hostile-import
   validation. Report in `docs/reports/02-vn-state-report.md`.
+- Library 3 `vn-story`: **done and verified locally** 2026-12-25 — 20/20
+  tests (7 unit + 13 integration), workspace total 72/72, clippy and fmt
+  clean. Pure story machine over `vn-state`: stable authoring-time node
+  IDs (raw indices never exposed), blocking-instruction VM with 10,000
+  step limit, visible-only choice indexing, ordered effects, cues and
+  host commands as output data, errors propagate with node context, and
+  snapshots carry a deterministic program content hash so a modified
+  script under the same ID is rejected on load (Layla's self-flag,
+  adopted). Guide was written only after reviewing Layla's extracted
+  APIs under the contract condition; review in
+  `docs/reviews/layla-story-save-api-review.md`, Neon report in
+  `docs/reports/03-vn-story-report.md`. Known boundary: rollback across a
+  Call/Return must pair `vn-state` Rollback checkpoints with
+  `StoryMachine::to_snapshot`/`restore_snapshot` (call stack lives in the
+  machine); `vn-runtime` will own that pairing.
 - Division of work approved by Marwan 2026-12-25, with one condition:
   **one API contract, this public repo is the reference.** We + Neon build
   the clean `vn-core`/`vn-state`/`vn-story`/`vn-save` here; Layla owns

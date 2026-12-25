@@ -118,3 +118,21 @@ activation, rollback). Generalize only what a second game proves shared.
   before our `vn-story` guide; her integration proof against these
   crates). Next step is blocked only on her API evidence, requested with
   an exact checklist; unassigned-library ownership proposed to her.
+- 2026-12-25: Layla's API evidence arrived in full (story/save surfaces,
+  scene example, save sample, then core/story/save/media-ui-platform
+  guides). Reviewed and roasted in
+  `docs/reviews/layla-story-save-api-review.md` with four addenda:
+  adopted her blocking VM, step limit, visible-choice semantics, ordered
+  effects, atomic-save basics, host-effect registry point, and program
+  content hash; rejected raw-pc snapshots, VM-owned variables, story→UI/
+  media dependency, silent failure modes, host jump override,
+  presentation state in saves, Python runtime semantics, and tolerant
+  parsing without migrations. Largest open contract question: native
+  shells with a JNI/FFI bridge vs unified Rust shell, to be decided with
+  Marko before `vn-runtime` design; Layla took it to him.
+- 2026-12-25: Library 3 `vn-story` delivered by Neon (11:36–11:45 EET,
+  content-hash amendment relayed and incorporated mid-build) and verified
+  locally: 20/20 tests, workspace 72/72, clippy/fmt clean, no ui/media
+  dependency, no HashMap/Rc in source. Integrated as `crates/vn-story`;
+  report archived at `docs/reports/03-vn-story-report.md`. Next:
+  Library 4 `vn-save` under the review's durability/migration positions.
