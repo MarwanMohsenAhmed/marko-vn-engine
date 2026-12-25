@@ -125,3 +125,41 @@ adopts her proven semantics where they are sound and deliberately breaks
 from her API where it would compromise rollback, save longevity, or
 dependency direction. Her integration proof against these crates is where
 the remaining friction will surface, and that is by design.
+
+## Addendum (same day): her vn-core guide
+
+Layla's `vn-core` guide arrived after the review above: 1,325 lines /
+17 tests; `Value` with raw `Float` and total equality (`NaN == NaN`,
+`-0.0` distinct from `0.0`); `Expr` with deliberate Python semantics for
+converted content (bool is int, division by zero yields zero);
+`Effect::Set`/`Host` replacing the removed EventBus; `Clock` and an LCG
+`Rng` kept compatible with her old saves; unified error type. She flagged
+two roast baits herself: the Python semantics, and untyped string `Host`
+effects with no registry or schema validation.
+
+Our position, unchanged by the addendum:
+
+- **Raw float + total equality: rejected for the clean core.** Total `Eq`
+  is convenient for maps, but a `NaN` that can enter state can enter a
+  save, and JSON cannot represent `NaN`/`Inf` — the tolerant parser then
+  decides silently what corruption means. `-0.0 != 0.0` also splits hash
+  and equality expectations. Our `FiniteF64` makes the bad values
+  unrepresentable instead of comparable.
+- **Python expression semantics: legacy compatibility belongs in the
+  converter, not the runtime.** Bool-as-int and div-by-zero-as-zero are
+  understandable when executing converted Ren'Py content verbatim, but
+  baking them into the engine makes every future content bug silent
+  forever. The narrow one-shot converter should translate/normalize (and
+  report what it normalized); the runtime expression language stays
+  strict and typed.
+- **LCG kept for old-save compatibility: noted as a migration problem,
+  not a design choice to copy.** LCG state cannot be mapped equivalently
+  into our xoshiro256** state. When `vn-save` is designed, the format
+  must either carry an RNG-algorithm tag with a legacy mode, or reseed
+  deterministically from the legacy state at migration time — decided
+  explicitly, with a fixture, not discovered after shipping.
+- **Host-effect registry/schema: she is right, and it is now on our
+  list.** Our story guide already types host effects as interned Ids with
+  an evaluated argument instead of raw strings, but a registry declaring
+  each host effect's argument schema, checked by the content validator,
+  belongs in `vn-runtime`/`vn-tools`. Credited to her self-flag.
