@@ -1,0 +1,8 @@
+[package]
+name = "vn-state"
+version = "0.1.0"
+edition = "2021"
+description = "Unified deterministic simulation state, persistent profile, atomic rollback, and snapshot DTOs for the Marko VN Engine"
+
+[dependencies]
+vn-core = { path = "../vn-core" }

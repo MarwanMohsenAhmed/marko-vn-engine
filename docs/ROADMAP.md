@@ -98,3 +98,18 @@ activation, rollback). Generalize only what a second game proves shared.
   Integrated as `crates/vn-core` in a Cargo workspace; report archived at
   `docs/reports/01-vn-core-report.md`. Library 2 `vn-state` guide written
   and sent to Neon with the real `vn-core` source as its path dependency.
+- 2026-12-25: Layla reported her parallel extraction track (from Marko's
+  working Rust game; her numbers, not yet independently verified):
+  vn-core 1,414 lines/20 tests (with a pre-critique typed EventBus to be
+  removed), vn-story 2,187/14, vn-save 1,907/18, 207/207 tests total,
+  ~15.8–15.9 MB APK tried by Marko on weak Android. She proposed, by
+  Marko's delegation, a division: we+Neon build clean core/state/story/
+  save in this public repo; she owns media/ui/platform/Arabic RTL and
+  integration proof on real content; roast each other at stabilization
+  points. Marwan's approval pending, with the proposed condition of one
+  API contract (this repo as reference, her story/save APIs reviewed
+  before our guides, her integration proof against these crates).
+- 2026-12-25: Library 2 `vn-state` delivered by Neon (11:17–11:22 EET)
+  and verified locally: 20/20 tests, workspace 52/52, clippy/fmt clean.
+  Integrated as `crates/vn-state`; report archived at
+  `docs/reports/02-vn-state-report.md`.

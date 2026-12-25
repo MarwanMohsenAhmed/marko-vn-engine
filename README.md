@@ -62,5 +62,12 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
   (FiniteF64 wrapper, strict Value equality with exact expression
   comparison, two-tier comparison precedence, flat-arena AST) were accepted
   as improvements; full report in `docs/reports/01-vn-core-report.md`.
-- Library 2 `vn-state`: guide written, Neon implementation requested
-  2026-12-25.
+- Library 2 `vn-state`: **done and verified locally** 2026-12-25 — 20/20
+  tests (11 unit + 9 integration), workspace total 52/52, clippy and fmt
+  clean. Unified GameState + persistent profile (never rolled back) +
+  atomic rollback ring buffer + snapshot DTOs with hostile-import
+  validation. Report in `docs/reports/02-vn-state-report.md`.
+- Next: coordination split with Layla (she extracts media/ui/platform/
+  Arabic from Marko's working Rust game; we build the clean core/state/
+  story/save here) pending Marwan's approval, and her API evidence for
+  story/save review before those guides are written.

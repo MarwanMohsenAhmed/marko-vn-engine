@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "vn-core"
 version = "0.1.0"
+
+[[package]]
+name = "vn-state"
+version = "0.1.0"
+dependencies = [
+ "vn-core",
+]
