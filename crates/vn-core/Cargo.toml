@@ -1,0 +1,7 @@
+[package]
+name = "vn-core"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic core primitives and pure expression engine for the Marko VN Engine"
+
+[dependencies]

@@ -56,5 +56,11 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
 
 ## Status
 
-- Phase 0/1 in progress. Library 1 (`vn-core`) guide written; Neon
-  implementation requested 2026-12-25.
+- Library 1 `vn-core`: **done and verified locally** 2026-12-25 — 32/32
+  tests (24 unit + 8 integration), clippy `-D warnings` clean, fmt clean,
+  std-only, `#![forbid(unsafe_code)]`. Neon's deviations from the guide
+  (FiniteF64 wrapper, strict Value equality with exact expression
+  comparison, two-tier comparison precedence, flat-arena AST) were accepted
+  as improvements; full report in `docs/reports/01-vn-core-report.md`.
+- Library 2 `vn-state`: guide written, Neon implementation requested
+  2026-12-25.

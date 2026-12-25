@@ -89,3 +89,12 @@ activation, rollback). Generalize only what a second game proves shared.
   pushes. Layla is also building engines in parallel; her progress and a
   coordination split (race/compare vs divide libraries vs build/review)
   were requested on 2026-12-25 and are pending her evidence-backed reply.
+  Layla clarified she is not building libraries in parallel in this shared
+  path (no code/repo/tests from her side yet); her role is coordination and
+  relaying Marko's decisions, and she took the coordination question to
+  Marko. Our vn-core → vn-state sequence continues regardless.
+- 2026-12-25: Library 1 `vn-core` delivered by Neon (11:06–11:16 EET) and
+  verified locally on rustc 1.100.1: 32/32 tests, clippy and fmt clean.
+  Integrated as `crates/vn-core` in a Cargo workspace; report archived at
+  `docs/reports/01-vn-core-report.md`. Library 2 `vn-state` guide written
+  and sent to Neon with the real `vn-core` source as its path dependency.
