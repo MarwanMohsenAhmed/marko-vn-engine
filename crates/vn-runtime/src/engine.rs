@@ -1,0 +1,1755 @@
+//! Core [`Engine`] orchestrator: startup validation, atomic fixed-order stepping,
+//! presence join, achievements, minigames, paired rollback, and save/load coordination.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use vn_actor::ActorCatalog;
+use vn_core::{Id, Interner, Value};
+use vn_save::{LoadOutcome, SaveStore};
+use vn_sim::{Grant, SimCatalog, SimError};
+use vn_state::{GameState, PersistentProfile};
+use vn_story::{Cue, Frame, HostCommand, Input, Program, StoryMachine, StorySnapshot};
+use vn_world::WorldCatalog;
+
+use crate::bundle::ContentBundle;
+use crate::config::{
+    AchievementRewardPolicy, CheckpointPolicy, EngineConfig, PresencePolicy, MAX_ACHIEVEMENTS,
+};
+use crate::error::{
+    ConditionOwner, MinigameBudgetKind, RuntimeError, StartupIssue, StepPhase, VarCatalogOwner,
+};
+use crate::host::{HostContext, HostRegistry};
+use crate::minigame::{
+    fork_rng, MinigameFrame, MinigameInput, MinigameOutcome, MinigameRegistry, MinigameSession,
+    MinigameStatus,
+};
+use crate::rollback::PairedRollback;
+use crate::types::{
+    AchievementDef, ActorPresence, DeferredRewardReason, EngineCommand, EngineEvent, EngineOutput,
+    Mode,
+};
+
+/// Saved pre-entry state held while a minigame session is active so abort, budget-exceeded,
+/// or post-completion rollback can restore the exact pre-entry boundary.
+struct StoryStepResult {
+    frame: Frame,
+    cues: Vec<Cue>,
+    visited: Vec<Id>,
+    events: Vec<EngineEvent>,
+}
+
+struct ValidatedStartup {
+    achievements: Vec<AchievementDef>,
+    owned_vars: BTreeSet<Id>,
+    known_vars: BTreeSet<Id>,
+}
+
+struct ActiveMinigame {
+    id: Id,
+    session: Box<dyn MinigameSession>,
+    steps_taken: u64,
+    pre_entry_state: GameState,
+    pre_entry_story: StorySnapshot,
+    pre_entry_frame: Option<Frame>,
+    pre_entry_profile: PersistentProfile,
+    pre_entry_mode: Mode,
+}
+
+/// Deterministic headless orchestrator owning one running game instance.
+///
+/// # Threading & FFI Contract
+/// `Engine` is `Send` (all owned catalogs, state, registries, and sessions are `Send`)
+/// and `!Sync` (all stepping takes `&mut self`). Native shells (Android JNI, Windows FFI)
+/// must own the `Engine` on a single dedicated thread (or guard it externally) and wrap
+/// FFI calls with `std::panic::catch_unwind`. `Engine` itself never panics on hostile
+/// content, state, or commands.
+pub struct Engine {
+    actors: ActorCatalog,
+    world: WorldCatalog,
+    sim: SimCatalog,
+    achievements: Vec<AchievementDef>,
+    owned_vars: BTreeSet<Id>,
+    known_vars: BTreeSet<Id>,
+    host_registry: HostRegistry,
+    minigame_registry: MinigameRegistry,
+    interner: Interner,
+    config: EngineConfig,
+    state: GameState,
+    profile: PersistentProfile,
+    story: StoryMachine,
+    current_frame: Option<Frame>,
+    rollback: PairedRollback,
+    mode: Mode,
+    active_minigame: Option<ActiveMinigame>,
+    save_store: Option<SaveStore>,
+    run_generations: BTreeMap<u32, u64>,
+    profile_generation: u64,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("mode", &self.mode)
+            .field("state_hash", &self.state.state_hash())
+            .field("undo_len", &self.rollback.undo_len())
+            .field("redo_len", &self.rollback.redo_len())
+            .field("has_save_store", &self.save_store.is_some())
+            .finish()
+    }
+}
+
+impl Engine {
+    /// Validates `bundle` and `config`, initializes fresh catalog state with `seed`,
+    /// and returns a ready [`Engine`] in [`Mode::Story`].
+    pub fn new(
+        bundle: ContentBundle,
+        config: EngineConfig,
+        seed: u64,
+    ) -> Result<Self, RuntimeError> {
+        Self::construct(bundle, config, seed, None)
+    }
+
+    /// Validates `bundle` and `config`, attaches `save_store`, initializes fresh
+    /// catalog state with `seed`, and returns a ready [`Engine`] in [`Mode::Story`].
+    pub fn with_save_store(
+        bundle: ContentBundle,
+        config: EngineConfig,
+        seed: u64,
+        save_store: SaveStore,
+    ) -> Result<Self, RuntimeError> {
+        Self::construct(bundle, config, seed, Some(save_store))
+    }
+
+    fn construct(
+        bundle: ContentBundle,
+        config: EngineConfig,
+        seed: u64,
+        save_store: Option<SaveStore>,
+    ) -> Result<Self, RuntimeError> {
+        let ValidatedStartup {
+            achievements,
+            owned_vars,
+            known_vars,
+        } = validate_startup(&bundle, &config)?;
+
+        let rollback =
+            PairedRollback::with_capacity(config.rollback_capacity).map_err(|source| {
+                RuntimeError::Core {
+                    phase: StepPhase::Startup,
+                    context: "rollback_capacity",
+                    source,
+                }
+            })?;
+
+        let (state, story) = init_fresh_run(
+            &bundle.program,
+            &bundle.actors,
+            &bundle.world,
+            &bundle.sim,
+            &config,
+            seed,
+            StepPhase::Startup,
+        )?;
+
+        Ok(Self {
+            actors: bundle.actors,
+            world: bundle.world,
+            sim: bundle.sim,
+            achievements,
+            owned_vars,
+            known_vars,
+            host_registry: bundle.host_registry,
+            minigame_registry: bundle.minigame_registry,
+            interner: bundle.interner,
+            config,
+            state,
+            profile: PersistentProfile::new(),
+            story,
+            current_frame: None,
+            rollback,
+            mode: Mode::Story,
+            active_minigame: None,
+            save_store,
+            run_generations: BTreeMap::new(),
+            profile_generation: 0,
+        })
+    }
+
+    /// Attaches or replaces the [`SaveStore`] used by `Save`/`Load` and profile persistence.
+    pub fn attach_save_store(&mut self, store: SaveStore) {
+        self.save_store = Some(store);
+    }
+
+    /// Read-only access to the live [`GameState`].
+    #[must_use]
+    pub const fn state(&self) -> &GameState {
+        &self.state
+    }
+
+    /// Read-only access to the cross-run [`PersistentProfile`].
+    #[must_use]
+    pub const fn profile(&self) -> &PersistentProfile {
+        &self.profile
+    }
+
+    /// Read-only access to the bundle [`Interner`].
+    #[must_use]
+    pub const fn interner(&self) -> &Interner {
+        &self.interner
+    }
+
+    /// Active [`Mode`] of the engine.
+    #[must_use]
+    pub const fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Active [`EngineConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// Read-only access to [`ActorCatalog`].
+    #[must_use]
+    pub const fn actors(&self) -> &ActorCatalog {
+        &self.actors
+    }
+
+    /// Read-only access to [`WorldCatalog`].
+    #[must_use]
+    pub const fn world(&self) -> &WorldCatalog {
+        &self.world
+    }
+
+    /// Read-only access to [`SimCatalog`].
+    #[must_use]
+    pub const fn sim(&self) -> &SimCatalog {
+        &self.sim
+    }
+
+    /// Read-only access to the loaded story [`Program`].
+    #[must_use]
+    pub const fn program(&self) -> &Program {
+        self.story.program()
+    }
+
+    /// Current resting story [`Frame`], if any.
+    #[must_use]
+    pub const fn current_frame(&self) -> Option<&Frame> {
+        self.current_frame.as_ref()
+    }
+
+    /// Deterministic 64-bit hash of the live [`GameState`].
+    #[must_use]
+    pub fn state_hash(&self) -> u64 {
+        self.state.state_hash()
+    }
+
+    /// Returns `true` if `Undo` can currently restore a prior checkpoint (or abort a minigame).
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.active_minigame.is_some() || self.rollback.can_undo()
+    }
+
+    /// Returns `true` if `Redo` can currently re-apply an undone checkpoint.
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.active_minigame.is_none() && self.rollback.can_redo()
+    }
+
+    /// Number of paired undo checkpoints currently buffered.
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.rollback.undo_len()
+    }
+
+    /// Number of paired redo checkpoints currently buffered.
+    #[must_use]
+    pub fn redo_len(&self) -> usize {
+        self.rollback.redo_len()
+    }
+
+    // -----------------------------------------------------------------------
+    // Pure presence queries (world schedules × actor placement)
+    // -----------------------------------------------------------------------
+
+    /// Computes an actor's scheduled, explicitly placed, and effective location under
+    /// [`EngineConfig::presence_policy`]. Pure query — performs no mutation.
+    pub fn effective_location(&self, actor: Id) -> Result<ActorPresence, RuntimeError> {
+        let Some(actor_def) = self.actors.actor(actor) else {
+            return Err(RuntimeError::Actor {
+                phase: StepPhase::Query,
+                effect: None,
+                source: if actor.is_valid() {
+                    vn_actor::ActorError::UnknownActor { actor }
+                } else {
+                    vn_actor::ActorError::InvalidId { field: "actor" }
+                },
+            });
+        };
+
+        let scheduled = self.world.scheduled_location(actor, self.state.clock());
+        let (has_location_var, placed) = if actor_def.location_var.is_some() {
+            let loc = self
+                .actors
+                .get_location(&self.state, actor)
+                .map_err(|source| RuntimeError::Actor {
+                    phase: StepPhase::Query,
+                    effect: None,
+                    source,
+                })?;
+            (true, loc)
+        } else {
+            (false, None)
+        };
+
+        let effective = match self.config.presence_policy {
+            PresencePolicy::PlacementWinsWhenSet => placed.or(scheduled),
+            PresencePolicy::PlacementWins => {
+                if has_location_var {
+                    placed
+                } else {
+                    scheduled
+                }
+            }
+            PresencePolicy::ScheduleWins => scheduled.or(placed),
+        };
+
+        Ok(ActorPresence {
+            actor,
+            scheduled,
+            placed,
+            effective,
+        })
+    }
+
+    /// Returns all actors whose effective location equals `location` under
+    /// [`EngineConfig::presence_policy`], in ascending actor ID order. Pure query.
+    pub fn actors_present(&self, location: Id) -> Result<Vec<ActorPresence>, RuntimeError> {
+        if !location.is_valid() {
+            return Err(RuntimeError::World {
+                phase: StepPhase::Query,
+                effect: None,
+                source: vn_world::WorldError::InvalidId { field: "location" },
+            });
+        }
+        if self.world.location(location).is_none() {
+            return Err(RuntimeError::World {
+                phase: StepPhase::Query,
+                effect: None,
+                source: vn_world::WorldError::UnknownLocation { location },
+            });
+        }
+
+        let mut present = Vec::new();
+        for actor_def in self.actors.actors() {
+            let presence = self.effective_location(actor_def.id)?;
+            if presence.effective == Some(location) {
+                present.push(presence);
+            }
+        }
+        Ok(present)
+    }
+
+    // -----------------------------------------------------------------------
+    // Standalone profile persistence
+    // -----------------------------------------------------------------------
+
+    /// Persists [`PersistentProfile`] to the attached [`SaveStore`] with a strictly
+    /// monotonic generation counter, returning the written generation.
+    pub fn save_profile(&mut self) -> Result<u64, RuntimeError> {
+        let Some(store) = self.save_store.as_ref() else {
+            return Err(RuntimeError::SaveStoreNotConfigured);
+        };
+        let gen = next_monotonic_gen(
+            store
+                .next_profile_generation()
+                .map_err(|source| RuntimeError::Save {
+                    phase: StepPhase::Save,
+                    source,
+                })?,
+            self.profile_generation,
+            vn_save::SlotTarget::Profile,
+        )?;
+        store
+            .save_profile(gen, &self.profile, &self.interner)
+            .map_err(|source| RuntimeError::Save {
+                phase: StepPhase::Save,
+                source,
+            })?;
+        self.profile_generation = gen;
+        Ok(gen)
+    }
+
+    /// Loads and validates [`PersistentProfile`] from the attached [`SaveStore`].
+    ///
+    /// Rejects saves introducing variable names absent from the engine [`Interner`];
+    /// on any error the live profile and interner remain untouched.
+    pub fn load_profile(&mut self) -> Result<LoadOutcome<()>, RuntimeError> {
+        let Some(store) = self.save_store.as_ref() else {
+            return Err(RuntimeError::SaveStoreNotConfigured);
+        };
+        let mut trial_interner = self.interner.clone();
+        let outcome =
+            store
+                .load_profile(&mut trial_interner)
+                .map_err(|source| RuntimeError::Save {
+                    phase: StepPhase::Load,
+                    source,
+                })?;
+
+        check_no_foreign_interned_names(&self.interner, &trial_interner)?;
+
+        self.profile = outcome.data;
+        self.profile_generation = self.profile_generation.max(outcome.generation);
+        Ok(LoadOutcome {
+            data: (),
+            source: outcome.source,
+            generation: outcome.generation,
+            fell_back: outcome.fell_back,
+            source_version: outcome.source_version,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Main atomic step entry point
+    // -----------------------------------------------------------------------
+
+    /// Executes one atomic engine command in the current [`Mode`].
+    ///
+    /// On any error during story advancement, management mutation, host dispatch,
+    /// trigger evaluation, or achievement evaluation, `GameState`, `StoryMachine`,
+    /// `PersistentProfile`, and `Mode` are restored bit-identically to their pre-step
+    /// state and rollback history is untouched.
+    pub fn step(&mut self, command: EngineCommand) -> Result<EngineOutput, RuntimeError> {
+        self.check_mode_legality(&command)?;
+
+        match command {
+            EngineCommand::OpenScreen { screen } => self.exec_open_screen(screen),
+            EngineCommand::CloseScreen => self.exec_close_screen(),
+            EngineCommand::StartMinigame { id, params } => self.exec_start_minigame(id, &params),
+            EngineCommand::MinigameInput(input) => self.exec_minigame_input(input),
+            EngineCommand::Save { slot } => self.exec_save(slot),
+            EngineCommand::Load { slot } => self.exec_load(slot),
+            EngineCommand::Undo => self.exec_undo(),
+            EngineCommand::Redo => self.exec_redo(),
+            EngineCommand::NewGame { seed } => self.exec_new_game(seed),
+            EngineCommand::Continue => self.exec_story_step(Input::Continue),
+            EngineCommand::Choose(index) => self.exec_story_step(Input::Choose(index)),
+            other => self.exec_management_step(other),
+        }
+    }
+
+    fn check_mode_legality(&self, command: &EngineCommand) -> Result<(), RuntimeError> {
+        let legal = match self.mode {
+            Mode::Story => !matches!(
+                command,
+                EngineCommand::CloseScreen | EngineCommand::MinigameInput(_)
+            ),
+            Mode::Screen(_) => !matches!(
+                command,
+                EngineCommand::Continue
+                    | EngineCommand::Choose(_)
+                    | EngineCommand::MinigameInput(_)
+            ),
+            Mode::Minigame(_) => matches!(
+                command,
+                EngineCommand::MinigameInput(_)
+                    | EngineCommand::Undo
+                    | EngineCommand::Load { .. }
+                    | EngineCommand::NewGame { .. }
+            ),
+        };
+        if !legal {
+            return Err(RuntimeError::IllegalInMode {
+                command: command.name(),
+                mode: self.mode,
+            });
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Mode switches (non-mutating)
+    // -----------------------------------------------------------------------
+
+    fn exec_open_screen(&mut self, screen: Id) -> Result<EngineOutput, RuntimeError> {
+        if !screen.is_valid() {
+            return Err(RuntimeError::InvalidArgument {
+                phase: StepPhase::ModeCheck,
+                effect: None,
+                reason: "screen ID must be non-zero".to_string(),
+            });
+        }
+        self.mode = Mode::Screen(screen);
+        Ok(self.build_output(
+            Vec::new(),
+            Vec::new(),
+            vec![EngineEvent::ScreenOpened { screen }],
+            None,
+        ))
+    }
+
+    fn exec_close_screen(&mut self) -> Result<EngineOutput, RuntimeError> {
+        let Mode::Screen(screen) = self.mode else {
+            return Err(RuntimeError::IllegalInMode {
+                command: "CloseScreen",
+                mode: self.mode,
+            });
+        };
+        self.mode = Mode::Story;
+        Ok(self.build_output(
+            Vec::new(),
+            Vec::new(),
+            vec![EngineEvent::ScreenClosed { screen }],
+            None,
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Story & management atomic pipeline
+    // -----------------------------------------------------------------------
+
+    fn exec_story_step(&mut self, input: Input) -> Result<EngineOutput, RuntimeError> {
+        let pre_state = self.state.clone();
+        let pre_story = self.story.to_snapshot();
+        let pre_profile = self.profile.clone();
+        let pre_frame = self.current_frame.clone();
+
+        let result = (|| -> Result<StoryStepResult, RuntimeError> {
+            let outcome = self
+                .story
+                .advance(&mut self.state, &mut self.profile, input)
+                .map_err(|source| RuntimeError::Story {
+                    phase: StepPhase::StoryAdvance,
+                    source,
+                })?;
+
+            let mut events = Vec::new();
+            let mut dispatched = 0usize;
+
+            self.dispatch_host_commands(
+                &outcome.host_commands,
+                StepPhase::HostDispatch,
+                &mut dispatched,
+                &mut events,
+            )?;
+            self.run_triggers_and_achievements(&mut dispatched, &mut events)?;
+
+            Ok(StoryStepResult {
+                frame: outcome.frame,
+                cues: outcome.cues,
+                visited: outcome.visited,
+                events,
+            })
+        })();
+
+        match result {
+            Ok(StoryStepResult {
+                frame,
+                cues,
+                visited,
+                events,
+            }) => {
+                self.current_frame = Some(frame);
+                self.rollback
+                    .commit_checkpoint(&pre_state, pre_story, pre_frame);
+                Ok(self.build_output(cues, visited, events, None))
+            }
+            Err(err) => {
+                self.restore_pre_step(pre_state, &pre_story, pre_profile, pre_frame);
+                Err(err)
+            }
+        }
+    }
+
+    fn exec_management_step(
+        &mut self,
+        command: EngineCommand,
+    ) -> Result<EngineOutput, RuntimeError> {
+        let pre_state = self.state.clone();
+        let pre_story = self.story.to_snapshot();
+        let pre_profile = self.profile.clone();
+        let pre_frame = self.current_frame.clone();
+
+        let result = (|| -> Result<Vec<EngineEvent>, RuntimeError> {
+            let mut events = Vec::new();
+            let mut dispatched = 0usize;
+
+            match command {
+                EngineCommand::Travel { to } => {
+                    let outcome = self.world.travel(&mut self.state, to).map_err(|source| {
+                        RuntimeError::World {
+                            phase: StepPhase::Management,
+                            effect: None,
+                            source,
+                        }
+                    })?;
+                    events.push(EngineEvent::TravelArrived(outcome));
+                }
+                EngineCommand::Buy { shop, item, qty } => {
+                    let outcome =
+                        self.sim
+                            .buy(&mut self.state, shop, item, qty)
+                            .map_err(|source| RuntimeError::Sim {
+                                phase: StepPhase::Management,
+                                effect: None,
+                                achievement: None,
+                                source,
+                            })?;
+                    events.push(EngineEvent::TransactionCompleted(outcome));
+                }
+                EngineCommand::Sell { shop, item, qty } => {
+                    let outcome =
+                        self.sim
+                            .sell(&mut self.state, shop, item, qty)
+                            .map_err(|source| RuntimeError::Sim {
+                                phase: StepPhase::Management,
+                                effect: None,
+                                achievement: None,
+                                source,
+                            })?;
+                    events.push(EngineEvent::TransactionCompleted(outcome));
+                }
+                EngineCommand::Transact { shop, lines } => {
+                    let outcome =
+                        self.sim
+                            .transact(&mut self.state, shop, &lines)
+                            .map_err(|source| RuntimeError::Sim {
+                                phase: StepPhase::Management,
+                                effect: None,
+                                achievement: None,
+                                source,
+                            })?;
+                    events.push(EngineEvent::TransactionCompleted(outcome));
+                }
+                EngineCommand::Grant { grants } => {
+                    let outcome = self.sim.grant(&mut self.state, &grants).map_err(|source| {
+                        RuntimeError::Sim {
+                            phase: StepPhase::Management,
+                            effect: None,
+                            achievement: None,
+                            source,
+                        }
+                    })?;
+                    events.push(EngineEvent::GrantApplied(outcome));
+                }
+                EngineCommand::RollLoot { table } => {
+                    let outcome = self
+                        .sim
+                        .roll_loot(&mut self.state, table)
+                        .map_err(|source| RuntimeError::Sim {
+                            phase: StepPhase::Management,
+                            effect: None,
+                            achievement: None,
+                            source,
+                        })?;
+                    events.push(EngineEvent::LootRolled(outcome));
+                }
+                EngineCommand::Restock { shop } => {
+                    let outcome = self.sim.restock(&mut self.state, shop).map_err(|source| {
+                        RuntimeError::Sim {
+                            phase: StepPhase::Management,
+                            effect: None,
+                            achievement: None,
+                            source,
+                        }
+                    })?;
+                    events.push(EngineEvent::ShopRestocked(outcome));
+                }
+                EngineCommand::AdvanceQuest { quest, to_stage } => {
+                    let outcome = self
+                        .world
+                        .advance_quest(&mut self.state, quest, to_stage)
+                        .map_err(|source| RuntimeError::World {
+                            phase: StepPhase::Management,
+                            effect: None,
+                            source,
+                        })?;
+                    events.push(EngineEvent::QuestAdvanced {
+                        quest,
+                        previous: outcome.previous,
+                        current: outcome.current,
+                    });
+                }
+                EngineCommand::SetOutfit { actor, outfit } => {
+                    let outcome = self
+                        .actors
+                        .set_outfit(&mut self.state, actor, outfit)
+                        .map_err(|source| RuntimeError::Actor {
+                            phase: StepPhase::Management,
+                            effect: None,
+                            source,
+                        })?;
+                    events.push(EngineEvent::ActorOutfitChanged {
+                        actor,
+                        previous: outcome.previous,
+                        current: outcome.current,
+                    });
+                }
+                EngineCommand::SetPose { actor, pose } => {
+                    let outcome =
+                        self.actors
+                            .set_pose(&mut self.state, actor, pose)
+                            .map_err(|source| RuntimeError::Actor {
+                                phase: StepPhase::Management,
+                                effect: None,
+                                source,
+                            })?;
+                    events.push(EngineEvent::ActorPoseChanged {
+                        actor,
+                        previous: outcome.previous,
+                        current: outcome.current,
+                    });
+                }
+                _ => {
+                    return Err(RuntimeError::InvalidArgument {
+                        phase: StepPhase::Management,
+                        effect: None,
+                        reason: "unexpected non-management command".to_string(),
+                    });
+                }
+            }
+
+            self.run_triggers_and_achievements(&mut dispatched, &mut events)?;
+            Ok(events)
+        })();
+
+        match result {
+            Ok(events) => {
+                if self.config.checkpoint_policy == CheckpointPolicy::AllMutatingSteps {
+                    self.rollback
+                        .commit_checkpoint(&pre_state, pre_story, pre_frame);
+                }
+                Ok(self.build_output(Vec::new(), Vec::new(), events, None))
+            }
+            Err(err) => {
+                self.restore_pre_step(pre_state, &pre_story, pre_profile, pre_frame);
+                Err(err)
+            }
+        }
+    }
+
+    fn dispatch_host_commands(
+        &mut self,
+        commands: &[HostCommand],
+        phase: StepPhase,
+        dispatched: &mut usize,
+        events: &mut Vec<EngineEvent>,
+    ) -> Result<(), RuntimeError> {
+        for cmd in commands {
+            let next_count = dispatched.saturating_add(1);
+            if next_count > self.config.max_commands_per_step {
+                return Err(RuntimeError::CommandCapExceeded {
+                    phase,
+                    limit: self.config.max_commands_per_step,
+                    attempted: next_count,
+                });
+            }
+            *dispatched = next_count;
+
+            let mut ctx = HostContext::new(
+                &self.interner,
+                &self.actors,
+                &self.world,
+                &self.sim,
+                &mut self.state,
+                &mut self.profile,
+                phase,
+            );
+            let mut emitted = self
+                .host_registry
+                .dispatch(&mut ctx, cmd.effect, cmd.arg.clone())?;
+            events.push(EngineEvent::HostCommandExecuted { effect: cmd.effect });
+            events.append(&mut emitted);
+        }
+        Ok(())
+    }
+
+    fn run_triggers_and_achievements(
+        &mut self,
+        dispatched: &mut usize,
+        events: &mut Vec<EngineEvent>,
+    ) -> Result<(), RuntimeError> {
+        // Step 4: Single atomic world trigger pass (no cascade / no second pass).
+        let fired = self
+            .world
+            .evaluate_triggers(&mut self.state)
+            .map_err(|source| RuntimeError::World {
+                phase: StepPhase::TriggerEval,
+                effect: None,
+                source,
+            })?;
+
+        for trig in fired {
+            events.push(EngineEvent::TriggerFired {
+                trigger: trig.trigger,
+                command: trig.command,
+            });
+            let cmd = HostCommand {
+                effect: trig.command,
+                arg: None,
+            };
+            self.dispatch_host_commands(
+                std::slice::from_ref(&cmd),
+                StepPhase::TriggerDispatch,
+                dispatched,
+                events,
+            )?;
+        }
+
+        // Step 5: Achievements evaluated in fixed ascending-ID order.
+        for ach in &self.achievements {
+            if self.profile.has_achievement(ach.id) {
+                continue;
+            }
+            let met =
+                ach.condition
+                    .eval_bool(&self.state)
+                    .map_err(|source| RuntimeError::Core {
+                        phase: StepPhase::AchievementEval,
+                        context: "achievement_condition",
+                        source,
+                    })?;
+            if !met {
+                continue;
+            }
+
+            let reward_outcome = if ach.reward.is_empty() {
+                None
+            } else {
+                match self.sim.grant(&mut self.state, &ach.reward) {
+                    Ok(outcome) => Some(outcome),
+                    Err(SimError::InventoryFull { item, .. })
+                        if self.config.achievement_reward_policy
+                            == AchievementRewardPolicy::DeferOnRewardFailure =>
+                    {
+                        events.push(EngineEvent::AchievementRewardDeferred {
+                            achievement: ach.id,
+                            reason: DeferredRewardReason::InventoryFull { item },
+                        });
+                        continue;
+                    }
+                    Err(SimError::CurrencyCapExceeded { currency, .. })
+                        if self.config.achievement_reward_policy
+                            == AchievementRewardPolicy::DeferOnRewardFailure =>
+                    {
+                        events.push(EngineEvent::AchievementRewardDeferred {
+                            achievement: ach.id,
+                            reason: DeferredRewardReason::CurrencyCapExceeded { currency },
+                        });
+                        continue;
+                    }
+                    Err(source) => {
+                        return Err(RuntimeError::Sim {
+                            phase: StepPhase::AchievementEval,
+                            effect: None,
+                            achievement: Some(ach.id),
+                            source,
+                        });
+                    }
+                }
+            };
+
+            self.profile
+                .unlock_achievement(ach.id)
+                .map_err(|source| RuntimeError::Core {
+                    phase: StepPhase::AchievementEval,
+                    context: "unlock_achievement",
+                    source,
+                })?;
+
+            events.push(EngineEvent::AchievementUnlocked {
+                achievement: ach.id,
+                title_key: ach.title_key,
+                reward: reward_outcome,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn restore_pre_step(
+        &mut self,
+        pre_state: GameState,
+        pre_story: &StorySnapshot,
+        pre_profile: PersistentProfile,
+        pre_frame: Option<Frame>,
+    ) {
+        self.state = pre_state;
+        let _ = self.story.restore_snapshot(pre_story);
+        self.profile = pre_profile;
+        self.current_frame = pre_frame;
+    }
+
+    // -----------------------------------------------------------------------
+    // Minigame lifecycle
+    // -----------------------------------------------------------------------
+
+    fn exec_start_minigame(
+        &mut self,
+        id: Id,
+        params: &BTreeMap<Id, Value>,
+    ) -> Result<EngineOutput, RuntimeError> {
+        if !id.is_valid() || !self.minigame_registry.contains(id) {
+            return Err(RuntimeError::UnknownMinigame { id });
+        }
+
+        let pre_entry_state = self.state.clone();
+        let pre_entry_story = self.story.to_snapshot();
+        let pre_entry_frame = self.current_frame.clone();
+        let pre_entry_profile = self.profile.clone();
+        let pre_entry_mode = self.mode;
+
+        let child_rng = fork_rng(self.state.rng_mut(), id);
+        let session = match self.minigame_registry.create(id, params, child_rng) {
+            Ok(session) => session,
+            Err(Some(source)) => {
+                self.state = pre_entry_state;
+                return Err(RuntimeError::MinigameFailed {
+                    minigame: id,
+                    phase: StepPhase::MinigameStart,
+                    source,
+                });
+            }
+            Err(None) => {
+                self.state = pre_entry_state;
+                return Err(RuntimeError::UnknownMinigame { id });
+            }
+        };
+
+        self.active_minigame = Some(ActiveMinigame {
+            id,
+            session,
+            steps_taken: 0,
+            pre_entry_state,
+            pre_entry_story,
+            pre_entry_frame,
+            pre_entry_profile,
+            pre_entry_mode,
+        });
+        self.mode = Mode::Minigame(id);
+
+        Ok(self.build_output(
+            Vec::new(),
+            Vec::new(),
+            vec![EngineEvent::MinigameStarted { minigame: id }],
+            None,
+        ))
+    }
+
+    fn exec_minigame_input(&mut self, input: MinigameInput) -> Result<EngineOutput, RuntimeError> {
+        let Some(mut active) = self.active_minigame.take() else {
+            return Err(RuntimeError::IllegalInMode {
+                command: "MinigameInput",
+                mode: self.mode,
+            });
+        };
+
+        let next_steps = active.steps_taken.saturating_add(1);
+        if next_steps > self.config.minigame_max_steps {
+            let minigame = active.id;
+            self.abort_minigame_to_pre_entry(active);
+            return Err(RuntimeError::MinigameBudgetExceeded {
+                minigame,
+                kind: MinigameBudgetKind::TotalSessionSteps,
+                limit: self.config.minigame_max_steps,
+                actual: next_steps,
+            });
+        }
+
+        let step_result = match active.session.step(input) {
+            Ok(step) => step,
+            Err(source) => {
+                let minigame = active.id;
+                self.abort_minigame_to_pre_entry(active);
+                return Err(RuntimeError::MinigameFailed {
+                    minigame,
+                    phase: StepPhase::MinigameStep,
+                    source,
+                });
+            }
+        };
+
+        if step_result.work_units > self.config.minigame_step_budget {
+            let minigame = active.id;
+            self.abort_minigame_to_pre_entry(active);
+            return Err(RuntimeError::MinigameBudgetExceeded {
+                minigame,
+                kind: MinigameBudgetKind::WorkUnitsPerStep,
+                limit: u64::from(self.config.minigame_step_budget),
+                actual: u64::from(step_result.work_units),
+            });
+        }
+
+        active.steps_taken = next_steps;
+        let cues = step_result.frame.cues.clone();
+        let mg_frame = step_result.frame;
+
+        match step_result.status {
+            MinigameStatus::Running => {
+                self.active_minigame = Some(active);
+                Ok(self.build_output(cues, Vec::new(), Vec::new(), Some(mg_frame)))
+            }
+            MinigameStatus::Finished(outcome) => {
+                let minigame = active.id;
+                let apply_result = self.apply_minigame_outcome(minigame, &outcome);
+                match apply_result {
+                    Ok(mut events) => {
+                        events.insert(0, EngineEvent::MinigameFinished { minigame, outcome });
+                        self.mode = active.pre_entry_mode;
+                        // Commit pre-entry checkpoint so Undo rolls back the entire minigame + outcome.
+                        self.rollback.commit_checkpoint(
+                            &active.pre_entry_state,
+                            active.pre_entry_story,
+                            active.pre_entry_frame,
+                        );
+                        Ok(self.build_output(cues, Vec::new(), events, Some(mg_frame)))
+                    }
+                    Err(err) => {
+                        self.abort_minigame_to_pre_entry(active);
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_minigame_outcome(
+        &mut self,
+        minigame: Id,
+        outcome: &MinigameOutcome,
+    ) -> Result<Vec<EngineEvent>, RuntimeError> {
+        // Validate every target variable before mutating: must be a declared known var
+        // and NOT owned by actor/world/sim catalogs (to preserve sub-engine invariants).
+        for &var in outcome.values.keys() {
+            if !self.known_vars.contains(&var) || self.owned_vars.contains(&var) {
+                return Err(RuntimeError::MinigameOutcomeForbiddenVar { minigame, var });
+            }
+        }
+
+        let mut events = Vec::new();
+        let mut dispatched = 0usize;
+
+        for (&var, val) in &outcome.values {
+            self.state
+                .set(var, val.clone())
+                .map_err(|source| RuntimeError::Core {
+                    phase: StepPhase::MinigameOutcome,
+                    context: "minigame_outcome_var",
+                    source,
+                })?;
+        }
+
+        if !outcome.grants.is_empty() {
+            let grant_outcome =
+                self.sim
+                    .grant(&mut self.state, &outcome.grants)
+                    .map_err(|source| RuntimeError::Sim {
+                        phase: StepPhase::MinigameOutcome,
+                        effect: None,
+                        achievement: None,
+                        source,
+                    })?;
+            events.push(EngineEvent::GrantApplied(grant_outcome));
+        }
+
+        self.dispatch_host_commands(
+            &outcome.host_commands,
+            StepPhase::MinigameOutcome,
+            &mut dispatched,
+            &mut events,
+        )?;
+
+        self.run_triggers_and_achievements(&mut dispatched, &mut events)?;
+        Ok(events)
+    }
+
+    fn abort_minigame_to_pre_entry(&mut self, active: ActiveMinigame) {
+        self.state = active.pre_entry_state;
+        let _ = self.story.restore_snapshot(&active.pre_entry_story);
+        self.profile = active.pre_entry_profile;
+        self.current_frame = active.pre_entry_frame;
+        self.mode = active.pre_entry_mode;
+        self.active_minigame = None;
+    }
+
+    // -----------------------------------------------------------------------
+    // Save / Load / Undo / Redo / NewGame
+    // -----------------------------------------------------------------------
+
+    fn exec_save(&mut self, slot: u32) -> Result<EngineOutput, RuntimeError> {
+        let Some(store) = self.save_store.as_ref() else {
+            return Err(RuntimeError::SaveStoreNotConfigured);
+        };
+
+        let disk_run_next =
+            store
+                .next_run_generation(slot)
+                .map_err(|source| RuntimeError::Save {
+                    phase: StepPhase::Save,
+                    source,
+                })?;
+        let mem_run_gen = self.run_generations.get(&slot).copied().unwrap_or(0);
+        let run_gen =
+            next_monotonic_gen(disk_run_next, mem_run_gen, vn_save::SlotTarget::Run(slot))?;
+
+        let disk_prof_next =
+            store
+                .next_profile_generation()
+                .map_err(|source| RuntimeError::Save {
+                    phase: StepPhase::Save,
+                    source,
+                })?;
+        let prof_gen = next_monotonic_gen(
+            disk_prof_next,
+            self.profile_generation,
+            vn_save::SlotTarget::Profile,
+        )?;
+
+        let story_snap = self.story.to_snapshot();
+        store
+            .save_run(slot, run_gen, &self.state, &story_snap, &self.interner)
+            .map_err(|source| RuntimeError::Save {
+                phase: StepPhase::Save,
+                source,
+            })?;
+        self.run_generations.insert(slot, run_gen);
+
+        store
+            .save_profile(prof_gen, &self.profile, &self.interner)
+            .map_err(|source| RuntimeError::Save {
+                phase: StepPhase::Save,
+                source,
+            })?;
+        self.profile_generation = prof_gen;
+
+        Ok(self.build_output(
+            Vec::new(),
+            Vec::new(),
+            vec![EngineEvent::GameSaved {
+                slot,
+                generation: run_gen,
+                profile_generation: prof_gen,
+            }],
+            None,
+        ))
+    }
+
+    fn exec_load(&mut self, slot: u32) -> Result<EngineOutput, RuntimeError> {
+        let Some(store) = self.save_store.as_ref() else {
+            return Err(RuntimeError::SaveStoreNotConfigured);
+        };
+
+        // Load into temporary interner so foreign/corrupt saves never pollute self.interner.
+        let mut trial_interner = self.interner.clone();
+        let outcome = store
+            .load_run(slot, &mut trial_interner)
+            .map_err(|source| RuntimeError::Save {
+                phase: StepPhase::Load,
+                source,
+            })?;
+
+        check_no_foreign_interned_names(&self.interner, &trial_interner)?;
+
+        let loaded_state = outcome.data.state;
+        let loaded_snap = outcome.data.story;
+
+        // Every variable ID in the loaded state must belong to this game's known variable set.
+        for (var_id, _) in loaded_state.iter() {
+            if !self.known_vars.contains(&var_id) {
+                return Err(RuntimeError::UnknownSaveVariable { var: var_id });
+            }
+        }
+
+        // Validate StorySnapshot against current Program (checks program ID, content_hash,
+        // call stack depth, and every return node ID).
+        let new_story = StoryMachine::from_snapshot_with_limits(
+            self.story.program().clone(),
+            &loaded_snap,
+            self.config.story_step_limit,
+            self.config.story_max_call_depth,
+        )
+        .map_err(|source| RuntimeError::Story {
+            phase: StepPhase::Load,
+            source,
+        })?;
+
+        // Validate scene/anchor consistency with Program.
+        validate_loaded_story_position(self.story.program(), &loaded_state, &new_story)?;
+
+        // Validate actor, world, and sim state invariants.
+        let actor_report = self.actors.validate_state(&loaded_state);
+        let world_report = self.world.validate_state(&loaded_state);
+        let sim_report = self.sim.validate_state(&loaded_state);
+        if !actor_report.is_valid() || !world_report.is_valid() || !sim_report.is_valid() {
+            return Err(RuntimeError::SaveStateValidationFailed {
+                actor_issues: actor_report.into_issues(),
+                world_issues: world_report.into_issues(),
+                sim_issues: sim_report.into_issues(),
+            });
+        }
+
+        // All validation passed — swap atomically.
+        self.state = loaded_state;
+        self.story = new_story;
+        self.mode = Mode::Story;
+        self.active_minigame = None;
+        self.current_frame = None;
+        self.rollback.clear();
+
+        let entry = self.run_generations.entry(slot).or_insert(0);
+        *entry = (*entry).max(outcome.generation);
+
+        Ok(self.build_output(
+            Vec::new(),
+            Vec::new(),
+            vec![EngineEvent::GameLoaded {
+                slot,
+                generation: outcome.generation,
+                source: outcome.source,
+                fell_back: outcome.fell_back,
+            }],
+            None,
+        ))
+    }
+
+    fn exec_undo(&mut self) -> Result<EngineOutput, RuntimeError> {
+        if let Some(active) = self.active_minigame.take() {
+            let minigame = active.id;
+            self.abort_minigame_to_pre_entry(active);
+            return Ok(self.build_output(
+                Vec::new(),
+                Vec::new(),
+                vec![EngineEvent::MinigameAborted { minigame }],
+                None,
+            ));
+        }
+
+        let restored =
+            self.rollback
+                .undo(&mut self.state, &mut self.story, &mut self.current_frame)?;
+        if !restored {
+            return Err(RuntimeError::NothingToUndo);
+        }
+
+        Ok(self.build_output(
+            Vec::new(),
+            Vec::new(),
+            vec![EngineEvent::Undone {
+                undo_remaining: self.rollback.undo_len(),
+                redo_available: self.rollback.redo_len(),
+            }],
+            None,
+        ))
+    }
+
+    fn exec_redo(&mut self) -> Result<EngineOutput, RuntimeError> {
+        let restored =
+            self.rollback
+                .redo(&mut self.state, &mut self.story, &mut self.current_frame)?;
+        if !restored {
+            return Err(RuntimeError::NothingToRedo);
+        }
+
+        Ok(self.build_output(
+            Vec::new(),
+            Vec::new(),
+            vec![EngineEvent::Redone {
+                undo_remaining: self.rollback.undo_len(),
+                redo_available: self.rollback.redo_len(),
+            }],
+            None,
+        ))
+    }
+
+    fn exec_new_game(&mut self, seed: u64) -> Result<EngineOutput, RuntimeError> {
+        let (trial_state, trial_story) = init_fresh_run(
+            self.story.program(),
+            &self.actors,
+            &self.world,
+            &self.sim,
+            &self.config,
+            seed,
+            StepPhase::NewGame,
+        )?;
+
+        self.state = trial_state;
+        self.story = trial_story;
+        self.mode = Mode::Story;
+        self.active_minigame = None;
+        self.current_frame = None;
+        self.rollback.clear();
+
+        Ok(self.build_output(
+            Vec::new(),
+            Vec::new(),
+            vec![EngineEvent::NewGameStarted { seed }],
+            None,
+        ))
+    }
+
+    fn build_output(
+        &self,
+        cues: Vec<Cue>,
+        visited: Vec<Id>,
+        events: Vec<EngineEvent>,
+        minigame_frame: Option<MinigameFrame>,
+    ) -> EngineOutput {
+        EngineOutput {
+            frame: self.current_frame.clone(),
+            minigame_frame,
+            cues,
+            visited,
+            events,
+            mode: self.mode,
+            state_hash: self.state.state_hash(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup validation & initialization helpers
+// ---------------------------------------------------------------------------
+
+fn validate_startup(
+    bundle: &ContentBundle,
+    config: &EngineConfig,
+) -> Result<ValidatedStartup, RuntimeError> {
+    let mut issues = Vec::new();
+
+    // 1. Config bounds.
+    for (field, reason) in config.validate_bounds() {
+        issues.push(StartupIssue::InvalidConfig { field, reason });
+    }
+
+    // 2. Owned-variable disjointness across actor / world / sim catalogs.
+    let mut owned_owners: BTreeMap<Id, VarCatalogOwner> = BTreeMap::new();
+
+    let mut claim = |var: Id, owner: VarCatalogOwner| {
+        if let Some(&first) = owned_owners.get(&var) {
+            issues.push(StartupIssue::OwnedVarCollision {
+                var,
+                first,
+                second: owner,
+            });
+        } else {
+            owned_owners.insert(var, owner);
+        }
+    };
+
+    for actor in bundle.actors.actors() {
+        claim(
+            actor.outfit_var,
+            VarCatalogOwner::Actor(vn_actor::VarOwner::Outfit { actor: actor.id }),
+        );
+        claim(
+            actor.pose_var,
+            VarCatalogOwner::Actor(vn_actor::VarOwner::Pose { actor: actor.id }),
+        );
+        if let Some(loc_var) = actor.location_var {
+            claim(
+                loc_var,
+                VarCatalogOwner::Actor(vn_actor::VarOwner::Location { actor: actor.id }),
+            );
+        }
+        for stat in &actor.stats {
+            claim(
+                stat.var,
+                VarCatalogOwner::Actor(vn_actor::VarOwner::Stat {
+                    actor: actor.id,
+                    stat: stat.id,
+                }),
+            );
+        }
+    }
+
+    if let Some(loc_var) = bundle.world.location_var() {
+        claim(
+            loc_var,
+            VarCatalogOwner::World(vn_world::VarOwner::PlayerLocation),
+        );
+    }
+    for quest in bundle.world.quests() {
+        claim(
+            quest.stage_var,
+            VarCatalogOwner::World(vn_world::VarOwner::QuestStage { quest: quest.id }),
+        );
+    }
+    for trig in bundle.world.triggers() {
+        if let Some(fv) = trig.fired_var {
+            claim(
+                fv,
+                VarCatalogOwner::World(vn_world::VarOwner::TriggerFired { trigger: trig.id }),
+            );
+        }
+        if let Some(lfv) = trig.last_fired_var {
+            claim(
+                lfv,
+                VarCatalogOwner::World(vn_world::VarOwner::TriggerLastFired { trigger: trig.id }),
+            );
+        }
+    }
+
+    for cur in bundle.sim.currencies() {
+        claim(
+            cur.balance_var,
+            VarCatalogOwner::Sim(vn_sim::VarOwner::CurrencyBalance { currency: cur.id }),
+        );
+    }
+    for item in bundle.sim.items() {
+        claim(
+            item.count_var,
+            VarCatalogOwner::Sim(vn_sim::VarOwner::ItemCount { item: item.id }),
+        );
+    }
+    for shop in bundle.sim.shops() {
+        for entry in &shop.entries {
+            if let vn_sim::Stock::Limited { stock_var, .. } = entry.stock {
+                claim(
+                    stock_var,
+                    VarCatalogOwner::Sim(vn_sim::VarOwner::ShopStock {
+                        shop: shop.id,
+                        item: entry.item,
+                    }),
+                );
+            }
+        }
+    }
+
+    // 3. Collect known variables (owned ∪ program.referenced_vars ∪ external_vars).
+    let owned_vars: BTreeSet<Id> = owned_owners.keys().copied().collect();
+    let mut known_vars: BTreeSet<Id> = owned_vars.clone();
+    for var in bundle.program.referenced_vars() {
+        known_vars.insert(var);
+    }
+    for &var in &bundle.external_vars {
+        if !var.is_valid() {
+            issues.push(StartupIssue::InvalidId {
+                context: "ContentBundle",
+                field: "external_vars",
+            });
+        } else {
+            known_vars.insert(var);
+        }
+    }
+
+    // 4. Achievements: cap, unique IDs, valid fields, reward validation, condition vars.
+    if bundle.achievements.len() > MAX_ACHIEVEMENTS {
+        issues.push(StartupIssue::LimitExceeded {
+            kind: "achievements",
+            limit: MAX_ACHIEVEMENTS,
+            actual: bundle.achievements.len(),
+        });
+    }
+    let mut seen_achievements = BTreeSet::new();
+    let mut canonical_achievements = Vec::with_capacity(bundle.achievements.len());
+    for ach in &bundle.achievements {
+        if !ach.id.is_valid() {
+            issues.push(StartupIssue::InvalidId {
+                context: "AchievementDef",
+                field: "id",
+            });
+            continue;
+        }
+        if !ach.title_key.is_valid() {
+            issues.push(StartupIssue::InvalidId {
+                context: "AchievementDef",
+                field: "title_key",
+            });
+        }
+        if !seen_achievements.insert(ach.id) {
+            issues.push(StartupIssue::DuplicateAchievementId {
+                achievement: ach.id,
+            });
+        } else {
+            canonical_achievements.push(ach.clone());
+        }
+
+        for grant in &ach.reward {
+            validate_achievement_grant(ach.id, *grant, &bundle.sim, &mut issues);
+        }
+
+        for var in ach.condition.referenced_vars() {
+            if !known_vars.contains(&var) {
+                issues.push(StartupIssue::UndeclaredConditionVar {
+                    var,
+                    owner: ConditionOwner::Achievement(ach.id),
+                });
+            }
+        }
+    }
+    canonical_achievements.sort_by_key(|a| a.id);
+
+    // 5. Condition variable declaration check for world and sim catalogs.
+    for &var in bundle.world.condition_vars() {
+        if !known_vars.contains(&var) {
+            issues.push(StartupIssue::UndeclaredConditionVar {
+                var,
+                owner: ConditionOwner::World,
+            });
+        }
+    }
+    for &var in bundle.sim.condition_vars() {
+        if !known_vars.contains(&var) {
+            issues.push(StartupIssue::UndeclaredConditionVar {
+                var,
+                owner: ConditionOwner::Sim,
+            });
+        }
+    }
+
+    // 6. Required host effects must be registered.
+    let mut checked_effects = BTreeSet::new();
+    for &effect in &bundle.required_effects {
+        if !effect.is_valid() {
+            issues.push(StartupIssue::InvalidId {
+                context: "ContentBundle",
+                field: "required_effects",
+            });
+        } else if checked_effects.insert(effect) && !bundle.host_registry.contains(effect) {
+            issues.push(StartupIssue::MissingRequiredEffect { effect });
+        }
+    }
+
+    // 7. Scheduled actor IDs must exist in ActorCatalog.
+    let mut checked_sched_actors = BTreeSet::new();
+    for entry in bundle.world.schedules() {
+        if checked_sched_actors.insert(entry.actor) && bundle.actors.actor(entry.actor).is_none() {
+            issues.push(StartupIssue::UnknownScheduleActor { actor: entry.actor });
+        }
+    }
+
+    // 8. Trigger command IDs must be registered and accept `None` arg.
+    for trig in bundle.world.triggers() {
+        match bundle.host_registry.arg_kind(trig.command) {
+            None => issues.push(StartupIssue::UnknownTriggerCommand {
+                trigger: trig.id,
+                command: trig.command,
+            }),
+            Some(expected) if !expected.accepts_none() => {
+                issues.push(StartupIssue::TriggerCommandRequiresArg {
+                    trigger: trig.id,
+                    command: trig.command,
+                    expected,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+
+    // 9. Actor default locations must exist in WorldCatalog when locations are configured.
+    if bundle.world.location_count() > 0 {
+        for actor in bundle.actors.actors() {
+            if let Some(loc) = actor.default_location {
+                if bundle.world.location(loc).is_none() {
+                    issues.push(StartupIssue::UnknownActorDefaultLocation {
+                        actor: actor.id,
+                        location: loc,
+                    });
+                }
+            }
+        }
+    }
+
+    // 10. Every known variable must resolve in the bundle Interner so saves cannot fail.
+    for &var in &known_vars {
+        if bundle.interner.resolve(var).is_none() {
+            issues.push(StartupIssue::MissingInternedName {
+                context: "known_var",
+                id: var,
+            });
+        }
+    }
+
+    if !issues.is_empty() {
+        return Err(RuntimeError::StartupValidation { issues });
+    }
+
+    Ok(ValidatedStartup {
+        achievements: canonical_achievements,
+        owned_vars,
+        known_vars,
+    })
+}
+
+fn validate_achievement_grant(
+    achievement: Id,
+    grant: Grant,
+    sim: &SimCatalog,
+    issues: &mut Vec<StartupIssue>,
+) {
+    match grant {
+        Grant::Currency { currency, amount } => {
+            if !currency.is_valid() {
+                issues.push(StartupIssue::InvalidAchievementReward {
+                    achievement,
+                    reason: "reward currency ID is invalid (0)".to_string(),
+                });
+            } else if let Some(def) = sim.currency(currency) {
+                if amount <= 0 {
+                    issues.push(StartupIssue::InvalidAchievementReward {
+                        achievement,
+                        reason: format!(
+                            "reward currency id={} amount must be >= 1, got {amount}",
+                            currency.raw()
+                        ),
+                    });
+                } else if amount > def.max_balance {
+                    issues.push(StartupIssue::InvalidAchievementReward {
+                        achievement,
+                        reason: format!(
+                            "reward currency id={} amount {amount} exceeds max_balance {}",
+                            currency.raw(),
+                            def.max_balance
+                        ),
+                    });
+                }
+            } else {
+                issues.push(StartupIssue::InvalidAchievementReward {
+                    achievement,
+                    reason: format!("unknown reward currency id={}", currency.raw()),
+                });
+            }
+        }
+        Grant::Item { item, qty } => {
+            if !item.is_valid() {
+                issues.push(StartupIssue::InvalidAchievementReward {
+                    achievement,
+                    reason: "reward item ID is invalid (0)".to_string(),
+                });
+            } else if let Some(def) = sim.item(item) {
+                if qty == 0 {
+                    issues.push(StartupIssue::InvalidAchievementReward {
+                        achievement,
+                        reason: format!("reward item id={} qty must be >= 1", item.raw()),
+                    });
+                } else if qty > def.max_stack {
+                    issues.push(StartupIssue::InvalidAchievementReward {
+                        achievement,
+                        reason: format!(
+                            "reward item id={} qty {qty} exceeds max_stack {}",
+                            item.raw(),
+                            def.max_stack
+                        ),
+                    });
+                }
+            } else {
+                issues.push(StartupIssue::InvalidAchievementReward {
+                    achievement,
+                    reason: format!("unknown reward item id={}", item.raw()),
+                });
+            }
+        }
+    }
+}
+
+fn init_fresh_run(
+    program: &Program,
+    actors: &ActorCatalog,
+    world: &WorldCatalog,
+    sim: &SimCatalog,
+    config: &EngineConfig,
+    seed: u64,
+    phase: StepPhase,
+) -> Result<(GameState, StoryMachine), RuntimeError> {
+    let mut trial_state = GameState::new(seed);
+    actors
+        .initialize_all(&mut trial_state)
+        .map_err(|source| RuntimeError::Actor {
+            phase,
+            effect: None,
+            source,
+        })?;
+    world
+        .initialize(&mut trial_state)
+        .map_err(|source| RuntimeError::World {
+            phase,
+            effect: None,
+            source,
+        })?;
+    sim.initialize(&mut trial_state)
+        .map_err(|source| RuntimeError::Sim {
+            phase,
+            effect: None,
+            achievement: None,
+            source,
+        })?;
+    let trial_story = StoryMachine::with_limits(
+        program.clone(),
+        config.story_step_limit,
+        config.story_max_call_depth,
+    )
+    .map_err(|source| RuntimeError::Story { phase, source })?;
+    Ok((trial_state, trial_story))
+}
+
+fn next_monotonic_gen(
+    disk_next: u64,
+    last_mem_gen: u64,
+    target: vn_save::SlotTarget,
+) -> Result<u64, RuntimeError> {
+    let mem_next = last_mem_gen.checked_add(1).ok_or(RuntimeError::Save {
+        phase: StepPhase::Save,
+        source: vn_save::SaveError::GenerationOverflow { target },
+    })?;
+    Ok(disk_next.max(mem_next))
+}
+
+fn check_no_foreign_interned_names(
+    engine_interner: &Interner,
+    trial_interner: &Interner,
+) -> Result<(), RuntimeError> {
+    if trial_interner.len() > engine_interner.len() {
+        let first_foreign = trial_interner
+            .entries()
+            .nth(engine_interner.len())
+            .unwrap_or("<unknown>")
+            .to_string();
+        return Err(RuntimeError::ForeignSaveVariable {
+            name: first_foreign,
+        });
+    }
+    Ok(())
+}
+
+fn validate_loaded_story_position(
+    program: &Program,
+    state: &GameState,
+    machine: &StoryMachine,
+) -> Result<(), RuntimeError> {
+    match (state.scene(), state.anchor()) {
+        (None, None) => {
+            if machine.call_depth() > 0 {
+                return Err(RuntimeError::SaveStoryStateMismatch {
+                    reason: "unstarted story state cannot have a non-empty call stack",
+                });
+            }
+            Ok(())
+        }
+        (None, Some(_)) => Err(RuntimeError::SaveStoryStateMismatch {
+            reason: "loaded state has an anchor without a scene",
+        }),
+        (Some(scene), anchor) => {
+            if scene != program.id() {
+                return Err(RuntimeError::Story {
+                    phase: StepPhase::Load,
+                    source: vn_story::StoryError::ProgramMismatch {
+                        expected: program.id(),
+                        found: Some(scene),
+                    },
+                });
+            }
+            if let Some(node) = anchor {
+                if !program.contains(node) {
+                    return Err(RuntimeError::Story {
+                        phase: StepPhase::Load,
+                        source: vn_story::StoryError::UnknownNode { node },
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+}

@@ -154,8 +154,23 @@ engine, not out of product scope.
   silent truncation of earned value), entry-gated selling that does
   not increment stock, duplicate cart items rejected, sell price is
   exact permille floor. Report in `docs/reports/07-vn-sim-report.md`.
-  Next: `vn-runtime`, then `vn-tools`, then headless integration
-  proof. **UI is
+- Library 8 `vn-runtime`: **done and verified locally** 2026-12-25 —
+  20/20 integration tests, workspace total 165/165, clippy and fmt
+  clean, depends on all seven verified crates, std-only, ~7,869 lines
+  incl. tests. Deterministic headless orchestrator with no event bus:
+  startup validation (owned-variable disjointness, declared condition
+  variables, registered host/trigger commands, achievement/minigame
+  uniqueness), atomic fixed-order steps (story, host dispatch, one
+  trigger pass, achievements) with bit-identical restore of state,
+  story, profile, and frame on any failure, paired rollback/redo
+  across call/return and management commands, bound-target built-in
+  host handlers, presence precedence join, achievement rewards that
+  defer rather than being silently eaten, deterministic minigame
+  sessions with forked RNG and cooperative budgets, and save/load
+  coordination that rejects foreign saves without touching the running
+  game. Report in `docs/reports/08-vn-runtime-report.md`.
+  Next: `vn-tools`, then headless integration proof, then a dedicated
+  Neon discussion on UI/editor before any UI code. **UI is
   explicitly outside the current main-engine plan** (Marwan,
   2026-12-25): no `vn-ui` adaptation or editor work until the main
   engine is done; `vn-runtime` only freezes the presentation contract

@@ -1,0 +1,14 @@
+[package]
+name = "vn-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic headless orchestrator for the Marko VN Engine"
+
+[dependencies]
+vn-core = { path = "../vn-core" }
+vn-state = { path = "../vn-state" }
+vn-story = { path = "../vn-story" }
+vn-save = { path = "../vn-save" }
+vn-actor = { path = "../vn-actor" }
+vn-world = { path = "../vn-world" }
+vn-sim = { path = "../vn-sim" }
