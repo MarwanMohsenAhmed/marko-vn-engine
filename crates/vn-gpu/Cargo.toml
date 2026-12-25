@@ -1,0 +1,13 @@
+[package]
+name = "vn-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform wgpu + WGSL GPU renderer for vn-ui draw lists (Windows DX12/Vulkan, Linux Vulkan/GLES3, macOS Metal, Android Vulkan/GLES3, WebGPU)."
+
+[dependencies]
+vn-ui = { path = "../vn-ui" }
+vn-media = { path = "../vn-media" }
+wgpu = "24"
+bytemuck = { version = "1", features = ["derive"] }
+cosmic-text = "0.12"
+pollster = "0.4"
