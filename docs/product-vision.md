@@ -84,3 +84,36 @@ modules, and later sandboxed scripting if third parties need it.
    tooling, export.
 4. Minigame reference module, media/i18n adaptation completion,
    platform hardening, licensing text.
+
+## GPUI evaluation (2026-12-25)
+
+Question from Marwan: build the UI from scratch or use GPUI (Zed's
+Rust UI framework)? Split answer by pillar:
+
+- **Runtime game UI: ours.** GPUI currently lists macOS, Windows,
+  Linux, FreeBSD, and WebAssembly, with experimental iOS and no listed
+  Android support; our primary target is weak Android. It is pre-1.0
+  with breaking API changes expected, and its entity/action model is
+  editor-application-shaped, not data-driven scene/prefab-shaped.
+  `vn-ui` is therefore our own retained widget/component/theme/
+  animation/binding framework over Taffy layout, native text shaping,
+  and a plain-data draw list on native shells — "from scratch" only at
+  the genre-framework layer, reusing mature layout/shaping/rendering
+  pieces.
+- **Editor: GPUI is a serious candidate, decided by spike.** The editor
+  is Windows/desktop-first, where GPUI is strong: GPU rendering,
+  Rust-native, flex layout, platform text. Apache-2.0 licensing is
+  compatible (avoid Zed's separate GPL component crate). Known risks:
+  pre-1.0 API churn, and RTL text interaction gaps (shaping renders
+  Arabic correctly via platform shapers, but wrapped-RTL row order and
+  caret/selection geometry have documented defects). If adopted, the
+  editor embeds the vn-ui draw list in a custom GPUI element for exact
+  WYSIWYG preview; inspector/node-graph chrome is GPUI. Alternative is
+  dogfooding vn-ui for the whole editor (one stack, exact preview by
+  construction, slower editor-component development).
+- **Decision gate:** after the vn-ui core exists, spike an editor shell
+  both ways on one screen (hierarchy + Arabic inspector + embedded
+  preview) and choose on measured criteria: Arabic wrap/caret
+  correctness, preview fidelity, build size/startup on Marwan's PC,
+  API-churn exposure. Revisit runtime GPUI only if Android support
+  becomes real and stable.
