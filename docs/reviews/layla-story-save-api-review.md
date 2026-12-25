@@ -275,3 +275,52 @@ Positions:
   software rendering, DPI scaling, ultrawide behaviour, and Arabic
   shaping all await a real-machine run. Our earlier PC-sufficiency
   analysis stands, but proof is still owed by whichever shell ships.
+
+## Addendum 5 (same day): full library sources received and verified
+
+Marko had Layla send her full library sources (`vn-libraries.zip`).
+Obtained after several failed link routes; verified by us directly:
+221,800 bytes, sha256
+`1884387412488ae82d4a9b96fc09ea92c69b06c92f3019cb80be9aa44c11c290`
+matching the announced hash, 55 entries, six crates
+(core/story/save/media/ui/i18n) plus API guides. No build scripts, no
+binaries, zero external dependencies in every crate, zero `unsafe`
+anywhere. Her code was reviewed read-only first and is **not** committed
+to this public repo; it was sent for review, not publication.
+
+Verified against her reports, exactly: vn-core 1,325 lines / 17 tests,
+vn-story 1,728 / 12, vn-save 1,907 / 18, vn-media 718 / 5, vn-ui
+2,698 / 31. New: vn-i18n 2,586 lines / 9 tests. Total tests in the zip:
+92 — the reported 207 includes the rest of her engine, which was not in
+the zip. The earlier conflicting counts (core 1,414/20, story 2,187/14)
+remain unexplained, but the guide counts are the true ones for this
+snapshot. `vn-core` and `vn-ui` were compiled and tested by us from the
+zip: 17/17 and 31/31 pass.
+
+Findings from the code itself:
+
+- **The extraction is not yet self-contained.** The workspace manifest
+  lists an `engine` member that is not in the zip; `vn-media` tests
+  `include_bytes!` four data files from `engine/data/`; `vn-i18n`
+  production code `include_str!`/`include_bytes!` language data from
+  `engine/data/lang/` (its own header admits this: embedded data still
+  lives in the game pack until a data-pack injection stage). So
+  story/save/media/i18n cannot build standalone from this zip. This is
+  the same extracted-but-not-yet-integrated debt as the unused
+  ByteCache/pack resolver, one level down: crate boundaries exist, data
+  boundaries do not yet. Her integration proof should include a
+  standalone-buildable crate set, or explicitly scope data-pack
+  injection as the blocking stage.
+- **Dependency direction confirmed in manifests:** story depends on
+  core+ui+media, i18n on core+ui+media, save on core+story, ui on core.
+  Our downward-only map remains the contract for the clean crates; her
+  ui/media/i18n ownership makes the bridge boundary the place these
+  directions get reconciled.
+- **Release profile note:** panic=abort with Android overriding to
+  unwind for JNI `catch_unwind` — consistent with the native-shell +
+  bridge decision, and a reminder that the bridge must catch panics at
+  the FFI boundary; our crates' no-panic-on-hostile-input discipline is
+  the first line, `catch_unwind` the second.
+- `unwrap()` counts are nontrivial in save (61) and story (50), mostly
+  in tests by inspection; a clippy run on her side would separate test
+  unwraps from production ones. Still owed from earlier addenda.
