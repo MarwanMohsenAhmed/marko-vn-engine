@@ -1,0 +1,64 @@
+{
+  "assets": [
+    {
+      "id": "bg_cafe_day",
+      "path": "bg_cafe_day.png",
+      "kind": "background"
+    },
+    {
+      "id": "bg_market_day",
+      "path": "bg_market_day.png",
+      "kind": "background"
+    },
+    {
+      "id": "hosny_tram_uniform",
+      "path": "hosny_tram_uniform.png",
+      "kind": "doll_layer"
+    },
+    {
+      "id": "hosny_casual",
+      "path": "hosny_casual.png",
+      "kind": "doll_layer"
+    },
+    {
+      "id": "hosny_neutral",
+      "path": "hosny_neutral.png",
+      "kind": "doll_layer"
+    },
+    {
+      "id": "hosny_happy",
+      "path": "hosny_happy.png",
+      "kind": "doll_layer"
+    },
+    {
+      "id": "saber_apron",
+      "path": "saber_apron.png",
+      "kind": "doll_layer"
+    },
+    {
+      "id": "saber_neutral",
+      "path": "saber_neutral.png",
+      "kind": "doll_layer"
+    },
+    {
+      "id": "bgm_corniche",
+      "path": "bgm_corniche.ogg",
+      "kind": "audio"
+    },
+    {
+      "id": "icon_coffee",
+      "path": "icon_coffee.png",
+      "kind": "other"
+    },
+    {
+      "id": "icon_cardamom",
+      "path": "icon_cardamom.png",
+      "kind": "other"
+    },
+    {
+      "id": "icon_tea",
+      "path": "icon_tea.png",
+      "kind": "other"
+    }
+  ]
+}

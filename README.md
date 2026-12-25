@@ -186,8 +186,14 @@ engine, not out of product scope.
   as known via `referenced_vars`, so vn-tools adds its own
   story-read check with spans; fixing the runtime split is a
   roast-phase item.
-  Next: headless integration proof on the reference game, then a
-  dedicated Neon discussion on UI/editor before any UI code. **UI is
+  Headless integration proof done 2026-12-25:
+  `examples/last-night-cafe-slice/` validates with 0 errors/warnings,
+  compiles to bundle hash `0xb218333695c55035`, packs a 12-asset
+  manifest, and plays a 15-step deterministic script (menu branch,
+  host built-in, trigger, travel, shop buys, achievement, quest,
+  outfit/pose, save/undo/redo/load) to final state hash
+  `0x4a8ba986c17e2ba4`. Main-engine library sequence complete; next is
+  a dedicated Neon discussion on UI/editor before any UI code. **UI is
   explicitly outside the current main-engine plan** (Marwan,
   2026-12-25): no `vn-ui` adaptation or editor work until the main
   engine is done; `vn-runtime` only freezes the presentation contract

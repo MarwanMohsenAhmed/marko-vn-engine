@@ -1,0 +1,79 @@
+{
+  "location_var": "player_loc",
+  "default_location": "cafe_floor",
+  "locations": [
+    {
+      "id": "cafe_floor",
+      "name_key": "loc.cafe_floor.name",
+      "background_asset": "bg_cafe_day",
+      "exits": [
+        {
+          "to": "market",
+          "minutes": 20
+        }
+      ]
+    },
+    {
+      "id": "market",
+      "name_key": "loc.market.name",
+      "background_asset": "bg_market_day",
+      "exits": [
+        {
+          "to": "cafe_floor",
+          "minutes": 20
+        }
+      ]
+    }
+  ],
+  "schedules": [
+    {
+      "actor": "hosny",
+      "location": "cafe_floor",
+      "start_minute": 1380,
+      "end_minute": 210,
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    }
+  ],
+  "quests": [
+    {
+      "id": "q_hosny_01",
+      "title_key": "quest.first_cup.title",
+      "stage_var": "q_hosny_01_stage",
+      "entry_stage": "start",
+      "stages": [
+        {
+          "id": "start",
+          "title_key": "quest.first_cup.start.title",
+          "objective_key": "quest.first_cup.start.obj",
+          "next": [
+            "done"
+          ]
+        },
+        {
+          "id": "done",
+          "title_key": "quest.first_cup.done.title",
+          "objective_key": "quest.first_cup.done.obj",
+          "next": []
+        }
+      ]
+    }
+  ],
+  "triggers": [
+    {
+      "id": "t_market_first_visit",
+      "condition": "visited_market == true",
+      "once": true,
+      "fired_var": "t_market_first_visit_fired",
+      "cooldown_minutes": 0,
+      "command": "grant_first_cup_bonus"
+    }
+  ]
+}

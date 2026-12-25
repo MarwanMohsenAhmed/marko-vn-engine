@@ -1,0 +1,92 @@
+{
+  "actors": [
+    {
+      "id": "hosny",
+      "name_key": "actor.hosny.name",
+      "outfit_var": "hosny_outfit",
+      "pose_var": "hosny_pose",
+      "location_var": "hosny_loc",
+      "default_outfit": "tram_uniform",
+      "default_pose": "neutral",
+      "default_location": "cafe_floor",
+      "outfits": [
+        {
+          "id": "tram_uniform",
+          "layers": [
+            {
+              "slot": "body",
+              "asset": "hosny_tram_uniform",
+              "z": 1
+            }
+          ]
+        },
+        {
+          "id": "casual",
+          "layers": [
+            {
+              "slot": "body",
+              "asset": "hosny_casual",
+              "z": 1
+            }
+          ]
+        }
+      ],
+      "poses": [
+        {
+          "id": "neutral",
+          "asset": "hosny_neutral"
+        },
+        {
+          "id": "happy",
+          "asset": "hosny_happy"
+        }
+      ],
+      "stats": [
+        {
+          "id": "trust",
+          "var": "hosny_trust",
+          "min": 0,
+          "max": 5,
+          "default": 0
+        }
+      ]
+    },
+    {
+      "id": "saber",
+      "name_key": "actor.saber.name",
+      "outfit_var": "saber_outfit",
+      "pose_var": "saber_pose",
+      "location_var": "saber_loc",
+      "default_outfit": "market_apron",
+      "default_pose": "neutral",
+      "default_location": "market",
+      "outfits": [
+        {
+          "id": "market_apron",
+          "layers": [
+            {
+              "slot": "body",
+              "asset": "saber_apron",
+              "z": 1
+            }
+          ]
+        }
+      ],
+      "poses": [
+        {
+          "id": "neutral",
+          "asset": "saber_neutral"
+        }
+      ],
+      "stats": [
+        {
+          "id": "trust",
+          "var": "saber_trust",
+          "min": 0,
+          "max": 5,
+          "default": 0
+        }
+      ]
+    }
+  ]
+}

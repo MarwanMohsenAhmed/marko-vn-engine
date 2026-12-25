@@ -1,0 +1,91 @@
+{
+  "seed": 42,
+  "steps": [
+    {
+      "command": "continue",
+      "expect": {
+        "mode": "story",
+        "frame_kind": "say",
+        "frame_node": "n_open_say"
+      }
+    },
+    {
+      "command": "continue",
+      "expect": {
+        "mode": "story",
+        "frame_kind": "menu",
+        "frame_node": "n_open_menu"
+      }
+    },
+    {
+      "command": "choose",
+      "index": 0,
+      "expect": {
+        "mode": "story",
+        "frame_kind": "say",
+        "frame_node": "n_market_say"
+      }
+    },
+    {
+      "command": "travel",
+      "to": "market"
+    },
+    {
+      "command": "buy",
+      "shop": "saber_stall",
+      "item": "ing_coffee_dark",
+      "qty": 2,
+      "expect": {
+        "events": [
+          "AchievementUnlocked"
+        ]
+      }
+    },
+    {
+      "command": "buy",
+      "shop": "saber_stall",
+      "item": "ing_cardamom",
+      "qty": 1
+    },
+    {
+      "command": "advance_quest",
+      "quest": "q_hosny_01",
+      "to_stage": "done"
+    },
+    {
+      "command": "set_outfit",
+      "actor": "hosny",
+      "outfit": "casual"
+    },
+    {
+      "command": "set_pose",
+      "actor": "hosny",
+      "pose": "happy"
+    },
+    {
+      "command": "save",
+      "slot": 1
+    },
+    {
+      "command": "undo"
+    },
+    {
+      "command": "redo"
+    },
+    {
+      "command": "load",
+      "slot": 1
+    },
+    {
+      "command": "travel",
+      "to": "cafe_floor"
+    },
+    {
+      "command": "continue",
+      "expect": {
+        "mode": "story",
+        "frame_kind": "end"
+      }
+    }
+  ]
+}

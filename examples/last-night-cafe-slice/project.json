@@ -1,0 +1,37 @@
+{
+  "format_version": 1,
+  "game_id": "last_night_cafe_slice",
+  "title_key": "game.title",
+  "entry_label": "vs_d1_open",
+  "story_file": "story.json",
+  "external_vars": [
+    "player_vip"
+  ],
+  "required_effects": [
+    {
+      "id": "grant_first_cup_bonus",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_currency_fixed",
+        "currency": "egp",
+        "amount": 20
+      }
+    }
+  ],
+  "locales": [
+    "ar",
+    "en"
+  ],
+  "default_locale": "ar",
+  "asset_root": "assets",
+  "asset_budgets": {
+    "policy": "error",
+    "total_max_bytes": 1048576,
+    "per_kind_max_bytes": {
+      "background": 262144,
+      "doll_layer": 262144,
+      "audio": 262144,
+      "other": 262144
+    }
+  }
+}

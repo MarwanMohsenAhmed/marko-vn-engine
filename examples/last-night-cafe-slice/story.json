@@ -1,0 +1,86 @@
+{
+  "labels": {
+    "vs_d1_open": "n_init",
+    "vs_d1_market": "n_bg_market",
+    "vs_d1_end": "n_end"
+  },
+  "nodes": [
+    {
+      "id": "n_init",
+      "kind": "set",
+      "name": "visited_market",
+      "expr": "false"
+    },
+    {
+      "id": "n_bg_cafe",
+      "kind": "cue",
+      "cue_kind": "background",
+      "asset": "bg_cafe_day"
+    },
+    {
+      "id": "n_bgm",
+      "kind": "cue",
+      "cue_kind": "audio",
+      "channel": "bgm",
+      "cue": "bgm_corniche"
+    },
+    {
+      "id": "n_open_say",
+      "kind": "say",
+      "speaker": "actor.hosny.name",
+      "face": "neutral",
+      "text": "story.open.greeting"
+    },
+    {
+      "id": "n_open_menu",
+      "kind": "menu",
+      "text": "story.open.prompt",
+      "options": [
+        {
+          "label_key": "story.open.opt_market",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "visited_market",
+              "expr": "true"
+            }
+          ],
+          "target": "vs_d1_market"
+        },
+        {
+          "label_key": "story.open.opt_stay",
+          "condition": "egp_bal >= 0 || player_vip == true",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "visited_market",
+              "expr": "false"
+            }
+          ],
+          "target": "vs_d1_end"
+        }
+      ]
+    },
+    {
+      "id": "n_bg_market",
+      "kind": "cue",
+      "cue_kind": "background",
+      "asset": "bg_market_day"
+    },
+    {
+      "id": "n_bonus",
+      "kind": "host",
+      "effect": "grant_first_cup_bonus"
+    },
+    {
+      "id": "n_market_say",
+      "kind": "say",
+      "speaker": "actor.saber.name",
+      "text": "story.market.welcome"
+    },
+    {
+      "id": "n_end",
+      "kind": "end"
+    }
+  ]
+}
