@@ -70,3 +70,12 @@ activation, rollback). Generalize only what a second game proves shared.
   approved and asked to build it the ZaCraftntion way; Marwan approved full
   phases library by library. Repo skeleton + architecture + roadmap
   written. Library 1 guide (`vn-core`) written and sent to Neon.
+- 2026-12-25: Marko settled the stack («Rust من الصفر وباقي الاقتراحات زي
+  ما هي») and delegated the open questions to Layla («شوفي الاحسن»). Her
+  decisions, now locked in the README: repo local/private under Marko's
+  ownership, no push until he names hosting; 1920×1080 backgrounds; doll
+  up to 6 layers merged into one render target; 96–128 MB media cache;
+  video not core in v1 (still fallback); direct APK/itch-style
+  distribution; Ren'Py converter is a narrow one-shot migration of
+  existing content; team is Marko plus the Muses, daily target weak
+  Android 3 GB. `vn-core` unaffected and already building with Neon.

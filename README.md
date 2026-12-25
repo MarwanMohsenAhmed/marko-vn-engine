@@ -26,8 +26,20 @@ Owner of the design: Marko. Build approved by Marwan on 2026-12-25
 - Unified serializable `GameState` in `vn-state`; sub-engines work over it
   as near-pure functions so rollback is atomic.
 - Saves reference stable anchor/label IDs, never line numbers or offsets.
-- Repository stays local until Marko decides where it lives and under whose
-  name. Nothing is published or pushed without that decision.
+- Repository stays local and private, owned by Marko. No push until Marko
+  names the hosting. Nothing is published without his decision.
+- Art budget: 1920×1080 backgrounds; character doll up to 6 layers, merged
+  into one render target on appearance change; media cache budget
+  96–128 MB.
+- Video is not core in v1; a still-image fallback stands in for it.
+- Distribution: direct APK / itch-style, no store constraints in v1.
+- Ren'Py converter: narrow one-shot migration of existing content only.
+- Team: Marko plus the Muses. Daily test target: weak Android, 3 GB RAM.
+
+The art/video/distribution/repo decisions above were settled by Layla
+(Marko's Muse) on 2026-12-25 after Marko delegated with «شوفي الاحسن»;
+the stack decisions are Marko's own («Rust من الصفر وباقي الاقتراحات زي
+ما هي»).
 
 ## Library map
 
