@@ -130,12 +130,20 @@ Return `vn-story.zip` only, no `target/`. No Arabic in code. Must pass
   relevant; implements Display + std::error::Error. No String errors.
 
 ### Snapshot DTO (vn-save serializes later; no format here)
-- `StorySnapshot { program: u32, call_stack: Vec<u32> }` plain data;
-  position itself is already in `GameState` anchor/scene.
+- `StorySnapshot { program: u32, program_hash: u64, call_stack: Vec<u32> }`
+  plain data; position itself is already in `GameState` anchor/scene.
+- `Program` computes a deterministic content hash over its nodes and
+  labels at construction (use vn-core `StateHasher`; document exactly what
+  is hashed and in what order — BTreeMap order for labels, node order as
+  authored, expressions via their referenced structure or source-equivalent
+  canonical form, argue the choice). Expose `content_hash()`.
 - Export from machine; import validates against a `Program`: program ID
-  match, every call-stack node exists, depth within cap. Hostile import
-  errors, never panics. Roundtrip preserves behaviour: snapshot mid-call,
-  restore into a fresh machine + cloned state, continue identically.
+  match, **content hash match** (a modified script under the same ID must
+  be rejected or routed to migration explicitly, never silently loaded),
+  every call-stack node exists, depth within cap. Hostile import errors,
+  never panics. Roundtrip preserves behaviour: snapshot mid-call, restore
+  into a fresh machine + cloned state, continue identically. Add a test:
+  same program ID, one node changed, import rejected by hash mismatch.
 
 ## Out of scope — do not build
 

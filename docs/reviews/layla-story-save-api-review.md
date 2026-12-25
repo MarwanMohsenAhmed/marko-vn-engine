@@ -163,3 +163,34 @@ Our position, unchanged by the addendum:
   an evaluated argument instead of raw strings, but a registry declaring
   each host effect's argument schema, checked by the content validator,
   belongs in `vn-runtime`/`vn-tools`. Credited to her self-flag.
+
+## Addendum 2 (same day): her vn-story guide
+
+Her `vn-story` guide: 1,728 lines / 12 tests; depends on `vn-core`,
+`vn-ui`, **and `vn-media`**; blocking VM with 10,000 step limit; history
+capped at 250, seen-set uncapped; `HostHandler` is a function pointer
+re-registered after load. She flagged three roast baits herself: raw
+`pc`/`call_stack`/`seen`/`history` indices instead of anchors, inserting
+one line shifting every save, and the program-ID check not catching a
+modified script carrying the same ID.
+
+Positions:
+
+- **Story depending on media as well as UI** confirms the dependency
+  inversion is structural, not a stray re-export: audio cue types live in
+  media, screen types in UI, and story sits above both. Our cue/command
+  output-data design keeps story below both.
+- **Uncapped seen-set** is bounded by program size in practice, but as raw
+  indices persisted in profile it grows with content and breaks on every
+  insertion; anchor IDs in the profile fix both. History cap 250 is sane
+  and matches our capped-history position.
+- **Fn-pointer host handler re-registered after load** is normal (function
+  pointers cannot serialize), but combined with her logged-no-op fallback,
+  forgetting to re-register fails silently. A runtime-owned registry makes
+  the omission a startup error instead.
+- **Modified script, same program ID: she is right, and we adopted the
+  fix.** Our `vn-story` guide now requires a deterministic program content
+  hash (over nodes and labels) carried in `StorySnapshot` and validated on
+  import, so a save made against different content under the same ID is
+  rejected or routed to migration explicitly. Credited to her self-flag;
+  amendment sent to Neon during the build.
