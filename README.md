@@ -105,10 +105,25 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
   by construction (tested correctly instead), and rotating a corrupt
   primary over a valid backup would destroy the last good copy in a crash
   window (rotation now skipped in that case). Report in
-  `docs/reports/04-vn-save-report.md`. With this, the four clean-build
-  libraries assigned to us + Neon (core/state/story/save) are complete;
-  next is the stabilization roast and Layla's integration proof against
-  these crates, plus ownership of the remaining libraries.
+  `docs/reports/04-vn-save-report.md`.
+- Library 5 `vn-actor`: **done and verified locally** 2026-12-25 — 18/18
+  tests (6 unit + 12 integration), workspace total 104/104, clippy and
+  fmt clean, depends only on `vn-core` + `vn-state`, ~3,251 lines incl.
+  tests. Live actor state (outfit/pose/location/stats) lives in
+  `GameState` variables addressed by catalog-validated unique IDs, so
+  save, rollback, story expressions, and state hashing work with no new
+  persistence; catalog definitions are immutable, validated, and
+  content-hashed. Accepted Neon decisions: full-width i64 stat ranges
+  via i128 clamping, duplicate layer z rejected (draw order never
+  depends on interning order), layer cap 6 enforcing the weak-Android
+  doll budget at build time, minimal PoseDef (expressions as layer
+  slot), atomic pre-flight initialization, set operations require
+  initialized state, location nowhere = `Value::Null`, collect-all
+  `validate_state`, split CatalogError/ActorError. Report in
+  `docs/reports/05-vn-actor-report.md`. Next: `vn-world`, then
+  `vn-sim`, `vn-runtime`, `vn-tools`, then media/i18n/ui adaptation and
+  platform bridge code — one team, Houda + Neon leading all code
+  writing, Layla co-writing/reviewing (see division note below).
 - Layla's six extracted crates are published in this repo under
   `reference/layla-libraries/` with Marko's explicit permission
   (2026-12-25), as a verified snapshot (sha256 in that folder's README),
