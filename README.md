@@ -220,13 +220,15 @@ engine, not out of product scope.
   and `vn-ui` (retained tree, direction-aware Column/Row/Stack layout,
   theme tokens, plain-data draw list, hit test + keyboard focus) landed in
   `crates/`, ideas adapted from Layla's reference crates, architecture
-  rebuilt clean. Proof: `apps/last-night-cafe-desktop` main menu —
+  rebuilt clean. Proof: desktop main menu (now in the game repo, below) —
   real Flow café background + Hosny sprite (alpha), Arabic RTL panel /
   English LTR flip, settings screen, mouse + arrows/Enter, softbuffer CPU
   rasteriser, cosmic-text Arabic shaping (joined glyphs verified in
-  `apps/last-night-cafe-desktop/screenshots/`). Run on Windows:
-  `cargo run -p last-night-cafe-desktop`. Headless proof:
-  `cargo run -p last-night-cafe-desktop -- --screenshot menu.png`.
+  the game repo screenshots). Game split out 2026-12-25 by Marwan's order into the private
+  `MarwanMohsenAhmed/last-night-cafe` repo (content pack `game/`,
+  desktop shell `apps/`, design docs), consuming these crates as a
+  pinned git dependency; this repo is engine-only again. Run the menu
+  from the game repo: `cargo run -p last-night-cafe-desktop`.
   Workspace 206/206 tests, clippy `-D warnings` clean on the new crates.
   Still missing for a playable game: dialogue/shop screens on vn-ui,
   audio in vn-media, Android shell, bundle loader.
