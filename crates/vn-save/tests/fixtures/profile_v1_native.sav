@@ -1,0 +1,2 @@
+marko-vn-save v1 profile gen=2 fnv1a64=781f97479bf2ff62
+{"version":1,"kind":"profile","generation":"2","seen":[1003,1004,1005],"achievements":[7001,7002],"names":[[1,"best_score"],[2,"unlocked_gallery"]],"vars":[[1,{"t":"int","v":"9999"}],[2,{"t":"bool","v":true}]],"completed_playthroughs":2}

@@ -1,0 +1,2 @@
+marko-vn-save v1 run gen=3 fnv1a64=ef51ef87be8aae62
+{"version":1,"kind":"run","generation":"3","program":100,"program_hash":"12345678901234567890","call_stack":[1002,1005],"scene":100,"anchor":1005,"clock_minutes":"1535","rng":"xoshiro256ss-v1","rng_state":["16294208416658607535","7960286522194327028","487617019471545679","17909611376780542444"],"names":[[1,"coins"],[2,"has_ticket"]],"vars":[[1,{"t":"int","v":"7"}],[2,{"t":"bool","v":true}]]}

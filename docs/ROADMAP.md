@@ -149,3 +149,13 @@ activation, rollback). Generalize only what a second game proves shared.
   so size/hash are unverified until the file is actually obtained, at
   which point it gets hash-verified and read-only reviewed (no code from
   it runs before inspection, including build scripts).
+- 2026-12-25: Library 4 `vn-save` delivered by Neon (11:46–12:00 EET) and
+  verified locally: 14/14 tests, workspace 86/86, clippy/fmt clean.
+  Integrated as `crates/vn-save`; report archived at
+  `docs/reports/04-vn-save-report.md`. The four assigned clean-build
+  libraries (core/state/story/save) are complete — a stabilization point:
+  next is the mutual roast and Layla's integration proof against these
+  crates through the native-shell bridge, ownership of
+  actor/world/sim/runtime/tools (i18n hers in practice), and obtaining
+  her full-library zip for hash-verified read-only review (links so far
+  returned HTML/403/blocked; still unverified).

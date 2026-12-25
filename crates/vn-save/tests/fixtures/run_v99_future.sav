@@ -1,0 +1,2 @@
+marko-vn-save v99 run gen=1 fnv1a64=498bf88ca36eff3b
+{"version":99,"kind":"run","generation":"1","program":100,"program_hash":"1","call_stack":[],"scene":0,"anchor":0,"clock_minutes":"0","rng":"xoshiro256ss-v1","rng_state":["1","2","3","4"],"names":[],"vars":[]}

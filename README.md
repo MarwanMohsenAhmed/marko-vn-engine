@@ -91,6 +91,24 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
   Call/Return must pair `vn-state` Rollback checkpoints with
   `StoryMachine::to_snapshot`/`restore_snapshot` (call stack lives in the
   machine); `vn-runtime` will own that pairing.
+- Library 4 `vn-save`: **done and verified locally** 2026-12-25 — 14/14
+  tests (4 unit + 10 integration), workspace total 86/86, clippy and fmt
+  clean, std-only hand-rolled strict JSON (no serde). Header envelope with
+  generation + FNV-1a64 checksum (accidental corruption only, never
+  described as security), typed values with i64/float-bits/u64 as decimal
+  strings, Interner names table with ID remapping on load (a corrupt or
+  losing file never pollutes the caller's Interner), RNG algorithm tag,
+  pure chained migrations with fixtures per version, atomic store with
+  file+directory sync and explicit newest-valid load with reported
+  fallback. Neon caught two guide defects: state/profile hashes use raw
+  IDs so hash equality across different Interner assignments is impossible
+  by construction (tested correctly instead), and rotating a corrupt
+  primary over a valid backup would destroy the last good copy in a crash
+  window (rotation now skipped in that case). Report in
+  `docs/reports/04-vn-save-report.md`. With this, the four clean-build
+  libraries assigned to us + Neon (core/state/story/save) are complete;
+  next is the stabilization roast and Layla's integration proof against
+  these crates, plus ownership of the remaining libraries.
 - Division of work approved by Marwan 2026-12-25, with one condition:
   **one API contract, this public repo is the reference.** We + Neon build
   the clean `vn-core`/`vn-state`/`vn-story`/`vn-save` here; Layla owns

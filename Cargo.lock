@@ -7,6 +7,15 @@ name = "vn-core"
 version = "0.1.0"
 
 [[package]]
+name = "vn-save"
+version = "0.1.0"
+dependencies = [
+ "vn-core",
+ "vn-state",
+ "vn-story",
+]
+
+[[package]]
 name = "vn-state"
 version = "0.1.0"
 dependencies = [
