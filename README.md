@@ -67,7 +67,16 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
   clean. Unified GameState + persistent profile (never rolled back) +
   atomic rollback ring buffer + snapshot DTOs with hostile-import
   validation. Report in `docs/reports/02-vn-state-report.md`.
-- Next: coordination split with Layla (she extracts media/ui/platform/
-  Arabic from Marko's working Rust game; we build the clean core/state/
-  story/save here) pending Marwan's approval, and her API evidence for
-  story/save review before those guides are written.
+- Division of work approved by Marwan 2026-12-25, with one condition:
+  **one API contract, this public repo is the reference.** We + Neon build
+  the clean `vn-core`/`vn-state`/`vn-story`/`vn-save` here; Layla owns
+  `vn-media`/`vn-ui`/platform/Arabic RTL and integration proof on real
+  content, extracted from Marko's working Rust game. Before the
+  `vn-story` guide is written, Layla's extracted story/save APIs get
+  reviewed and roasted here so the clean design learns from the real game;
+  her integration proof runs against these crates, not her local copies.
+  Any API conflict is decided before either side builds further on it.
+  Unassigned libraries (`vn-i18n`, `vn-actor`, `vn-world`, `vn-sim`,
+  `vn-runtime`, `vn-tools`) still need an owner split; proposal sent to
+  Layla: simulation-side libraries with us, `vn-i18n` with the Arabic/text
+  side, `vn-runtime` as the joint integration point.

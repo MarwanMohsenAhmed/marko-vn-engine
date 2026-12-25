@@ -113,3 +113,8 @@ activation, rollback). Generalize only what a second game proves shared.
   and verified locally: 20/20 tests, workspace 52/52, clippy/fmt clean.
   Integrated as `crates/vn-state`; report archived at
   `docs/reports/02-vn-state-report.md`.
+- 2026-12-25: Marwan approved the division with the one-API-contract
+  condition (this repo is the reference; Layla's story/save APIs reviewed
+  before our `vn-story` guide; her integration proof against these
+  crates). Next step is blocked only on her API evidence, requested with
+  an exact checklist; unassigned-library ownership proposed to her.
