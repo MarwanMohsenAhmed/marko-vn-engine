@@ -707,12 +707,7 @@ pub enum DrawCmd {
 
 impl DrawCmd {
     /// Convenience constructor for a simple solid rounded rectangle with no shadow/rule.
-    pub fn simple_rect(
-        rect: Rect,
-        fill: Color,
-        radius: f32,
-        border: Option<(Color, f32)>,
-    ) -> Self {
+    pub fn simple_rect(rect: Rect, fill: Color, radius: f32, border: Option<(Color, f32)>) -> Self {
         let (bc, bw) = match border {
             Some((c, w)) => (Some(c), w),
             None => (None, 0.0),
@@ -776,7 +771,8 @@ pub fn draw_list(
                     None => (theme.panel_top.unwrap_or(theme.panel), theme.panel),
                 };
                 let r = *radius;
-                let has_rule = theme.inner_rule.is_some() && item.rect.w > 24.0 && item.rect.h > 24.0;
+                let has_rule =
+                    theme.inner_rule.is_some() && item.rect.w > 24.0 && item.rect.h > 24.0;
                 cmds.push(DrawCmd::Rect {
                     rect: item.rect,
                     fill_top: top,
@@ -1152,11 +1148,33 @@ mod tests {
         )
         .with_padding(6.0);
         let placed = resolve(&bar, Rect::new(0.0, 0.0, 300.0, 48.0), Direction::Ltr);
-        let cmds = draw_list(&placed, &Theme::parchment(), &UiState::default(), Direction::Ltr);
-        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Rect { inner_rule: Some(_), shadow: Some(_), .. })));
-        assert_eq!(cmds.iter().filter(|c| matches!(c, DrawCmd::Icon { .. })).count(), 2);
+        let cmds = draw_list(
+            &placed,
+            &Theme::parchment(),
+            &UiState::default(),
+            Direction::Ltr,
+        );
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::Rect {
+                inner_rule: Some(_),
+                shadow: Some(_),
+                ..
+            }
+        )));
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| matches!(c, DrawCmd::Icon { .. }))
+                .count(),
+            2
+        );
         // Active underline button emits wash + underline + wax-seal dot.
-        assert!(cmds.iter().filter(|c| matches!(c, DrawCmd::Rect { .. })).count() >= 5);
+        assert!(
+            cmds.iter()
+                .filter(|c| matches!(c, DrawCmd::Rect { .. }))
+                .count()
+                >= 5
+        );
     }
 
     #[test]

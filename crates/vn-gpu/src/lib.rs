@@ -172,7 +172,8 @@ impl GpuRenderer {
         .ok_or_else(|| GpuError("no suitable GPU adapter found".to_string()))?;
 
         let target_format = wgpu::TextureFormat::Rgba8Unorm;
-        let mut renderer = Self::from_adapter(instance, adapter, None, target_format, width, height)?;
+        let mut renderer =
+            Self::from_adapter(instance, adapter, None, target_format, width, height)?;
         renderer.ensure_offscreen(width.max(1), height.max(1));
         Ok(renderer)
     }
@@ -213,8 +214,14 @@ impl GpuRenderer {
             desired_maximum_frame_latency: 2,
         };
 
-        let mut renderer =
-            Self::from_adapter(instance, adapter, Some(surface), target_format, width, height)?;
+        let mut renderer = Self::from_adapter(
+            instance,
+            adapter,
+            Some(surface),
+            target_format,
+            width,
+            height,
+        )?;
         if let Some(surf) = &renderer.surface {
             surf.configure(&renderer.device, &config);
         }
@@ -236,8 +243,8 @@ impl GpuRenderer {
             &wgpu::DeviceDescriptor {
                 label: Some("vn-gpu device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-                    .using_resolution(adapter.limits()),
+                required_limits:
+                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
@@ -568,7 +575,13 @@ impl GpuRenderer {
         self.images.contains_key(id)
     }
 
-    fn upload_rgba_texture(&self, label: &str, width: u32, height: u32, rgba: &[u8]) -> wgpu::Texture {
+    fn upload_rgba_texture(
+        &self,
+        label: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> wgpu::Texture {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -1183,6 +1196,10 @@ mod tests {
         assert_eq!(rgba.len(), 320 * 120 * 4);
         // Center pixel should be parchment-bright, not clear espresso.
         let i = ((60 * 320 + 160) * 4) as usize;
-        assert!(rgba[i] > 200 && rgba[i + 1] > 180, "expected parchment pixel, got {:?}", &rgba[i..i + 4]);
+        assert!(
+            rgba[i] > 200 && rgba[i + 1] > 180,
+            "expected parchment pixel, got {:?}",
+            &rgba[i..i + 4]
+        );
     }
 }
