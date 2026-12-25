@@ -194,3 +194,36 @@ Positions:
   import, so a save made against different content under the same ID is
   rejected or routed to migration explicitly. Credited to her self-flag;
   amendment sent to Neon during the build.
+
+## Addendum 3 (same day): her vn-save guide
+
+Her `vn-save` guide confirms the earlier summary: tolerant JSON v1 with no
+migration framework, atomic write via tmp + fsync + `.bak` + rename with
+no directory fsync, and a non-cryptographic FNV checksum.
+
+Positions for our upcoming `vn-save` guide:
+
+- **Rename without directory fsync is not yet atomic durability.** The
+  tmp file's contents are durable, but the rename itself can be lost or
+  reverted by a crash/power cut until the directory entry is synced. On
+  Linux/Android that is an fsync on the directory fd; Windows needs its
+  own flush semantics, so this belongs behind a small platform
+  abstraction with the contract stated per platform, not assumed.
+- **Backup rotation order and selection must be explicit.** Renaming the
+  old primary to `.bak` before installing the new one opens a window with
+  no primary; silently falling back to `.bak` on read can resurrect an
+  older state and mask corruption. Our format will carry a generation
+  counter plus checksum in each file, choose the newest *valid* file, and
+  report fallback to the caller instead of hiding it.
+- **FNV is fine for accidental corruption, and only for that.** It is not
+  tamper evidence. Threat model for v1: accidental corruption and partial
+  writes; save-editing/cheating is out of scope unless a store/IAP
+  requirement appears, at which point it is an HMAC-and-key-management
+  problem, not a stronger hash. Documented so nobody later mistakes the
+  checksum for security.
+- **Tolerant JSON without a migration framework is the real debt.** The
+  first format change will need exactly what does not exist: a versioned
+  envelope, pure migration functions chained version by version, and a
+  fixture file per historical version proving old saves still load.
+  Strict typed parsing with an explicit unknown-field policy replaces
+  tolerance-by-default.
