@@ -169,8 +169,25 @@ engine, not out of product scope.
   sessions with forked RNG and cooperative budgets, and save/load
   coordination that rejects foreign saves without touching the running
   game. Report in `docs/reports/08-vn-runtime-report.md`.
-  Next: `vn-tools`, then headless integration proof, then a dedicated
-  Neon discussion on UI/editor before any UI code. **UI is
+- Library 9 `vn-tools`: **done and verified locally** 2026-12-25 —
+  17/17 integration tests, workspace total 182/182, clippy and fmt
+  clean, std-only incl. span-tracking JSON parser, ~11,652 lines incl.
+  tests, library + CLI binary. Project format v1 (manifest, story or
+  node-graph source, actor/world/sim/achievement catalogs, per-locale
+  i18n, logical assets), collect-all diagnostics with stable codes and
+  file/line/column/path, deterministic sorted interning and bundle
+  hash invariant to JSON formatting/file order, graph/story program
+  hash parity, asset manifest packer with traversal/symlink safety and
+  budgets, headless playthrough runner over a real `vn-runtime`
+  Engine with save/load and pinned state-hash expectations, CLI
+  validate/compile/pack/play with `--json` and documented exit codes.
+  Report in `docs/reports/09-vn-tools-report.md`. Known catch recorded
+  there: `vn-runtime` startup validation treats story-read variables
+  as known via `referenced_vars`, so vn-tools adds its own
+  story-read check with spans; fixing the runtime split is a
+  roast-phase item.
+  Next: headless integration proof on the reference game, then a
+  dedicated Neon discussion on UI/editor before any UI code. **UI is
   explicitly outside the current main-engine plan** (Marwan,
   2026-12-25): no `vn-ui` adaptation or editor work until the main
   engine is done; `vn-runtime` only freezes the presentation contract

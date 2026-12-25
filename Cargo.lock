@@ -60,6 +60,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vn-tools"
+version = "0.1.0"
+dependencies = [
+ "vn-actor",
+ "vn-core",
+ "vn-runtime",
+ "vn-save",
+ "vn-sim",
+ "vn-state",
+ "vn-story",
+ "vn-world",
+]
+
+[[package]]
 name = "vn-world"
 version = "0.1.0"
 dependencies = [

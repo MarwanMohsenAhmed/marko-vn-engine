@@ -1,0 +1,15 @@
+[package]
+name = "vn-tools"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic headless content toolchain for the Marko VN Engine"
+
+[dependencies]
+vn-core = { path = "../vn-core" }
+vn-state = { path = "../vn-state" }
+vn-story = { path = "../vn-story" }
+vn-save = { path = "../vn-save" }
+vn-actor = { path = "../vn-actor" }
+vn-world = { path = "../vn-world" }
+vn-sim = { path = "../vn-sim" }
+vn-runtime = { path = "../vn-runtime" }
