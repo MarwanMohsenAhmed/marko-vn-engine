@@ -1,0 +1,9 @@
+[package]
+name = "vn-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic currencies, inventory, shops, atomic transactions, and loot tables over GameState for the Marko VN Engine"
+
+[dependencies]
+vn-core = { path = "../vn-core" }
+vn-state = { path = "../vn-state" }

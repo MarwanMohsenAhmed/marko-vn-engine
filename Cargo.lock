@@ -24,6 +24,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vn-sim"
+version = "0.1.0"
+dependencies = [
+ "vn-core",
+ "vn-state",
+]
+
+[[package]]
 name = "vn-state"
 version = "0.1.0"
 dependencies = [

@@ -140,8 +140,22 @@ engine, not out of product scope.
   order and expression formatting. `vn-runtime` joins scheduled
   presence with actor placement and decides story-override precedence;
   cross-catalog checks belong to runtime/tools. Report in
-  `docs/reports/06-vn-world-report.md`. Next: `vn-sim`, then
-  `vn-runtime`, `vn-tools`, then headless integration proof. **UI is
+  `docs/reports/06-vn-world-report.md`.
+- Library 7 `vn-sim`: **done and verified locally** 2026-12-25 — 20/20
+  tests (2 unit + 18 integration), workspace total 145/145, clippy and
+  fmt clean, depends only on `vn-core` + `vn-state`, ~5,331 lines incl.
+  tests. Currencies and item counts in `GameState` variables (one
+  balance/count variable each), shops with price overrides, limited or
+  unlimited stock, and unlock conditions; all-or-nothing multi-line
+  buy/sell carts with trade-in netting and receipts, atomic reward
+  grants, restock, and weighted loot rolled only from `GameState` RNG
+  with worst-case capacity pre-flight before consuming randomness.
+  Money is integer-only with strict lossless rejection at caps (never
+  silent truncation of earned value), entry-gated selling that does
+  not increment stock, duplicate cart items rejected, sell price is
+  exact permille floor. Report in `docs/reports/07-vn-sim-report.md`.
+  Next: `vn-runtime`, then `vn-tools`, then headless integration
+  proof. **UI is
   explicitly outside the current main-engine plan** (Marwan,
   2026-12-25): no `vn-ui` adaptation or editor work until the main
   engine is done; `vn-runtime` only freezes the presentation contract
