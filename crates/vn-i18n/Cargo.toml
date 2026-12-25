@@ -1,0 +1,7 @@
+[package]
+name = "vn-i18n"
+version = "0.1.0"
+edition = "2021"
+description = "Localization for the Marko VN engine: locale catalogs, Arabic plural/gender selection, BiDi-safe interpolation. No UI or media dependencies; shells shape and render the resolved text."
+
+[dependencies]

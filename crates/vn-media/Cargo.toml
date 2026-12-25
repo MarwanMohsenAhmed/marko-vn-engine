@@ -1,0 +1,8 @@
+[package]
+name = "vn-media"
+version = "0.1.0"
+edition = "2021"
+description = "Media assets for the Marko VN engine: image decoding to plain RGBA, asset manifest, byte-budget LRU cache for weak devices."
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg"] }

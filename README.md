@@ -212,6 +212,24 @@ engine, not out of product scope.
   `SaveStore` locking, host/minigame panic boundaries, and transactional
   `vn-story::advance` with menu-effect step accounting); full breakdown and
   pre-1.0 API breaks in `docs/reports/p0-fix-round-report.md`.
+- Presentation layer v1 (Marwan order 2026-12-25 17:05 EET, superseding
+  the earlier "UI outside the plan" note above): our own `vn-i18n`
+  (catalogs, Arabic six-form CLDR plurals, gender variants, BiDi-isolated
+  interpolation; zero UI/media deps — fixing Layla's coupling), `vn-media`
+  (WebP/PNG/JPEG decode to plain RGBA, manifest, byte-budget LRU cache),
+  and `vn-ui` (retained tree, direction-aware Column/Row/Stack layout,
+  theme tokens, plain-data draw list, hit test + keyboard focus) landed in
+  `crates/`, ideas adapted from Layla's reference crates, architecture
+  rebuilt clean. Proof: `apps/last-night-cafe-desktop` main menu —
+  real Flow café background + Hosny sprite (alpha), Arabic RTL panel /
+  English LTR flip, settings screen, mouse + arrows/Enter, softbuffer CPU
+  rasteriser, cosmic-text Arabic shaping (joined glyphs verified in
+  `apps/last-night-cafe-desktop/screenshots/`). Run on Windows:
+  `cargo run -p last-night-cafe-desktop`. Headless proof:
+  `cargo run -p last-night-cafe-desktop -- --screenshot menu.png`.
+  Workspace 206/206 tests, clippy `-D warnings` clean on the new crates.
+  Still missing for a playable game: dialogue/shop screens on vn-ui,
+  audio in vn-media, Android shell, bundle loader.
 - Layla's six extracted crates are published in this repo under
   `reference/layla-libraries/` with Marko's explicit permission
   (2026-12-25), as a verified snapshot (sha256 in that folder's README),
