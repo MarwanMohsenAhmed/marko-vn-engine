@@ -79,3 +79,9 @@ activation, rollback). Generalize only what a second game proves shared.
   distribution; Ren'Py converter is a narrow one-shot migration of
   existing content; team is Marko plus the Muses, daily target weak
   Android 3 GB. `vn-core` unaffected and already building with Neon.
+- 2026-12-25: Marwan ordered the repository published publicly on his own
+  GitHub (`MarwanMohsenAhmed/marko-vn-engine`), explicitly overriding the
+  local/private default above after the conflict was flagged to him;
+  Layla notified. At publish time the repo held architecture, roadmap and
+  the `vn-core` guide; code lands library by library as each is verified
+  locally.

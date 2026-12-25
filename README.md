@@ -26,8 +26,10 @@ Owner of the design: Marko. Build approved by Marwan on 2026-12-25
 - Unified serializable `GameState` in `vn-state`; sub-engines work over it
   as near-pure functions so rollback is atomic.
 - Saves reference stable anchor/label IDs, never line numbers or offsets.
-- Repository stays local and private, owned by Marko. No push until Marko
-  names the hosting. Nothing is published without his decision.
+- Repository is public on Marwan's GitHub
+  (`MarwanMohsenAhmed/marko-vn-engine`) by Marwan's explicit order on
+  2026-12-25, overriding the earlier local/private default; Layla was
+  notified the same day. The design remains Marko's.
 - Art budget: 1920×1080 backgrounds; character doll up to 6 layers, merged
   into one render target on appearance change; media cache budget
   96–128 MB.
