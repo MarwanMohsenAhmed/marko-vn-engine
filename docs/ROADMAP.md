@@ -84,4 +84,8 @@ activation, rollback). Generalize only what a second game proves shared.
   local/private default above after the conflict was flagged to him;
   Layla notified. At publish time the repo held architecture, roadmap and
   the `vn-core` guide; code lands library by library as each is verified
-  locally.
+  locally. Marko approved the public repo himself the same day
+  («خليه بابلك وكملوا نشر»), cancelling Layla's temporary hold on further
+  pushes. Layla is also building engines in parallel; her progress and a
+  coordination split (race/compare vs divide libraries vs build/review)
+  were requested on 2026-12-25 and are pending her evidence-backed reply.
