@@ -129,7 +129,13 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
   reviewed and roasted here so the clean design learns from the real game;
   her integration proof runs against these crates, not her local copies.
   Any API conflict is decided before either side builds further on it.
-  Unassigned libraries (`vn-i18n`, `vn-actor`, `vn-world`, `vn-sim`,
-  `vn-runtime`, `vn-tools`) still need an owner split; proposal sent to
-  Layla: simulation-side libraries with us, `vn-i18n` with the Arabic/text
-  side, `vn-runtime` as the joint integration point.
+  Remaining-library ownership settled 2026-12-25 (Marko: «موافق الملكية
+  ونموذج التوسع»): `vn-actor`/`vn-world`/`vn-sim`/`vn-tools` with us +
+  Neon, `vn-i18n` with Layla/Arabic side, `vn-runtime` joint as the
+  bridge-facing integration point. The extension model in
+  `docs/extension-model.md` (nodes, deterministic minigame modules,
+  deferred sandboxed scripting) is approved team direction. Library 5
+  `vn-actor` is being built by Neon under
+  `docs/guides/05-vn-actor-neon-brief.md`; sequence after it:
+  world, sim, runtime, tools, each locally verified before the next
+  depends on it.
