@@ -227,3 +227,51 @@ Positions for our upcoming `vn-save` guide:
   fixture file per historical version proving old saves still load.
   Strict typed parsing with an explicit unknown-field policy replaces
   tolerance-by-default.
+
+## Addendum 4 (same day): media / UI / platform / Arabic status
+
+Her fourth evidence package completes the set. Reported state: phase-3
+extraction of `vn-media` (718 lines / 5 tests) and `vn-ui` (2,698 / 31)
+is working but **not signed off and not in a release APK**; `ByteCache`
+and asset-pack resolution are extracted but **the shells do not use them
+yet**; Android shell is Java, 3,860 lines, arm64, minSdk 23, full install
+~173 MB, engine updates ~16 MB; Windows shell is Rust, 4,157 lines,
+Win32/GDI+, **not yet verified on a real Windows machine**; no
+SDL3/wgpu/HarfBuzz/Yoga exists yet — all future plan; working Arabic is
+Android-native shaping via `StaticLayout`, verified on a weak device;
+HarfBuzz is plan, not code.
+
+Positions:
+
+- **Her platform proof is real but on a different stack than the locked
+  plan.** Native shells (Java Android, Win32/GDI+ Windows) with OS text
+  shaping, versus our planned SDL3 + wgpu/GLES3 + HarfBuzz + Yoga/Taffy.
+  Neither is wrong yet; they imply different integration contracts, and
+  the contract must be chosen explicitly before `vn-runtime` is designed:
+  a Java Android shell consumes our Rust crates through a JNI/FFI bridge
+  (frame/cue/command data crossing that boundary, error mapping, thread
+  ownership), while a Rust shell links them directly. This is now the
+  largest open contract question, ahead of library ownership.
+- **Arabic: de-risked on Android, open on Windows.** `StaticLayout`
+  shaping verified on a weak device is genuine proof for the primary
+  target. But GDI+ Arabic shaping/RTL and line-breaking differ from
+  Android's, so the same content can break lines and paginate typewriter
+  text differently per platform. HarfBuzz-everywhere buys identical
+  shaping at dependency/size cost; native-per-platform buys zero
+  dependency at divergence cost. Decide with a side-by-side Arabic test
+  scene on both shells, not by preference.
+- **Extracted-but-unused is integration debt, stated plainly.**
+  `ByteCache` and pack resolution not yet wired into shells means the
+  96–128 MB cache budget and pack behaviour are unproven in the
+  production path, and phase 3 has no sign-off criteria met yet. Her
+  integration proof against our crates should include wiring these, or
+  explicitly deferring them with the risk named.
+- **Numbers worth keeping:** minSdk 23 is broader than our API 29 floor
+  (more devices, older API constraints — scoped storage, background
+  limits); ~173 MB full install confirms assets dominate and delta
+  updates matter post-v1; ~16 MB engine updates are a healthy size for
+  the update channel she already operates.
+- **Windows remains the unverified platform** on her side too: GDI+
+  software rendering, DPI scaling, ultrawide behaviour, and Arabic
+  shaping all await a real-machine run. Our earlier PC-sufficiency
+  analysis stands, but proof is still owed by whichever shell ships.
