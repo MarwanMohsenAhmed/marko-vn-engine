@@ -136,3 +136,16 @@ activation, rollback). Generalize only what a second game proves shared.
   dependency, no HashMap/Rc in source. Integrated as `crates/vn-story`;
   report archived at `docs/reports/03-vn-story-report.md`. Next:
   Library 4 `vn-save` under the review's durability/migration positions.
+- 2026-12-25: Marko decided the shell contract («شيلات أصلية بجسر زي ما
+  احنا»): native shells with a JNI/FFI bridge, as-is. `vn-runtime` will be
+  designed bridge-facing (frame/cue/command boundary data, error mapping,
+  thread ownership); the unified SDL3/wgpu shell plan is superseded.
+  Arabic shaping stays native per platform for now, with the Windows
+  divergence test still owed. Marko also had Layla send her full library
+  sources as a zip (core/story/save/media/ui/i18n + API guides,
+  221,800 bytes, 55 files, sha256
+  1884387412488ae82d4a9b96fc09ea92c69b06c92f3019cb80be9aa44c11c290) via a
+  Koofr link; direct download returned an HTML page instead of the zip,
+  so size/hash are unverified until the file is actually obtained, at
+  which point it gets hash-verified and read-only reviewed (no code from
+  it runs before inspection, including build scripts).

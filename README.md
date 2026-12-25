@@ -14,9 +14,18 @@ Owner of the design: Marko. Build approved by Marwan on 2026-12-25
 
 - Custom engine (not Godot shell) — Marko asked to build this engine.
 - Rust core; platform shells for Android and Windows from day one.
-  Render/UI stack for later phases: SDL3 + wgpu/GLES3 + HarfBuzz (Arabic
-  shaping) + Yoga/Taffy layout. No hand-rolled Arabic shaping, no
-  hand-rolled layout engine.
+  **Shell contract decided by Marko 2026-12-25 («شيلات أصلية بجسر زي ما
+  احنا» — native shells with a bridge, as we are):** the existing native
+  shells stay (Java Android shell, Rust Win32 Windows shell, OS text
+  shaping per platform), and the Rust crates are consumed through a
+  JNI/FFI bridge. `vn-runtime` is therefore designed bridge-facing:
+  frame/cue/command data crossing the boundary, explicit error mapping,
+  and clear thread ownership. The earlier unified SDL3 + wgpu/GLES3 +
+  HarfBuzz + Yoga/Taffy shell plan is superseded by this decision;
+  HarfBuzz-everywhere vs native shaping remains open pending a
+  side-by-side Arabic test scene (Android `StaticLayout` is verified on
+  a weak device; Windows GDI+ shaping/line-breaking divergence is still
+  unproven). No hand-rolled Arabic shaping, no hand-rolled layout engine.
 - Minimum Android target: Android 10 / API 29, 3 GB RAM, OpenGL ES 3.0.
 - No modding and no OTA asset updates in v1.
 - Ren'Py converter: deferred; only a narrow one-shot importer that loudly
