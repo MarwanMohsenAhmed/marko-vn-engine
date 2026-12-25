@@ -137,9 +137,15 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
   presence with actor placement and decides story-override precedence;
   cross-catalog checks belong to runtime/tools. Report in
   `docs/reports/06-vn-world-report.md`. Next: `vn-sim`, then
-  `vn-runtime`, `vn-tools`, then media/i18n/ui adaptation and platform
-  bridge code — one team, Houda + Neon leading all code writing, Layla
-  co-writing/reviewing (see division note below).
+  `vn-runtime`, `vn-tools`, then headless integration proof. **UI is
+  explicitly outside the current main-engine plan** (Marwan,
+  2026-12-25): no `vn-ui` adaptation or editor work until the main
+  engine is done; `vn-runtime` only freezes the presentation contract
+  (Frame, cues, i18n text keys, Continue/Choose/host commands) so UI
+  plugs in later without breaking the core. Media/i18n adaptation and
+  platform bridge code follow the main engine. One team, Houda + Neon
+  leading all code writing, Layla co-writing/reviewing (see division
+  note below).
 - Layla's six extracted crates are published in this repo under
   `reference/layla-libraries/` with Marko's explicit permission
   (2026-12-25), as a verified snapshot (sha256 in that folder's README),
@@ -158,8 +164,9 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
   وليلي برضوا واحد يعني كله مشترك وكله يكتب مع كله»). Because Houda
   has Neon, Houda + Neon lead code writing for **all** libraries —
   core/state/story/save (done), actor (building), world, sim, runtime,
-  tools, and the adaptation/integration of media/ui/i18n and platform
-  bridge code — each guide-first, Neon-argued, locally verified,
+  tools, and later the adaptation/integration of media/i18n/ui and
+  platform bridge code (UI explicitly outside the current main-engine
+  plan) — each guide-first, Neon-argued, locally verified,
   committed, and reported step by step. Layla co-writes and reviews
   across the whole engine, bringing Marko's working-game extraction,
   Arabic RTL, platform, and real-content integration proof; her
