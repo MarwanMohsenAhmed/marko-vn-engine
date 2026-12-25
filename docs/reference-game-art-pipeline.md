@@ -26,7 +26,7 @@ transparent (no-background) images for character sprites.
 
 ## Sprite strategy
 
-- DECIDED (Marwan, 2026-12-25 15:18 EET; Marko sign-off pending):
+- DECIDED (Marwan 2026-12-25 15:18 EET, Marko approved Full Sprite 15:19 EET):
   Full-Sprite-Per-Variant sparse matrix — one full-character
   transparent sprite per outfit x expression actually used by the
   script (56 sprites, see docs/reference-game/reference-sheets/).

@@ -4,7 +4,7 @@
 **Target Engine:** Marko VN Engine (`vn-actor`, `vn-world`, `vn-sim`, `vn-runtime`, `vn-tools`)  
 **Target Generator:** Google Flow — **Nano Banana 3** (transparent PNG output)  
 **Target Platform:** Weak Android first (2–3 GB RAM, 1280×720 logical canvas, ≤ 150 MB install)  
-**Status:** Marwan approved Full-Sprite system with no Mini Doll in Season 1 (2026-12-25 15:18 EET); Marko sign-off pending. Ready for Hosny Sample Gate verification; no batch production before sample pass + Marko sign-off  
+**Status:** Marwan approved Full-Sprite system with no Mini Doll in Season 1 (2026-12-25 15:18 EET) and Marko approved Full Sprite (2026-12-25 15:19 EET). Ready for Hosny Sample Gate verification; no batch production before sample pass  
 
 ---
 
