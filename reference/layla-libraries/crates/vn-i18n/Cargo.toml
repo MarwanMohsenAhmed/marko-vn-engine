@@ -1,0 +1,10 @@
+[package]
+name = "vn-i18n"
+version = "0.1.0"
+edition = "2021"
+description = "i18n sub-engine of the vn engine: language tables, keyed UI strings, translation arena, Arabic/RTL direction + typewriter integration. Depends on vn-core/vn-ui/vn-media."
+
+[dependencies]
+vn-core = { path = "../vn-core" }
+vn-ui = { path = "../vn-ui" }
+vn-media = { path = "../vn-media" }

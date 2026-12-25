@@ -1,0 +1,9 @@
+[package]
+name = "vn-save"
+version = "0.1.0"
+edition = "2021"
+description = "Save sub-engine of the vn engine: versioned run snapshots, profile (settings + persistent), atomic file store with backup and checksum. Depends on vn-core and vn-story."
+
+[dependencies]
+vn-core = { path = "../vn-core" }
+vn-story = { path = "../vn-story" }

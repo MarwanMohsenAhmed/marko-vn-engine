@@ -1,6 +1,8 @@
 # Licensing Proposal — Custom Source-Available Terms
 
-Status: **proposal by Marwan, 2026-12-25, pending Marko's agreement.**
+Status: **direction agreed by Marwan and Marko, 2026-12-25** (Marko first
+said MIT, then corrected himself: «ماشي ترخيص خاص زي مروان» — custom
+license like Marwan). Numbers and final text still to be decided.
 This document is not a license. No license is granted by it. The final
 license text must be drafted or reviewed by a lawyer before any release
 relies on it, and contributor ownership (Marko, Marwan, and code produced

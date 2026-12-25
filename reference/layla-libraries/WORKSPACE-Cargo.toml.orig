@@ -1,0 +1,20 @@
+# Workspace for our own engine (architecture v2).
+# Members: the vn-* libraries under crates/ plus the current game
+# engine, which migrates onto them one crate at a time.
+# windows/ is excluded: it carries vendored patch crates and its
+# own lockfile, and builds standalone against engine/ by path.
+[workspace]
+resolver = "2"
+members = ["crates/vn-core", "crates/vn-ui", "crates/vn-media", "crates/vn-story", "crates/vn-save", "crates/vn-i18n", "engine"]
+exclude = ["windows"]
+
+# Release profile lives here now (workspace root); it was in
+# engine/Cargo.toml before the workspace existed. Same settings:
+# small .so/exe, LTO, panic=abort (the Android build overrides to
+# unwind via RUSTFLAGS for JNI catch_unwind, see build_apk.sh).
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

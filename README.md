@@ -109,6 +109,17 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
   libraries assigned to us + Neon (core/state/story/save) are complete;
   next is the stabilization roast and Layla's integration proof against
   these crates, plus ownership of the remaining libraries.
+- Layla's six extracted crates are published in this repo under
+  `reference/layla-libraries/` with Marko's explicit permission
+  (2026-12-25), as a verified snapshot (sha256 in that folder's README),
+  not yet workspace members: they predate the roast fixes and their
+  data/API boundaries are not yet reconciled with the clean contract.
+  Media/ui/i18n move into `crates/` one by one after adaptation and
+  integration proof; her core/story/save stay as reference and
+  legacy-save migration source. Licensing direction agreed by Marwan
+  and Marko: custom source-available terms, not MIT/Apache — see
+  `docs/licensing-proposal.md`. Until the final license text exists,
+  all rights are reserved.
 - Division of work approved by Marwan 2026-12-25, with one condition:
   **one API contract, this public repo is the reference.** We + Neon build
   the clean `vn-core`/`vn-state`/`vn-story`/`vn-save` here; Layla owns

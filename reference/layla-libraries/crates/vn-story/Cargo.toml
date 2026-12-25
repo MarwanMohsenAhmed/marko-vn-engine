@@ -1,0 +1,10 @@
+[package]
+name = "vn-story"
+version = "0.1.0"
+edition = "2021"
+description = "Story sub-engine of the vn engine: scene program data, script VM, named host effects, seen/history. Depends on vn-core, vn-ui (screen data), vn-media (audio cue data)."
+
+[dependencies]
+vn-core = { path = "../vn-core" }
+vn-ui = { path = "../vn-ui" }
+vn-media = { path = "../vn-media" }

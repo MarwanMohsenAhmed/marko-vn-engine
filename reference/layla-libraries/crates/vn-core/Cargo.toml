@@ -1,0 +1,7 @@
+[package]
+name = "vn-core"
+version = "0.1.0"
+edition = "2021"
+description = "Foundation library of the vn engine: values, expressions, events, clock, RNG, errors. Zero dependencies."
+
+[dependencies]

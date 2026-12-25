@@ -1,0 +1,8 @@
+[package]
+name = "vn-ui"
+version = "0.1.0"
+edition = "2021"
+description = "UI sub-engine of the vn engine: our own data-driven screens, layout/draw-list resolution, theme, Arabic/RTL text helpers. Depends only on vn-core."
+
+[dependencies]
+vn-core = { path = "../vn-core" }
