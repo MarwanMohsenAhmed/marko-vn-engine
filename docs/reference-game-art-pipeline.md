@@ -26,13 +26,17 @@ transparent (no-background) images for character sprites.
 
 ## Sprite strategy
 
-- Default: full-character transparent sprite per outfit x pose/
-  expression combination actually used by the script (not the full
-  cartesian product). This avoids generative layer-alignment drift.
-- Paper-doll layer separation (base/outfit/expression/accessory,
-  max 6 layers per vn-actor) only if the sample proves pixel-stable
-  alignment across generated layers; otherwise layers stay logical
-  (asset IDs) with full-sprite files behind them.
+- DECIDED (Marwan, 2026-12-25 15:18 EET; Marko sign-off pending):
+  Full-Sprite-Per-Variant sparse matrix — one full-character
+  transparent sprite per outfit x expression actually used by the
+  script (56 sprites, see docs/reference-game/reference-sheets/).
+  Generative paper-doll layer separation is rejected (alignment
+  drift, 6x alpha overdraw); vn-actor layer IDs stay logical with
+  full-sprite files behind them.
+- Mini Doll / chibi tier rejected for Season 1 (Marwan, same
+  decision): map/trust/dialogue icons are zero-generation 128x128
+  circular portrait crops from approved masters; mini-dolls only as
+  an optional post-launch sticker pack.
 - Naming: `char_<id>_<outfit>_<pose>_<expr>.png`,
   `bg_<location>_<time>.png`, logical IDs match vn-tools asset IDs.
 - Keep the approved master reference image per character in the
