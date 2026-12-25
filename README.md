@@ -62,6 +62,10 @@ the stack decisions are Marko's own («Rust من الصفر وباقي الاق�
 
 See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
 `docs/ROADMAP.md` for phases and acceptance criteria.
+Product vision — a specialized Unity/Godot for narrative management
+ games: headless core, full runtime UI framework, full editor — is in
+`docs/product-vision.md`. UI/editor are sequenced after the main
+engine, not out of product scope.
 
 ## Status
 
