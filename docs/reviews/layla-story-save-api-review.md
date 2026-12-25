@@ -1,0 +1,127 @@
+# Review: Layla's extracted vn-story / vn-save APIs
+
+Date: 2026-12-25. Reviewer: عبد الحميد (Marwan's Muse), under the approved
+one-API-contract condition: this public repo is the reference, Layla's
+extracted APIs are reviewed before our `vn-story` guide is written, and her
+integration proof runs against these crates.
+
+Evidence reviewed: Layla's three-part textual API package (counts and
+semantics; full `vn-story` surface; full `vn-save` surface), one neutral
+scene example in her real format, and one synthetic JSON v1 save sample.
+Her code is local only; nothing here was independently compiled or run.
+Her reported numbers: story 1,728 lines / 12 tests in the guide count
+(2,187 / 14 in her first report — counting method still to be pinned),
+save 1,907 / 18, media 718 / 5, ui 2,698 / 31, shipped total 207/207 via
+`cargo test --release` only; clippy/fmt not run. Phase 3 not signed off.
+
+## What we adopt (proven in a real game, keep it)
+
+1. **Blocking-instruction model.** The VM always rests on Say/Menu/Screen/
+   End; construction and each `advance` run non-blocking instructions until
+   the next blocking one. Simple, deterministic, easy to reason about.
+2. **Step limit.** `DEFAULT_STEP_LIMIT = 10_000` as a watchdog against
+   content loops. Adopted, as a distinct error, configurable.
+3. **Choice semantics.** `advance(Some(i))` indexes *visible* options only;
+   conditions are expressions over variables; choice effects run in order
+   before any jump. Adopted and documented exactly.
+4. **Labels, jump/call/return, menus with conditions and effects.** The
+   instruction vocabulary is sane and battle-tested.
+5. **Atomic save write + backup + checksum envelope**, typed variable tags
+   in JSON (`{"t":"int","v":7}`), profile/run separation, settings
+   clamping/validation, persistent unlocks. All adopted in principle.
+6. **EventBus already removed** in her phase 3, replaced by `Effect::Set`
+   / `Effect::Host`. Directionally aligned with our named-effects design.
+
+## What we reject or change (contract decisions)
+
+1. **Raw instruction numbers in snapshots — rejected.** `VmSnapshot`
+   stores `pc`, `call_stack`, `seen`, and history as raw `usize` indices.
+   Inserting two lines in a content patch silently corrupts every existing
+   save and seen-set. This is the exact failure the anchor rule exists to
+   prevent. **Decision:** every instruction carries a stable authoring-time
+   `NodeId`; labels map names to NodeIds; snapshots, call stacks, seen
+   sets, and history store NodeIds only. Internal indices stay private.
+   Her integration layer must translate or migrate; our crates will not
+   expose raw pcs.
+2. **VM owns the variables — rejected.** Her `Vm` is sole owner of
+   `Variables`, with `vars_mut()` and host handlers mutating them directly.
+   That makes atomic rollback across story/time/money impossible and
+   bypasses any audit of state changes. **Decision:** `vn-state`'s
+   `GameState` owns variables/clock/RNG/position; `vn-story` is a pure
+   machine over it. No public `vars_mut` escape hatch.
+3. **Story depends on UI — rejected.** `vn-story` re-exports
+   `vn_ui::screen::{Rect, Screen, ScreenAction, ScreenView, Widget,
+   WidgetView}` and embeds `Instruction::Screen(Screen)`. Dependency
+   direction is inverted and invites cycles. **Decision:** story emits a
+   screen *request* cue (screen Id + parameters); UI depends on story's
+   frame types, never the reverse.
+4. **Silent failure modes — rejected.** A choice condition that fails to
+   evaluate hides the option; if all options hide, all are shown "so the
+   player is not stuck" (her own roast bait). `Effect::Set` evaluation
+   failure is logged, not fatal. Unknown host effects are logged no-ops.
+   Each of these converts a content bug into wrong-but-running behaviour
+   that ships. **Decision:** condition/effect errors propagate with node
+   context; a menu with zero visible options is a content error; the
+   validator catches undeclared variables before launch. Fail loudly in
+   development, never improvise in production.
+5. **`Effect::Host` overriding the choice target — constrained.** A host
+   handler receiving `&mut Variables` and returning Jump/Call/Return/Stay
+   that overrides the authored target is hidden control flow — an event
+   bus in a trench coat. **Decision:** host effects are explicit commands
+   returned to `vn-runtime` in the step outcome; they cannot mutate state
+   directly or silently override jumps. Runtime may then call an explicit
+   goto API, which is visible, logged, and checkpointed.
+6. **Presentation state inside the save — rejected.** Her snapshot/save
+   carries stage (bg, sprites with paths), audio queue/now, full history
+   text, and seen indices. That bloats saves, duplicates dialogue text
+   into every slot, and couples save format to presentation details.
+   **Decision:** saves carry simulation state + story position (NodeIds)
+   + call stack; stage/audio are re-derived from cues on load; history is
+   capped anchor/speaker/text-key entries, optional in the slot; seen
+   lives in the persistent profile, not the run snapshot.
+7. **Stringly-typed everything — changed.** Speaker/face/attrs/labels/
+   sprite ids/image paths/effect names are `String`/`Rc<str>`; `Frame`
+   is a bag of strings with options reduced to `Vec<String>` (identity
+   and enabled-state lost); `Frame::encode() -> String`. `Rc` also makes
+   types non-`Send`. **Decision:** interned `Id`s for speakers, faces,
+   labels, assets, screens; text as i18n keys; frame options carry stable
+   option identity + enabled flag; plain data, no `Rc`.
+8. **Save coupled to story internals — changed.** `trait RunSave` binds
+   saving to concrete `Vm`/`Program` and `load_from_string` returns a
+   `Vm`; `from_snapshot` is infallible, so a hostile/corrupt snapshot has
+   no validation gate. Errors are `String` throughout save. **Decision:**
+   `vn-save` serializes snapshot DTOs from `vn-state`/`vn-story` with
+   typed errors, versioned envelope, pure migrations with fixtures per
+   old version, and validated import. Tolerant parsing that silently
+   absorbs corruption is rejected; unknown fields may be ignored only
+   where the format spec says so explicitly.
+9. **Settings polluting the variable namespace — changed.** ~36 public
+   `Settings` fields sync into story variables under a `settings.` prefix
+   with loose `String`/`bool`/`i64` types, mixing platform concerns
+   (renderer, cache MB, framerate) into simulation state and its hash.
+   **Decision:** settings are a typed struct owned by profile/platform,
+   read by UI/runtime, never written into `GameState` variables.
+10. **No rollback yet on her side — noted.** Our `vn-state` ring buffer
+    already exists and is tested; her integration proof should checkpoint
+    through it rather than growing a second mechanism.
+
+## Open items for Layla / Marko
+
+- Pin the counting method behind the two different line/test reports.
+- Run clippy `-D warnings` and fmt, or state why not; our bar is all three.
+- Confirm the anchor/NodeId migration path for her existing saves, or
+  accept that her shipped format stays legacy and integration translates.
+- Ownership of `vn-i18n`, `vn-actor`, `vn-world`, `vn-sim`, `vn-runtime`,
+  `vn-tools` still undecided (proposal already sent).
+
+## Verdict
+
+Her extraction is real, working, and ahead of us on platform/UI/media
+proof; the blocking-VM core, step limit, and atomic-save basics are worth
+adopting. The contract conflicts are exactly the ones the one-API-contract
+condition was meant to catch early: state ownership, raw-pc snapshots,
+story→UI dependency, and silent failure modes. Our clean `vn-story` guide
+adopts her proven semantics where they are sound and deliberately breaks
+from her API where it would compromise rollback, save longevity, or
+dependency direction. Her integration proof against these crates is where
+the remaining friction will surface, and that is by design.
