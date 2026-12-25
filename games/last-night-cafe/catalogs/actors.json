@@ -1,0 +1,235 @@
+{
+  "actors": [
+    {
+      "id": "nour",
+      "name_key": "actor.nour.name",
+      "outfit_var": "nour_outfit",
+      "pose_var": "nour_pose",
+      "location_var": "nour_loc",
+      "default_outfit": "apron_warm_light",
+      "default_pose": "bust_light",
+      "default_location": "loc_cafe_floor",
+      "outfits": [
+        {
+          "id": "apron_warm_light",
+          "layers": [
+            {
+              "slot": "body",
+              "asset": "char_nour_apron_bust_warm_light",
+              "z": 1
+            }
+          ]
+        },
+        {
+          "id": "apron_warm_medium",
+          "layers": [
+            {
+              "slot": "body",
+              "asset": "char_nour_apron_bust_warm_medium",
+              "z": 1
+            }
+          ]
+        },
+        {
+          "id": "apron_warm_deep",
+          "layers": [
+            {
+              "slot": "body",
+              "asset": "char_nour_apron_bust_warm_deep",
+              "z": 1
+            }
+          ]
+        }
+      ],
+      "poses": [
+        {
+          "id": "bust_light",
+          "asset": "char_nour_apron_bust_warm_light"
+        },
+        {
+          "id": "bust_medium",
+          "asset": "char_nour_apron_bust_warm_medium"
+        },
+        {
+          "id": "bust_deep",
+          "asset": "char_nour_apron_bust_warm_deep"
+        }
+      ],
+      "stats": [
+        {
+          "id": "energy",
+          "var": "energy",
+          "min": 0,
+          "max": 100,
+          "default": 100
+        },
+        {
+          "id": "mood",
+          "var": "mood",
+          "min": 0,
+          "max": 100,
+          "default": 75
+        }
+      ]
+    },
+    {
+      "id": "char_saber",
+      "name_key": "actor.saber.name",
+      "outfit_var": "saber_outfit",
+      "pose_var": "saber_pose",
+      "location_var": "saber_loc",
+      "default_outfit": "roaster_apron",
+      "default_pose": "neutral",
+      "default_location": "loc_market",
+      "outfits": [
+        {
+          "id": "roaster_apron",
+          "layers": [
+            {
+              "slot": "body",
+              "asset": "char_saber_roaster_apron_standing_neutral",
+              "z": 1
+            }
+          ]
+        }
+      ],
+      "poses": [
+        {
+          "id": "neutral",
+          "asset": "char_saber_roaster_apron_standing_neutral"
+        },
+        {
+          "id": "warm",
+          "asset": "char_saber_roaster_apron_standing_warm"
+        },
+        {
+          "id": "shrewd",
+          "asset": "char_saber_roaster_apron_standing_shrewd"
+        }
+      ],
+      "stats": [
+        {
+          "id": "trust",
+          "var": "saber_trust",
+          "min": 0,
+          "max": 5,
+          "default": 0
+        }
+      ]
+    },
+    {
+      "id": "char_hosny",
+      "name_key": "actor.hosny.name",
+      "outfit_var": "hosny_outfit",
+      "pose_var": "hosny_pose",
+      "location_var": "hosny_loc",
+      "default_outfit": "work_tram_uniform",
+      "default_pose": "neutral",
+      "default_location": "loc_cafe_floor",
+      "outfits": [
+        {
+          "id": "work_tram_uniform",
+          "layers": [
+            {
+              "slot": "body",
+              "asset": "char_hosny_tram_uniform_standing_neutral",
+              "z": 1
+            }
+          ]
+        },
+        {
+          "id": "casual_cardigan",
+          "layers": [
+            {
+              "slot": "body",
+              "asset": "char_hosny_casual_cardigan_standing_neutral",
+              "z": 1
+            }
+          ]
+        }
+      ],
+      "poses": [
+        {
+          "id": "neutral",
+          "asset": "char_hosny_tram_uniform_standing_neutral"
+        },
+        {
+          "id": "warm",
+          "asset": "char_hosny_tram_uniform_standing_warm"
+        },
+        {
+          "id": "nostalgic",
+          "asset": "char_hosny_tram_uniform_standing_nostalgic"
+        },
+        {
+          "id": "proud",
+          "asset": "char_hosny_tram_uniform_standing_proud"
+        }
+      ],
+      "stats": [
+        {
+          "id": "trust",
+          "var": "hosny_trust",
+          "min": 0,
+          "max": 5,
+          "default": 0
+        }
+      ]
+    },
+    {
+      "id": "char_salma",
+      "name_key": "actor.salma.name",
+      "outfit_var": "salma_outfit",
+      "pose_var": "salma_pose",
+      "location_var": "salma_loc",
+      "default_outfit": "work_denim_campus",
+      "default_pose": "neutral",
+      "default_location": "loc_cafe_floor",
+      "outfits": [
+        {
+          "id": "work_denim_campus",
+          "layers": [
+            {
+              "slot": "body",
+              "asset": "char_salma_denim_campus_standing_neutral",
+              "z": 1
+            }
+          ]
+        },
+        {
+          "id": "casual_sweater",
+          "layers": [
+            {
+              "slot": "body",
+              "asset": "char_salma_casual_sweater_standing_neutral",
+              "z": 1
+            }
+          ]
+        }
+      ],
+      "poses": [
+        {
+          "id": "neutral",
+          "asset": "char_salma_denim_campus_standing_neutral"
+        },
+        {
+          "id": "tired",
+          "asset": "char_salma_denim_campus_standing_tired"
+        },
+        {
+          "id": "excited",
+          "asset": "char_salma_denim_campus_standing_excited"
+        }
+      ],
+      "stats": [
+        {
+          "id": "trust",
+          "var": "salma_trust",
+          "min": 0,
+          "max": 5,
+          "default": 0
+        }
+      ]
+    }
+  ]
+}

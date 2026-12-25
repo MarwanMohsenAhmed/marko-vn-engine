@@ -1,0 +1,16 @@
+{
+  "achievements": [
+    {
+      "id": "ach_first_cup",
+      "title_key": "ach.first_cup.title",
+      "condition": "cups_served >= 1",
+      "reward": [
+        {
+          "kind": "currency",
+          "currency": "egp",
+          "amount": 20
+        }
+      ]
+    }
+  ]
+}

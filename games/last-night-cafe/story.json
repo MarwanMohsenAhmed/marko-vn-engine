@@ -1,0 +1,1392 @@
+{
+  "labels": {
+    "vs_d1_open": "sub_init_001",
+    "lbl_open_006": "vs_d1_open_006",
+    "lbl_open_013": "vs_d1_open_013",
+    "lbl_open_call_t4": "vs_d1_open_016",
+    "lbl_open_pantry": "vs_d1_open_018",
+    "lbl_open_020": "vs_d1_open_020",
+    "vs_d1_market": "vs_d1_mkt_001",
+    "lbl_mkt_soad": "vs_d1_mkt_010",
+    "lbl_mkt_prices": "vs_d1_mkt_012",
+    "lbl_mkt_014": "vs_d1_mkt_014",
+    "vs_d1_prep": "vs_d1_prep_001",
+    "vs_d1_night_hosny": "vs_d1_hos_001",
+    "lbl_hos_call_brew": "vs_d1_hos_013",
+    "lbl_hos_tram": "vs_d1_hos_021",
+    "lbl_hos_table4": "vs_d1_hos_025",
+    "lbl_hos_converge": "vs_d1_hos_028",
+    "vs_d1_night_salma": "vs_d1_sal_001",
+    "lbl_sal_call_brew": "vs_d1_sal_011",
+    "lbl_sal_corner": "vs_d1_sal_018",
+    "lbl_sal_outlet": "vs_d1_sal_021",
+    "lbl_sal_converge": "vs_d1_sal_023",
+    "vs_d1_closing": "vs_d1_cls_001",
+    "sub_open_012_gender": "sub_g12_001",
+    "lbl_g12_fem": "sub_g12_004",
+    "sub_inspect_table4": "sub_t4_001",
+    "sub_brew_serve": "sub_brew_001",
+    "lbl_brew_tea_good": "sub_brew_012",
+    "lbl_brew_coffee": "sub_brew_016",
+    "lbl_brew_coffee_perfect": "sub_brew_023",
+    "lbl_brew_finish": "sub_brew_027",
+    "sub_vs_end_banner": "sub_end_001"
+  },
+  "nodes": [
+    {
+      "id": "sub_init_001",
+      "kind": "set",
+      "name": "day_num",
+      "expr": "1"
+    },
+    {
+      "id": "sub_init_002",
+      "kind": "set",
+      "name": "phase",
+      "expr": "\"day\""
+    },
+    {
+      "id": "sub_init_003",
+      "kind": "set",
+      "name": "table4_inspected",
+      "expr": "false"
+    },
+    {
+      "id": "sub_init_004",
+      "kind": "set",
+      "name": "cups_served",
+      "expr": "0"
+    },
+    {
+      "id": "sub_init_005",
+      "kind": "set",
+      "name": "hosny_served",
+      "expr": "false"
+    },
+    {
+      "id": "sub_init_006",
+      "kind": "set",
+      "name": "salma_served",
+      "expr": "false"
+    },
+    {
+      "id": "sub_init_007",
+      "kind": "set",
+      "name": "brew_recipe",
+      "expr": "\"none\""
+    },
+    {
+      "id": "sub_init_008",
+      "kind": "set",
+      "name": "brew_grade",
+      "expr": "\"none\""
+    },
+    {
+      "id": "sub_init_009",
+      "kind": "set",
+      "name": "market_asked_soad",
+      "expr": "false"
+    },
+    {
+      "id": "sub_init_010",
+      "kind": "set",
+      "name": "hosny_asked_tram",
+      "expr": "false"
+    },
+    {
+      "id": "sub_init_011",
+      "kind": "set",
+      "name": "salma_quiet_corner",
+      "expr": "false"
+    },
+    {
+      "id": "vs_d1_open_001",
+      "kind": "cue",
+      "cue_kind": "background",
+      "asset": "bg_cafe_floor_day"
+    },
+    {
+      "id": "vs_d1_open_002",
+      "kind": "cue",
+      "cue_kind": "audio",
+      "channel": "sfx",
+      "cue": "sfx_key_turn"
+    },
+    {
+      "id": "vs_d1_open_003",
+      "kind": "cue",
+      "cue_kind": "audio",
+      "channel": "bgm",
+      "cue": "amb_alexandria_waves_soft"
+    },
+    {
+      "id": "vs_d1_open_004",
+      "kind": "set",
+      "name": "pc_name",
+      "expr": "\"نور\""
+    },
+    {
+      "id": "vs_d1_open_005",
+      "kind": "menu",
+      "text": "vs.d1.open.005.prompt",
+      "options": [
+        {
+          "label_key": "vs.d1.open.005.opt_masc",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "pc_gender",
+              "expr": "\"masc\""
+            }
+          ],
+          "target": "lbl_open_006"
+        },
+        {
+          "label_key": "vs.d1.open.005.opt_fem",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "pc_gender",
+              "expr": "\"fem\""
+            }
+          ],
+          "target": "lbl_open_006"
+        },
+        {
+          "label_key": "vs.d1.open.005.opt_neutral",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "pc_gender",
+              "expr": "\"neutral\""
+            }
+          ],
+          "target": "lbl_open_006"
+        }
+      ]
+    },
+    {
+      "id": "vs_d1_open_006",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.open.001"
+    },
+    {
+      "id": "vs_d1_open_007",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.open.007",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_open_008",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.open.008"
+    },
+    {
+      "id": "vs_d1_open_009",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.open.009",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_open_010",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.open.010"
+    },
+    {
+      "id": "vs_d1_open_011",
+      "kind": "jump_if",
+      "condition": "pc_gender != \"masc\"",
+      "target": "sub_open_012_gender"
+    },
+    {
+      "id": "vs_d1_open_012",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.open.012.masc"
+    },
+    {
+      "id": "vs_d1_open_013",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.open.013",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_open_014",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.open.014"
+    },
+    {
+      "id": "vs_d1_open_015",
+      "kind": "menu",
+      "text": "vs.d1.open.015.prompt",
+      "options": [
+        {
+          "label_key": "vs.d1.open.015.opt_table4",
+          "target": "lbl_open_call_t4"
+        },
+        {
+          "label_key": "vs.d1.open.015.opt_kitchen",
+          "target": "lbl_open_pantry"
+        }
+      ]
+    },
+    {
+      "id": "vs_d1_open_016",
+      "kind": "call",
+      "target": "sub_inspect_table4"
+    },
+    {
+      "id": "vs_d1_open_017",
+      "kind": "jump",
+      "target": "lbl_open_020"
+    },
+    {
+      "id": "vs_d1_open_018",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.open.018"
+    },
+    {
+      "id": "vs_d1_open_019",
+      "kind": "jump",
+      "target": "lbl_open_call_t4"
+    },
+    {
+      "id": "vs_d1_open_020",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.open.020",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_open_021",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.open.021"
+    },
+    {
+      "id": "vs_d1_open_022",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.open.022",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_open_023",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.open.023"
+    },
+    {
+      "id": "vs_d1_open_024",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.open.024",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_open_025",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.open.025"
+    },
+    {
+      "id": "vs_d1_open_026",
+      "kind": "host",
+      "effect": "spend_energy_market"
+    },
+    {
+      "id": "vs_d1_open_027",
+      "kind": "host",
+      "effect": "travel_to_market"
+    },
+    {
+      "id": "vs_d1_open_028",
+      "kind": "jump",
+      "target": "vs_d1_market"
+    },
+    {
+      "id": "vs_d1_mkt_001",
+      "kind": "cue",
+      "cue_kind": "background",
+      "asset": "bg_market_day"
+    },
+    {
+      "id": "vs_d1_mkt_002",
+      "kind": "cue",
+      "cue_kind": "audio",
+      "channel": "bgm",
+      "cue": "bgm_market_day"
+    },
+    {
+      "id": "vs_d1_mkt_003",
+      "kind": "cue",
+      "cue_kind": "show",
+      "actor": "char_saber",
+      "asset": "char_saber_roaster_apron_standing_neutral",
+      "layer": 1,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "vs_d1_mkt_004",
+      "kind": "say",
+      "speaker": "actor.saber.name",
+      "text": "vs.d1.mkt.003",
+      "face": "neutral"
+    },
+    {
+      "id": "vs_d1_mkt_005",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.mkt.005"
+    },
+    {
+      "id": "vs_d1_mkt_006",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.mkt.006",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_mkt_007",
+      "kind": "host",
+      "effect": "saber_pose_warm"
+    },
+    {
+      "id": "vs_d1_mkt_008",
+      "kind": "say",
+      "speaker": "actor.saber.name",
+      "text": "vs.d1.mkt.008",
+      "face": "warm"
+    },
+    {
+      "id": "vs_d1_mkt_009",
+      "kind": "menu",
+      "text": "vs.d1.mkt.009.prompt",
+      "options": [
+        {
+          "label_key": "vs.d1.mkt.009.opt_soad",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "market_asked_soad",
+              "expr": "true"
+            },
+            {
+              "kind": "host",
+              "effect": "saber_pose_warm"
+            }
+          ],
+          "target": "lbl_mkt_soad"
+        },
+        {
+          "label_key": "vs.d1.mkt.009.opt_prices",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "market_asked_soad",
+              "expr": "false"
+            },
+            {
+              "kind": "host",
+              "effect": "saber_pose_shrewd"
+            }
+          ],
+          "target": "lbl_mkt_prices"
+        }
+      ]
+    },
+    {
+      "id": "vs_d1_mkt_010",
+      "kind": "say",
+      "speaker": "actor.saber.name",
+      "text": "vs.d1.mkt.010",
+      "face": "warm"
+    },
+    {
+      "id": "vs_d1_mkt_011",
+      "kind": "jump",
+      "target": "lbl_mkt_014"
+    },
+    {
+      "id": "vs_d1_mkt_012",
+      "kind": "say",
+      "speaker": "actor.saber.name",
+      "text": "vs.d1.mkt.012",
+      "face": "shrewd"
+    },
+    {
+      "id": "vs_d1_mkt_013",
+      "kind": "jump",
+      "target": "lbl_mkt_014"
+    },
+    {
+      "id": "vs_d1_mkt_014",
+      "kind": "say",
+      "speaker": "actor.saber.name",
+      "text": "vs.d1.mkt.014",
+      "face": "neutral"
+    },
+    {
+      "id": "vs_d1_mkt_015",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.mkt.015"
+    },
+    {
+      "id": "vs_d1_mkt_016",
+      "kind": "say",
+      "speaker": "actor.saber.name",
+      "text": "vs.d1.mkt.016",
+      "face": "warm"
+    },
+    {
+      "id": "vs_d1_mkt_017",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.mkt.017",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_mkt_018",
+      "kind": "say",
+      "speaker": "actor.saber.name",
+      "text": "vs.d1.mkt.018",
+      "face": "warm"
+    },
+    {
+      "id": "vs_d1_mkt_019",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.mkt.019"
+    },
+    {
+      "id": "vs_d1_mkt_020",
+      "kind": "cue",
+      "cue_kind": "hide",
+      "actor": "char_saber"
+    },
+    {
+      "id": "vs_d1_mkt_021",
+      "kind": "host",
+      "effect": "travel_to_cafe"
+    },
+    {
+      "id": "vs_d1_mkt_022",
+      "kind": "jump",
+      "target": "vs_d1_prep"
+    },
+    {
+      "id": "vs_d1_prep_001",
+      "kind": "cue",
+      "cue_kind": "background",
+      "asset": "bg_cafe_floor_day"
+    },
+    {
+      "id": "vs_d1_prep_002",
+      "kind": "cue",
+      "cue_kind": "audio",
+      "channel": "bgm",
+      "cue": "amb_alexandria_waves_soft"
+    },
+    {
+      "id": "vs_d1_prep_003",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.prep.003"
+    },
+    {
+      "id": "vs_d1_prep_004",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.prep.004",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_prep_005",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.prep.005"
+    },
+    {
+      "id": "vs_d1_prep_006",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.prep.006",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_prep_007",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.prep.007"
+    },
+    {
+      "id": "vs_d1_prep_008",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.prep.008",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_prep_009",
+      "kind": "host",
+      "effect": "advance_to_night"
+    },
+    {
+      "id": "vs_d1_prep_010",
+      "kind": "set",
+      "name": "phase",
+      "expr": "\"night\""
+    },
+    {
+      "id": "vs_d1_prep_011",
+      "kind": "cue",
+      "cue_kind": "background",
+      "asset": "bg_cafe_floor_night"
+    },
+    {
+      "id": "vs_d1_prep_012",
+      "kind": "cue",
+      "cue_kind": "audio",
+      "channel": "bgm",
+      "cue": "bgm_night_chill"
+    },
+    {
+      "id": "vs_d1_hos_001",
+      "kind": "cue",
+      "cue_kind": "audio",
+      "channel": "sfx",
+      "cue": "sfx_tram_bell"
+    },
+    {
+      "id": "vs_d1_hos_002",
+      "kind": "cue",
+      "cue_kind": "show",
+      "actor": "char_hosny",
+      "asset": "char_hosny_tram_uniform_standing_neutral",
+      "layer": 1,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "vs_d1_hos_003",
+      "kind": "host",
+      "effect": "hosny_quest_start"
+    },
+    {
+      "id": "vs_d1_hos_004",
+      "kind": "say",
+      "speaker": "actor.hosny.name",
+      "text": "vs.d1.hos.004",
+      "face": "neutral"
+    },
+    {
+      "id": "vs_d1_hos_005",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.hos.005"
+    },
+    {
+      "id": "vs_d1_hos_006",
+      "kind": "say",
+      "speaker": "actor.hosny.name",
+      "text": "vs.d1.hos.006",
+      "face": "neutral"
+    },
+    {
+      "id": "vs_d1_hos_007",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.hos.007",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_hos_008",
+      "kind": "say",
+      "speaker": "actor.hosny.name",
+      "text": "vs.d1.hos.008",
+      "face": "neutral"
+    },
+    {
+      "id": "vs_d1_hos_009",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.hos.009"
+    },
+    {
+      "id": "vs_d1_hos_010",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.hos.010",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_hos_011",
+      "kind": "set",
+      "name": "brew_recipe",
+      "expr": "\"rec_koshary_tea\""
+    },
+    {
+      "id": "vs_d1_hos_012",
+      "kind": "menu",
+      "text": "vs.d1.hos.012.prompt",
+      "options": [
+        {
+          "label_key": "vs.d1.hos.012.opt_perfect",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "brew_grade",
+              "expr": "\"perfect\""
+            }
+          ],
+          "target": "lbl_hos_call_brew"
+        },
+        {
+          "label_key": "vs.d1.hos.012.opt_good",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "brew_grade",
+              "expr": "\"good\""
+            }
+          ],
+          "target": "lbl_hos_call_brew"
+        }
+      ]
+    },
+    {
+      "id": "vs_d1_hos_013",
+      "kind": "call",
+      "target": "sub_brew_serve"
+    },
+    {
+      "id": "vs_d1_hos_014",
+      "kind": "host",
+      "effect": "hosny_quest_complete"
+    },
+    {
+      "id": "vs_d1_hos_015",
+      "kind": "set",
+      "name": "hosny_served",
+      "expr": "true"
+    },
+    {
+      "id": "vs_d1_hos_016",
+      "kind": "cue",
+      "cue_kind": "show",
+      "actor": "char_hosny",
+      "asset": "char_hosny_tram_uniform_standing_warm",
+      "layer": 1,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "vs_d1_hos_017",
+      "kind": "say",
+      "speaker": "actor.hosny.name",
+      "text": "vs.d1.hos.017",
+      "face": "warm"
+    },
+    {
+      "id": "vs_d1_hos_018",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.hos.018"
+    },
+    {
+      "id": "vs_d1_hos_019",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.hos.019",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_hos_020",
+      "kind": "menu",
+      "text": "vs.d1.hos.020.prompt",
+      "options": [
+        {
+          "label_key": "vs.d1.hos.020.opt_tram",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "hosny_asked_tram",
+              "expr": "true"
+            },
+            {
+              "kind": "host",
+              "effect": "hosny_pose_proud"
+            }
+          ],
+          "target": "lbl_hos_tram"
+        },
+        {
+          "label_key": "vs.d1.hos.020.opt_table4",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "hosny_asked_tram",
+              "expr": "false"
+            },
+            {
+              "kind": "host",
+              "effect": "hosny_pose_nostalgic"
+            }
+          ],
+          "target": "lbl_hos_table4"
+        }
+      ]
+    },
+    {
+      "id": "vs_d1_hos_021",
+      "kind": "cue",
+      "cue_kind": "show",
+      "actor": "char_hosny",
+      "asset": "char_hosny_tram_uniform_standing_proud",
+      "layer": 1,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "vs_d1_hos_022",
+      "kind": "say",
+      "speaker": "actor.hosny.name",
+      "text": "vs.d1.hos.022",
+      "face": "proud"
+    },
+    {
+      "id": "vs_d1_hos_023",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.hos.023",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_hos_024",
+      "kind": "jump",
+      "target": "lbl_hos_converge"
+    },
+    {
+      "id": "vs_d1_hos_025",
+      "kind": "cue",
+      "cue_kind": "show",
+      "actor": "char_hosny",
+      "asset": "char_hosny_tram_uniform_standing_nostalgic",
+      "layer": 1,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "vs_d1_hos_026",
+      "kind": "say",
+      "speaker": "actor.hosny.name",
+      "text": "vs.d1.hos.026",
+      "face": "nostalgic"
+    },
+    {
+      "id": "vs_d1_hos_027",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.hos.027",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_hos_028",
+      "kind": "say",
+      "speaker": "actor.hosny.name",
+      "text": "vs.d1.hos.028",
+      "face": "warm"
+    },
+    {
+      "id": "vs_d1_hos_029",
+      "kind": "cue",
+      "cue_kind": "hide",
+      "actor": "char_hosny"
+    },
+    {
+      "id": "vs_d1_hos_030",
+      "kind": "jump",
+      "target": "vs_d1_night_salma"
+    },
+    {
+      "id": "vs_d1_sal_001",
+      "kind": "cue",
+      "cue_kind": "show",
+      "actor": "char_salma",
+      "asset": "char_salma_denim_campus_standing_tired",
+      "layer": 1,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "vs_d1_sal_002",
+      "kind": "host",
+      "effect": "salma_pose_tired"
+    },
+    {
+      "id": "vs_d1_sal_003",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.sal.003"
+    },
+    {
+      "id": "vs_d1_sal_004",
+      "kind": "say",
+      "speaker": "actor.salma.name",
+      "text": "vs.d1.sal.004",
+      "face": "tired"
+    },
+    {
+      "id": "vs_d1_sal_005",
+      "kind": "say",
+      "speaker": "actor.salma.name",
+      "text": "vs.d1.sal.005",
+      "face": "tired"
+    },
+    {
+      "id": "vs_d1_sal_006",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.sal.006",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_sal_007",
+      "kind": "say",
+      "speaker": "actor.salma.name",
+      "text": "vs.d1.sal.007",
+      "face": "tired"
+    },
+    {
+      "id": "vs_d1_sal_008",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.sal.008",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_sal_009",
+      "kind": "set",
+      "name": "brew_recipe",
+      "expr": "\"rec_turkish_coffee\""
+    },
+    {
+      "id": "vs_d1_sal_010",
+      "kind": "menu",
+      "text": "vs.d1.sal.010.prompt",
+      "options": [
+        {
+          "label_key": "vs.d1.sal.010.opt_good",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "brew_grade",
+              "expr": "\"good\""
+            }
+          ],
+          "target": "lbl_sal_call_brew"
+        },
+        {
+          "label_key": "vs.d1.sal.010.opt_perfect",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "brew_grade",
+              "expr": "\"perfect\""
+            }
+          ],
+          "target": "lbl_sal_call_brew"
+        }
+      ]
+    },
+    {
+      "id": "vs_d1_sal_011",
+      "kind": "call",
+      "target": "sub_brew_serve"
+    },
+    {
+      "id": "vs_d1_sal_012",
+      "kind": "set",
+      "name": "salma_served",
+      "expr": "true"
+    },
+    {
+      "id": "vs_d1_sal_013",
+      "kind": "cue",
+      "cue_kind": "show",
+      "actor": "char_salma",
+      "asset": "char_salma_denim_campus_standing_excited",
+      "layer": 1,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "vs_d1_sal_014",
+      "kind": "say",
+      "speaker": "actor.salma.name",
+      "text": "vs.d1.sal.014",
+      "face": "excited"
+    },
+    {
+      "id": "vs_d1_sal_015",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.sal.015"
+    },
+    {
+      "id": "vs_d1_sal_016",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.sal.016",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_sal_017",
+      "kind": "menu",
+      "text": "vs.d1.sal.017.prompt",
+      "options": [
+        {
+          "label_key": "vs.d1.sal.017.opt_corner",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "salma_quiet_corner",
+              "expr": "true"
+            },
+            {
+              "kind": "host",
+              "effect": "salma_trust_plus_1"
+            },
+            {
+              "kind": "host",
+              "effect": "salma_pose_excited"
+            }
+          ],
+          "target": "lbl_sal_corner"
+        },
+        {
+          "label_key": "vs.d1.sal.017.opt_outlet",
+          "effects": [
+            {
+              "kind": "set",
+              "name": "salma_quiet_corner",
+              "expr": "false"
+            },
+            {
+              "kind": "host",
+              "effect": "rep_plus_2"
+            },
+            {
+              "kind": "host",
+              "effect": "salma_pose_excited"
+            }
+          ],
+          "target": "lbl_sal_outlet"
+        }
+      ]
+    },
+    {
+      "id": "vs_d1_sal_018",
+      "kind": "say",
+      "speaker": "actor.salma.name",
+      "text": "vs.d1.sal.018",
+      "face": "excited"
+    },
+    {
+      "id": "vs_d1_sal_019",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.sal.019"
+    },
+    {
+      "id": "vs_d1_sal_020",
+      "kind": "jump",
+      "target": "lbl_sal_converge"
+    },
+    {
+      "id": "vs_d1_sal_021",
+      "kind": "say",
+      "speaker": "actor.salma.name",
+      "text": "vs.d1.sal.021",
+      "face": "excited"
+    },
+    {
+      "id": "vs_d1_sal_022",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.sal.022"
+    },
+    {
+      "id": "vs_d1_sal_023",
+      "kind": "say",
+      "speaker": "actor.salma.name",
+      "text": "vs.d1.sal.023",
+      "face": "excited"
+    },
+    {
+      "id": "vs_d1_sal_024",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.sal.024",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_sal_025",
+      "kind": "cue",
+      "cue_kind": "hide",
+      "actor": "char_salma"
+    },
+    {
+      "id": "vs_d1_sal_026",
+      "kind": "jump",
+      "target": "vs_d1_closing"
+    },
+    {
+      "id": "vs_d1_cls_001",
+      "kind": "set",
+      "name": "phase",
+      "expr": "\"closing\""
+    },
+    {
+      "id": "vs_d1_cls_002",
+      "kind": "cue",
+      "cue_kind": "audio",
+      "channel": "bgm",
+      "cue": "amb_alexandria_waves_soft"
+    },
+    {
+      "id": "vs_d1_cls_003",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.cls.003"
+    },
+    {
+      "id": "vs_d1_cls_004",
+      "kind": "screen",
+      "screen": "night_ledger"
+    },
+    {
+      "id": "vs_d1_cls_005",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.cls.005",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_cls_006",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.cls.006"
+    },
+    {
+      "id": "vs_d1_cls_007",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.cls.007",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_cls_008",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.cls.008"
+    },
+    {
+      "id": "vs_d1_cls_009",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.cls.009",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_cls_010",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.cls.010"
+    },
+    {
+      "id": "vs_d1_cls_011",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "vs.d1.cls.011",
+      "face": "bust_light"
+    },
+    {
+      "id": "vs_d1_cls_012",
+      "kind": "host",
+      "effect": "give_coaster"
+    },
+    {
+      "id": "vs_d1_cls_013",
+      "kind": "host",
+      "effect": "advance_to_day2"
+    },
+    {
+      "id": "vs_d1_cls_014",
+      "kind": "set",
+      "name": "day_num",
+      "expr": "2"
+    },
+    {
+      "id": "vs_d1_cls_015",
+      "kind": "set",
+      "name": "phase",
+      "expr": "\"day\""
+    },
+    {
+      "id": "vs_d1_cls_016",
+      "kind": "call",
+      "target": "sub_vs_end_banner"
+    },
+    {
+      "id": "sub_g12_001",
+      "kind": "jump_if",
+      "condition": "pc_gender == \"fem\"",
+      "target": "lbl_g12_fem"
+    },
+    {
+      "id": "sub_g12_002",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.open.012.neutral"
+    },
+    {
+      "id": "sub_g12_003",
+      "kind": "jump",
+      "target": "lbl_open_013"
+    },
+    {
+      "id": "sub_g12_004",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.open.012.fem"
+    },
+    {
+      "id": "sub_g12_005",
+      "kind": "jump",
+      "target": "lbl_open_013"
+    },
+    {
+      "id": "sub_t4_001",
+      "kind": "cue",
+      "cue_kind": "audio",
+      "channel": "sfx",
+      "cue": "sfx_footsteps_tile"
+    },
+    {
+      "id": "sub_t4_002",
+      "kind": "set",
+      "name": "table4_inspected",
+      "expr": "true"
+    },
+    {
+      "id": "sub_t4_003",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "sub.t4.003"
+    },
+    {
+      "id": "sub_t4_004",
+      "kind": "say",
+      "speaker": "actor.nour.name",
+      "text": "sub.t4.004",
+      "face": "bust_light"
+    },
+    {
+      "id": "sub_t4_005",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "sub.t4.005"
+    },
+    {
+      "id": "sub_t4_006",
+      "kind": "host",
+      "effect": "give_soad_note"
+    },
+    {
+      "id": "sub_t4_007",
+      "kind": "return"
+    },
+    {
+      "id": "sub_brew_001",
+      "kind": "cue",
+      "cue_kind": "background",
+      "asset": "bg_kitchen_warm"
+    },
+    {
+      "id": "sub_brew_002",
+      "kind": "cue",
+      "cue_kind": "audio",
+      "channel": "sfx",
+      "cue": "sfx_kanaka_pour"
+    },
+    {
+      "id": "sub_brew_003",
+      "kind": "host",
+      "effect": "spend_energy_serve"
+    },
+    {
+      "id": "sub_brew_004",
+      "kind": "jump_if",
+      "condition": "brew_recipe == \"rec_turkish_coffee\"",
+      "target": "lbl_brew_coffee"
+    },
+    {
+      "id": "sub_brew_005",
+      "kind": "host",
+      "effect": "consume_tea_leaf"
+    },
+    {
+      "id": "sub_brew_005b",
+      "kind": "host",
+      "effect": "hosny_pose_warm"
+    },
+    {
+      "id": "sub_brew_006",
+      "kind": "jump_if",
+      "condition": "brew_grade == \"good\"",
+      "target": "lbl_brew_tea_good"
+    },
+    {
+      "id": "sub_brew_007",
+      "kind": "host",
+      "effect": "pay_koshary_perfect"
+    },
+    {
+      "id": "sub_brew_008",
+      "kind": "host",
+      "effect": "rep_plus_2"
+    },
+    {
+      "id": "sub_brew_009",
+      "kind": "host",
+      "effect": "hosny_trust_plus_1"
+    },
+    {
+      "id": "sub_brew_010",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "sub.brew.tea_perfect"
+    },
+    {
+      "id": "sub_brew_011",
+      "kind": "jump",
+      "target": "lbl_brew_finish"
+    },
+    {
+      "id": "sub_brew_012",
+      "kind": "host",
+      "effect": "pay_koshary_good"
+    },
+    {
+      "id": "sub_brew_013",
+      "kind": "host",
+      "effect": "rep_plus_1"
+    },
+    {
+      "id": "sub_brew_014",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "sub.brew.tea_good"
+    },
+    {
+      "id": "sub_brew_015",
+      "kind": "jump",
+      "target": "lbl_brew_finish"
+    },
+    {
+      "id": "sub_brew_016",
+      "kind": "host",
+      "effect": "consume_coffee_dark"
+    },
+    {
+      "id": "sub_brew_017",
+      "kind": "jump_if",
+      "condition": "brew_grade == \"perfect\"",
+      "target": "lbl_brew_coffee_perfect"
+    },
+    {
+      "id": "sub_brew_018",
+      "kind": "host",
+      "effect": "pay_coffee_good"
+    },
+    {
+      "id": "sub_brew_019",
+      "kind": "host",
+      "effect": "rep_plus_1"
+    },
+    {
+      "id": "sub_brew_020",
+      "kind": "host",
+      "effect": "salma_trust_plus_1"
+    },
+    {
+      "id": "sub_brew_021",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "sub.brew.coffee_good"
+    },
+    {
+      "id": "sub_brew_022",
+      "kind": "jump",
+      "target": "lbl_brew_finish"
+    },
+    {
+      "id": "sub_brew_023",
+      "kind": "host",
+      "effect": "pay_coffee_perfect"
+    },
+    {
+      "id": "sub_brew_024",
+      "kind": "host",
+      "effect": "rep_plus_2"
+    },
+    {
+      "id": "sub_brew_025",
+      "kind": "host",
+      "effect": "salma_trust_plus_2"
+    },
+    {
+      "id": "sub_brew_026",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "sub.brew.coffee_perfect"
+    },
+    {
+      "id": "sub_brew_027",
+      "kind": "set",
+      "name": "cups_served",
+      "expr": "cups_served + 1"
+    },
+    {
+      "id": "sub_brew_028",
+      "kind": "cue",
+      "cue_kind": "background",
+      "asset": "bg_cafe_floor_night"
+    },
+    {
+      "id": "sub_brew_029",
+      "kind": "return"
+    },
+    {
+      "id": "sub_end_001",
+      "kind": "say",
+      "speaker": "speaker.narrator",
+      "text": "vs.d1.cls.banner"
+    },
+    {
+      "id": "sub_end_002",
+      "kind": "end"
+    }
+  ]
+}

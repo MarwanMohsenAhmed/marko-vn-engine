@@ -1,0 +1,289 @@
+{
+  "format_version": 1,
+  "game_id": "last_night_cafe",
+  "title_key": "game.title",
+  "entry_label": "vs_d1_open",
+  "story_file": "story.json",
+  "external_vars": [],
+  "required_effects": [
+    {
+      "id": "spend_energy_market",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_actor_stat_fixed",
+        "actor": "nour",
+        "stat": "energy",
+        "delta": -15
+      }
+    },
+    {
+      "id": "spend_energy_serve",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_actor_stat_fixed",
+        "actor": "nour",
+        "stat": "energy",
+        "delta": -15
+      }
+    },
+    {
+      "id": "travel_to_market",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "travel_to",
+        "to": "loc_market"
+      }
+    },
+    {
+      "id": "travel_to_cafe",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "travel_to",
+        "to": "loc_cafe_floor"
+      }
+    },
+    {
+      "id": "give_soad_note",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "give_item_fixed",
+        "item": "clue_soad_note",
+        "qty": 1
+      }
+    },
+    {
+      "id": "give_coaster",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "give_item_fixed",
+        "item": "prop_coaster",
+        "qty": 1
+      }
+    },
+    {
+      "id": "consume_tea_leaf",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "remove_item_fixed",
+        "item": "ing_tea_leaf",
+        "qty": 1
+      }
+    },
+    {
+      "id": "consume_coffee_dark",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "remove_item_fixed",
+        "item": "ing_coffee_dark",
+        "qty": 1
+      }
+    },
+    {
+      "id": "pay_koshary_perfect",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_currency_fixed",
+        "currency": "egp",
+        "amount": 25
+      }
+    },
+    {
+      "id": "pay_koshary_good",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_currency_fixed",
+        "currency": "egp",
+        "amount": 20
+      }
+    },
+    {
+      "id": "pay_coffee_good",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_currency_fixed",
+        "currency": "egp",
+        "amount": 32
+      }
+    },
+    {
+      "id": "pay_coffee_perfect",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_currency_fixed",
+        "currency": "egp",
+        "amount": 40
+      }
+    },
+    {
+      "id": "rep_plus_1",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_currency_fixed",
+        "currency": "reputation",
+        "amount": 1
+      }
+    },
+    {
+      "id": "rep_plus_2",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_currency_fixed",
+        "currency": "reputation",
+        "amount": 2
+      }
+    },
+    {
+      "id": "hosny_trust_plus_1",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_actor_stat_fixed",
+        "actor": "char_hosny",
+        "stat": "trust",
+        "delta": 1
+      }
+    },
+    {
+      "id": "hosny_trust_quest_bonus",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_actor_stat_fixed",
+        "actor": "char_hosny",
+        "stat": "trust",
+        "delta": 1
+      }
+    },
+    {
+      "id": "salma_trust_plus_1",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_actor_stat_fixed",
+        "actor": "char_salma",
+        "stat": "trust",
+        "delta": 1
+      }
+    },
+    {
+      "id": "salma_trust_plus_2",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "add_actor_stat_fixed",
+        "actor": "char_salma",
+        "stat": "trust",
+        "delta": 2
+      }
+    },
+    {
+      "id": "hosny_quest_start",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "advance_quest_to",
+        "quest": "q_hosny_01",
+        "to_stage": "active"
+      }
+    },
+    {
+      "id": "hosny_quest_complete",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "advance_quest_to",
+        "quest": "q_hosny_01",
+        "to_stage": "complete"
+      }
+    },
+    {
+      "id": "saber_pose_warm",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "set_pose_fixed",
+        "actor": "char_saber",
+        "pose": "warm"
+      }
+    },
+    {
+      "id": "saber_pose_shrewd",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "set_pose_fixed",
+        "actor": "char_saber",
+        "pose": "shrewd"
+      }
+    },
+    {
+      "id": "hosny_pose_warm",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "set_pose_fixed",
+        "actor": "char_hosny",
+        "pose": "warm"
+      }
+    },
+    {
+      "id": "hosny_pose_nostalgic",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "set_pose_fixed",
+        "actor": "char_hosny",
+        "pose": "nostalgic"
+      }
+    },
+    {
+      "id": "hosny_pose_proud",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "set_pose_fixed",
+        "actor": "char_hosny",
+        "pose": "proud"
+      }
+    },
+    {
+      "id": "salma_pose_tired",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "set_pose_fixed",
+        "actor": "char_salma",
+        "pose": "tired"
+      }
+    },
+    {
+      "id": "salma_pose_excited",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "set_pose_fixed",
+        "actor": "char_salma",
+        "pose": "excited"
+      }
+    },
+    {
+      "id": "advance_to_night",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "advance_clock_fixed",
+        "minutes": 360
+      }
+    },
+    {
+      "id": "advance_to_day2",
+      "arg_kind": "none",
+      "builtin": {
+        "kind": "advance_clock_fixed",
+        "minutes": 630
+      }
+    }
+  ],
+  "locales": [
+    "ar",
+    "en"
+  ],
+  "default_locale": "ar",
+  "asset_root": "assets",
+  "asset_budgets": {
+    "policy": "error",
+    "total_max_bytes": 8388608,
+    "per_kind_max_bytes": {
+      "background": 2097152,
+      "doll_layer": 2097152,
+      "other": 2097152,
+      "audio": 4194304
+    }
+  }
+}
