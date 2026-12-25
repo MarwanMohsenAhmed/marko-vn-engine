@@ -128,3 +128,50 @@ spike shows editor-grade burdens (text editing/IME, docking,
 multi-window, file dialogs, accessibility) would delay the editor
 materially. The spike can overturn this ranking on measured evidence;
 it does not start from GPUI as the default.
+
+## Tauri / Slint / Iced evaluation (2026-12-25)
+
+Checked against current platform, license, and text-stack facts:
+
+- **Tauri 2**: MIT/Apache-2.0, stable, desktop + Android/iOS, UI is
+  HTML/CSS/JS in the system WebView (Android System WebView, Windows
+  WebView2). Browser text is the gold standard for Arabic shaping,
+  BiDi, IME, and accessibility, and web tech is the fastest way to
+  build inspector forms, i18n tables, and a node-graph editor.
+  Rejected for shipped game UI: WebView memory/battery/startup cost on
+  weak Android, JS-bridge chatter for typewriter/animation, WebView
+  version fragmentation, and less control over deterministic
+  presentation and image-decode budgets. **Strongest editor fallback**
+  if dogfooding vn-ui proves too slow: editor chrome in Tauri, exact
+  preview by rendering the vn-ui draw list into a canvas/WebGL surface
+  (browser shaping may still differ from Android native shaping, so
+  Arabic preview fidelity is a spike criterion).
+- **Slint**: the only serious external candidate for shipped game UI —
+  Android/iOS/desktop/web, lightweight software/FemtoVG/Skia
+  renderers, stable 1.x, declarative `.slint` DSL, modern text stack
+  (Parley BiDi + HarfRust shaping). Blockers are product-shaped, not
+  technical: triple license (GPLv3, royalty-free proprietary with
+  mandatory Slint disclosure, or paid commercial) collides with our
+  own attribution/white-label licensing model and needs legal review
+  for redistributing the runtime inside an engine SDK to third-party
+  developers; compiled-DSL components fight fully data-driven
+  prefabs/scenes (runtime interpreter exists but is a heavier,
+  second-class path); genre components, binding to GameState, and
+  deterministic presentation would still be ours to build on top.
+  Editor candidate behind Tauri: declarative and native, but node
+  graph/text-editing depth is custom work either way.
+- **Iced**: MIT, Elm architecture, wgpu + tiny-skia fallback,
+  cosmic-text/HarfRust renders Arabic/BiDi correctly in current
+  tests. Out for game UI: no Android/iOS targets (desktop + web),
+  pre-1.0 API breaks between minor releases, accessibility gap.
+  Weakest editor candidate of the four: complex editor burdens
+  (docking, node graph, rich text editing) are mostly ours to build,
+  without GPUI's GPU-editor pedigree or Tauri's web ecosystem.
+
+Ranking after this evaluation:
+- Game runtime UI: 1) our `vn-ui`; 2) Slint (only if licensing and
+  data-driven prefab questions resolve); 3) Tauri; GPUI/Iced out
+  (no Android).
+- Editor: 1) dogfood `vn-ui`; 2) Tauri (strongest fallback);
+  3) Slint/GPUI; 4) Iced. The editor spike compares vn-ui against
+  Tauri first, not GPUI.
