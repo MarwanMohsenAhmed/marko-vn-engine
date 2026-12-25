@@ -1,0 +1,72 @@
+# Roadmap
+
+Full phases approved by Marwan 2026-12-25, built library by library:
+guide → Neon argues → Neon implements in a fresh chat → local integration
+and tests → next library. Roast at each phase stabilization point.
+Every fix after a playtest verdict goes in its own git worktree and merges
+only after proving.
+
+## Phase 0 — Spike (target: 1 week)
+
+Prove the riskiest unknowns on real targets before library depth:
+background + 4-layer doll (KTX2/WebP), Arabic RTL typewriter mixed with
+English/numbers, resume after backgrounding and GPU context loss, on weak
+Android (2–3 GB RAM) and Windows.
+
+In parallel, the pure-Rust foundation libraries that are reusable under any
+shell outcome: `vn-core`, then `vn-state`.
+
+## Phase 1 — Vertical slice (target: 2–3 weeks)
+
+Two linked scenes, background, character with two expressions, BGM + SFX,
+two choices changing a numeric variable and a branch, Arabic RTL typewriter
+mixed with numbers/English, rollback button, save/load in two slots.
+Libraries: core/state/story/i18n/save + first media/ui/runtime + both
+platforms + basic validator.
+
+Acceptance on a real weak Android device (2–3 GB RAM, old Snapdragon
+4xx/6xx or Helio G35):
+- Cold start ≤ 3 s.
+- Stable 60 FPS, or stable 30 with no hitch > 33 ms during typewriter and
+  expression changes.
+- Total PSS ≤ 180 MB.
+- Zero Arabic letter-joining errors, automatic right alignment, no word
+  jumping between lines.
+- Rollback two steps restores variable/background/expression 100%.
+- Same inputs headless on Windows produce the same final GameState hash as
+  Android.
+- Kill/background recovery restores autosave, no data loss, no black screen.
+- Broken translation key / variable name is caught pre-launch with a
+  file + line diagnostic.
+
+## Phase 2 — Management loop
+
+`vn-actor`, `vn-world`, `vn-sim` + management screens (shop/map/inventory)
+over the layout engine + headless playthrough runner in `vn-tools`.
+Roast at stabilization.
+
+## Phase 3 — Launch prep
+
+Performance/memory pass, final asset packer, save-migration tests with
+fixtures, audio/video only if the first game truly depends on video,
+narrow Ren'Py importer only if existing content exists.
+
+## Phase 4 — Post-launch / second game
+
+Content-addressed OTA asset updates (signed manifest, range resume, atomic
+activation, rollback). Generalize only what a second game proves shared.
+
+## Kill list (do not build)
+
+- General event bus.
+- Home-grown UI layout engine.
+- Full Ren'Py converter.
+- OTA partial updates, multi-version engine/pack compatibility, full
+  achievements system, complex watchdog — all deferred past v1.
+
+## Progress log
+
+- 2026-12-25: Design discussed with Neon; synthesis sent to Layla; Marko
+  approved and asked to build it the ZaCraftntion way; Marwan approved full
+  phases library by library. Repo skeleton + architecture + roadmap
+  written. Library 1 guide (`vn-core`) written and sent to Neon.

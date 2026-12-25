@@ -1,0 +1,44 @@
+# Marko VN Engine
+
+A deterministic visual-novel / management-simulation engine, built library by
+library (the ZaCraftntion method): each library gets an architectural guide,
+Neon argues with the guide before implementing it in a fresh chat, and the
+result is integrated and verified locally with tests before the next library
+depends on it. Roasts happen at recorded stabilization points, not after
+every small step.
+
+Owner of the design: Marko. Build approved by Marwan on 2026-12-25
+(full phases, library by library).
+
+## Locked decisions (defaults from the Neon discussion, Marko may override)
+
+- Custom engine (not Godot shell) — Marko asked to build this engine.
+- Rust core; platform shells for Android and Windows from day one.
+  Render/UI stack for later phases: SDL3 + wgpu/GLES3 + HarfBuzz (Arabic
+  shaping) + Yoga/Taffy layout. No hand-rolled Arabic shaping, no
+  hand-rolled layout engine.
+- Minimum Android target: Android 10 / API 29, 3 GB RAM, OpenGL ES 3.0.
+- No modding and no OTA asset updates in v1.
+- Ren'Py converter: deferred; only a narrow one-shot importer that loudly
+  rejects unsupported Python, and only if existing content needs migrating.
+- No general event bus. `vn-runtime` orchestrates domains explicitly in a
+  fixed order; events are outputs to UI/audio after a simulation step.
+- Unified serializable `GameState` in `vn-state`; sub-engines work over it
+  as near-pure functions so rollback is atomic.
+- Saves reference stable anchor/label IDs, never line numbers or offsets.
+- Repository stays local until Marko decides where it lives and under whose
+  name. Nothing is published or pushed without that decision.
+
+## Library map
+
+`vn-core` → `vn-state` → `vn-i18n` → `vn-story` → `vn-save` → `vn-media` →
+`vn-actor` → `vn-world` → `vn-sim` → `vn-ui` → `vn-runtime` →
+`platform-android` / `platform-windows` → `vn-tools`.
+
+See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
+`docs/ROADMAP.md` for phases and acceptance criteria.
+
+## Status
+
+- Phase 0/1 in progress. Library 1 (`vn-core`) guide written; Neon
+  implementation requested 2026-12-25.
