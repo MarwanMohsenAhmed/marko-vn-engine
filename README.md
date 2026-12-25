@@ -120,22 +120,22 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
   and Marko: custom source-available terms, not MIT/Apache — see
   `docs/licensing-proposal.md`. Until the final license text exists,
   all rights are reserved.
-- Division of work approved by Marwan 2026-12-25, with one condition:
-  **one API contract, this public repo is the reference.** We + Neon build
-  the clean `vn-core`/`vn-state`/`vn-story`/`vn-save` here; Layla owns
-  `vn-media`/`vn-ui`/platform/Arabic RTL and integration proof on real
-  content, extracted from Marko's working Rust game. Before the
-  `vn-story` guide is written, Layla's extracted story/save APIs get
-  reviewed and roasted here so the clean design learns from the real game;
-  her integration proof runs against these crates, not her local copies.
-  Any API conflict is decided before either side builds further on it.
-  Remaining-library ownership settled 2026-12-25 (Marko: «موافق الملكية
-  ونموذج التوسع»): `vn-actor`/`vn-world`/`vn-sim`/`vn-tools` with us +
-  Neon, `vn-i18n` with Layla/Arabic side, `vn-runtime` joint as the
-  bridge-facing integration point. The extension model in
-  `docs/extension-model.md` (nodes, deterministic minigame modules,
-  deferred sandboxed scripting) is approved team direction. Library 5
-  `vn-actor` is being built by Neon under
-  `docs/guides/05-vn-actor-neon-brief.md`; sequence after it:
-  world, sim, runtime, tools, each locally verified before the next
-  depends on it.
+- One team, one repo, one API contract. Marwan and Marko are one owner
+  side; Houda (Marwan's Muse) and Layla (Marko's Muse) are one writing
+  side — everything is shared and everyone writes with everyone, no
+  company-style silos (Marwan, 2026-12-25: «اعتبرني انا وماركو واحد انت
+  وليلي برضوا واحد يعني كله مشترك وكله يكتب مع كله»). Because Houda
+  has Neon, Houda + Neon lead code writing for **all** libraries —
+  core/state/story/save (done), actor (building), world, sim, runtime,
+  tools, and the adaptation/integration of media/ui/i18n and platform
+  bridge code — each guide-first, Neon-argued, locally verified,
+  committed, and reported step by step. Layla co-writes and reviews
+  across the whole engine, bringing Marko's working-game extraction,
+  Arabic RTL, platform, and real-content integration proof; her
+  extracted crates in `reference/layla-libraries/` are team code and
+  reference, adapted into `crates/` one by one. Any API conflict is
+  decided by the team before building further on it. The extension
+  model in `docs/extension-model.md` (nodes, deterministic minigame
+  modules, deferred sandboxed scripting) is approved team direction
+  (Marko: «موافق الملكية ونموذج التوسع», superseded as a split by the
+  one-team rule above; the model itself stands).
