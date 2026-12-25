@@ -117,3 +117,14 @@ Rust UI framework)? Split answer by pillar:
   correctness, preview fidelity, build size/startup on Marwan's PC,
   API-churn exposure. Revisit runtime GPUI only if Android support
   becomes real and stable.
+
+Editor UI ranking clarified by Marwan (2026-12-25): GPUI is not our
+first choice for the editor either. First choice is dogfooding our own
+`vn-ui` for the editor, Godot-style: one stack, exact WYSIWYG preview
+by construction, full control of Arabic RTL wrap/caret/selection, no
+pre-1.0 API churn, and editor components double as framework proof.
+GPUI remains the fallback/comparator in the spike, adopted only if the
+spike shows editor-grade burdens (text editing/IME, docking,
+multi-window, file dialogs, accessibility) would delay the editor
+materially. The spike can overturn this ranking on measured evidence;
+it does not start from GPUI as the default.
