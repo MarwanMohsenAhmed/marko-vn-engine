@@ -229,9 +229,20 @@ engine, not out of product scope.
   desktop shell `apps/`, design docs), consuming these crates as a
   pinned git dependency; this repo is engine-only again. Run the menu
   from the game repo: `cargo run -p last-night-cafe-desktop`.
-  Workspace 206/206 tests, clippy `-D warnings` clean on the new crates.
-  Still missing for a playable game: dialogue/shop screens on vn-ui,
-  audio in vn-media, Android shell, bundle loader.
+  Workspace 206/206 tests at that point, clippy `-D warnings` clean.
+- GPU presentation + CI (2026-12-25 evening): declarative `vn-ui`
+  styles/icons/rules and new `vn-gpu` crate (wgpu 24 + WGSL, SDF
+  anti-aliased panels/buttons, vector icons, cosmic-text glyph atlas)
+  landed in `db6e0a7`; the game shell now renders through `vn-gpu`
+  on desktop and Android (softbuffer CPU rasteriser retired, no CPU
+  fallback yet — weak-device adapter failure is an open acceptance
+  item, Layla's Realme C51 gates). GitHub Actions CI on every push:
+  fmt + clippy `-D warnings` + workspace tests, **208/208 passing**
+  (run 51827283027). The game is playable through Day 2 with shop,
+  brewing minigame, saves, Flow Music BGM and real recorded SFX;
+  Android APK builds in the game repo CI. Still missing: Android
+  audio, bundle loader, save migration, editor (postponed), and a
+  real weak-device measurement (cold start / PSS / frame pacing).
 - Layla's six extracted crates are published in this repo under
   `reference/layla-libraries/` with Marko's explicit permission
   (2026-12-25), as a verified snapshot (sha256 in that folder's README),
