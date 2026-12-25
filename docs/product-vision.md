@@ -175,3 +175,11 @@ Ranking after this evaluation:
 - Editor: 1) dogfood `vn-ui`; 2) Tauri (strongest fallback);
   3) Slint/GPUI; 4) Iced. The editor spike compares vn-ui against
   Tauri first, not GPUI.
+
+Sequencing confirmed by Marwan (2026-12-25): finish the main engine
+first (vn-runtime, then vn-tools, then headless integration proof).
+Only after that, open a dedicated Neon discussion on the UI/editor
+topic — vn-ui architecture, editor dogfooding versus Tauri fallback,
+Arabic RTL spike criteria — argued properly before any UI code is
+written. No UI/editor implementation starts during the main-engine
+sequence.
