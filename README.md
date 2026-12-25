@@ -120,10 +120,26 @@ See `docs/ARCHITECTURE.md` for responsibilities and dependency rules, and
   slot), atomic pre-flight initialization, set operations require
   initialized state, location nowhere = `Value::Null`, collect-all
   `validate_state`, split CatalogError/ActorError. Report in
-  `docs/reports/05-vn-actor-report.md`. Next: `vn-world`, then
-  `vn-sim`, `vn-runtime`, `vn-tools`, then media/i18n/ui adaptation and
-  platform bridge code — one team, Houda + Neon leading all code
-  writing, Layla co-writing/reviewing (see division note below).
+  `docs/reports/05-vn-actor-report.md`.
+- Library 6 `vn-world`: **done and verified locally** 2026-12-25 — 21/21
+  tests (5 unit + 16 integration), workspace total 125/125, clippy and
+  fmt clean, depends only on `vn-core` + `vn-state` (explicitly not
+  `vn-actor`), ~4,726 lines incl. tests. Locations with directed timed
+  exits and unlock conditions, travel that validates everything before
+  mutating clock or location, time-of-day schedules (half-open windows,
+  midnight wrap, start == end is a full 24h window, overlaps rejected
+  at build), quest stage graphs with declared successor edges and no
+  unrestricted bypass, and condition triggers emitting opaque
+  host-command IDs in one atomic deterministic pass (zero bookkeeping
+  writes on any condition error, no intra-pass cascade). Live state in
+  `GameState` variables; catalog content hash invariant to insertion
+  order and expression formatting. `vn-runtime` joins scheduled
+  presence with actor placement and decides story-override precedence;
+  cross-catalog checks belong to runtime/tools. Report in
+  `docs/reports/06-vn-world-report.md`. Next: `vn-sim`, then
+  `vn-runtime`, `vn-tools`, then media/i18n/ui adaptation and platform
+  bridge code — one team, Houda + Neon leading all code writing, Layla
+  co-writing/reviewing (see division note below).
 - Layla's six extracted crates are published in this repo under
   `reference/layla-libraries/` with Marko's explicit permission
   (2026-12-25), as a verified snapshot (sha256 in that folder's README),

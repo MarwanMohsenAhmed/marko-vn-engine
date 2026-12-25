@@ -37,3 +37,11 @@ dependencies = [
  "vn-core",
  "vn-state",
 ]
+
+[[package]]
+name = "vn-world"
+version = "0.1.0"
+dependencies = [
+ "vn-core",
+ "vn-state",
+]
