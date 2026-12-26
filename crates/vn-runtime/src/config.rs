@@ -16,6 +16,12 @@ pub const DEFAULT_MINIGAME_STEP_BUDGET: u32 = 1_000;
 /// Default maximum total input steps permitted in a single minigame session.
 pub const DEFAULT_MINIGAME_MAX_STEPS: u64 = 100_000;
 
+/// Default capacity of the dialogue backlog ring buffer.
+pub const DEFAULT_BACKLOG_CAPACITY: usize = 100;
+
+/// Maximum configurable capacity of the dialogue backlog ring buffer.
+pub const MAX_BACKLOG_CAPACITY: usize = 1_000;
+
 /// Maximum number of achievement definitions permitted in a content bundle.
 pub const MAX_ACHIEVEMENTS: usize = 1_024;
 
@@ -71,6 +77,19 @@ pub enum AchievementRewardPolicy {
     FailStepOnRewardFailure,
 }
 
+/// Controls how [`crate::Engine`] validates a saved [`vn_story::StorySnapshot`]
+/// when the loaded [`vn_story::Program::content_hash`] differs from the save's hash.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoadPolicy {
+    /// Require an exact [`vn_story::Program::content_hash`] match. Default.
+    #[default]
+    Strict,
+    /// Tolerate a changed `Program::content_hash` when program ID, active anchor,
+    /// call-stack return nodes, locals, and catalog state invariants remain valid;
+    /// emits [`crate::EngineEvent::ProgramPatched`] on hash mismatch.
+    PatchCompatible,
+}
+
 /// Configuration for an [`crate::Engine`] instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -80,8 +99,12 @@ pub struct EngineConfig {
     pub presence_policy: PresencePolicy,
     /// Policy when an achievement's reward cannot fit in inventory or currency cap.
     pub achievement_reward_policy: AchievementRewardPolicy,
+    /// Policy for loading saves whose `Program::content_hash` differs from the current program.
+    pub load_policy: LoadPolicy,
     /// Maximum paired undo checkpoints retained (`MIN_ROLLBACK_CAPACITY..=MAX_ROLLBACK_CAPACITY`).
     pub rollback_capacity: usize,
+    /// Maximum dialogue backlog entries retained in the ring buffer (`1..=MAX_BACKLOG_CAPACITY`).
+    pub backlog_capacity: usize,
     /// Maximum story instructions executed in a single `StoryMachine::advance` call.
     pub story_step_limit: usize,
     /// Maximum story subroutine call-stack nesting depth.
@@ -92,6 +115,8 @@ pub struct EngineConfig {
     pub minigame_step_budget: u32,
     /// Maximum total input steps per minigame session.
     pub minigame_max_steps: u64,
+    /// Optional global cap on cumulative logical tick duration (ms) per minigame session.
+    pub minigame_max_duration_ms: Option<u64>,
 }
 
 impl Default for EngineConfig {
@@ -100,12 +125,15 @@ impl Default for EngineConfig {
             checkpoint_policy: CheckpointPolicy::default(),
             presence_policy: PresencePolicy::default(),
             achievement_reward_policy: AchievementRewardPolicy::default(),
+            load_policy: LoadPolicy::default(),
             rollback_capacity: DEFAULT_ROLLBACK_CAPACITY,
+            backlog_capacity: DEFAULT_BACKLOG_CAPACITY,
             story_step_limit: DEFAULT_STEP_LIMIT,
             story_max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_commands_per_step: DEFAULT_MAX_COMMANDS_PER_STEP,
             minigame_step_budget: DEFAULT_MINIGAME_STEP_BUDGET,
             minigame_max_steps: DEFAULT_MINIGAME_MAX_STEPS,
+            minigame_max_duration_ms: None,
         }
     }
 }
@@ -120,6 +148,12 @@ impl EngineConfig {
             issues.push((
                 "rollback_capacity",
                 "must be within vn_state::MIN_ROLLBACK_CAPACITY..=MAX_ROLLBACK_CAPACITY",
+            ));
+        }
+        if self.backlog_capacity == 0 || self.backlog_capacity > MAX_BACKLOG_CAPACITY {
+            issues.push((
+                "backlog_capacity",
+                "must be within 1..=MAX_BACKLOG_CAPACITY",
             ));
         }
         if self.story_step_limit == 0 {

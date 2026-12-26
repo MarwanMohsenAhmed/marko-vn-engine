@@ -2674,3 +2674,53 @@ fn phase3_hostile_patched_validate_compatible_accepts_patch_and_rejects_deleted_
         })
     );
 }
+
+#[test]
+fn phase5_fix_program_local_vars_collects_let_targets_and_label_params_only() {
+    let mut interner = Interner::new();
+    let v_global = interner.intern("v_global");
+    let v_read = interner.intern("v_read");
+    let v_let = interner.intern("v_let");
+    let p_alpha = interner.intern("p_alpha");
+    let p_beta = interner.intern("p_beta");
+
+    let lbl_sub = id(100);
+    let lbl_done = id(101);
+    let prog = ProgramBuilder::new(id(770))
+        .label_with_params(lbl_sub, id(20), vec![p_beta, p_alpha])
+        .label(lbl_done, id(30))
+        .node(
+            id(10),
+            Instruction::Call {
+                target: lbl_sub,
+                args: vec![parse("1", &mut interner), parse("2", &mut interner)],
+                preserve_stage: false,
+            },
+        )
+        .node(id(11), Instruction::Jump { target: lbl_done })
+        .node(
+            id(20),
+            Instruction::Let {
+                name: v_let,
+                expr: parse("p_alpha + p_beta + v_read", &mut interner),
+            },
+        )
+        .node(
+            id(21),
+            Instruction::Set {
+                name: v_global,
+                expr: parse("v_let", &mut interner),
+            },
+        )
+        .node(id(22), Instruction::Return)
+        .node(id(30), Instruction::End)
+        .build()
+        .unwrap();
+
+    let mut expected_locals = vec![v_let, p_alpha, p_beta];
+    expected_locals.sort();
+    assert_eq!(prog.local_vars(), expected_locals);
+    assert!(!prog.local_vars().contains(&v_global));
+    assert!(!prog.local_vars().contains(&v_read));
+    assert_eq!(prog.written_vars(), vec![v_global]);
+}

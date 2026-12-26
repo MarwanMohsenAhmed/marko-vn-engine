@@ -1,12 +1,12 @@
-//! Plain-data bridge types: modes, commands, events, outputs, achievements, and presence.
+//! Plain-data bridge types: modes, commands, events, outputs, backlog, achievements, and presence.
 
 use std::collections::BTreeMap;
 
 use vn_core::{Expr, Id, Value};
 use vn_save::LoadSource;
 use vn_sim::{
-    BalanceOutcome, CountOutcome, Grant, GrantOutcome, LootOutcome, RestockOutcome, TradeLine,
-    TransactionOutcome,
+    BalanceOutcome, CountOutcome, CraftOutcome, Grant, GrantOutcome, LootOutcome, RestockOutcome,
+    TradeLine, TransactionOutcome,
 };
 use vn_story::{Cue, Frame};
 use vn_world::TravelOutcome;
@@ -20,8 +20,25 @@ pub enum Mode {
     Story,
     /// Management or overlay screen open over the story (`Continue`/`Choose` suspended).
     Screen(Id),
-    /// Active headless minigame session (only minigame input, undo/abort, load, and new-game legal).
+    /// Active headless minigame session (only minigame input, tick, undo/abort, load, and new-game legal).
     Minigame(Id),
+}
+
+/// One recorded dialogue or narration entry in the engine's backlog ring buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacklogEntry {
+    /// Stable story node [`Id`] of the `Say` frame.
+    pub node: Id,
+    /// Optional speaker [`Id`].
+    pub speaker: Option<Id>,
+    /// Optional portrait/face [`Id`].
+    pub face: Option<Id>,
+    /// Localization text key [`Id`].
+    pub text: Id,
+    /// Evaluated text interpolation arguments at the time the line was shown.
+    pub text_args: BTreeMap<Id, Value>,
+    /// Optional voice asset [`Id`].
+    pub voice: Option<Id>,
 }
 
 /// Static achievement definition included in a [`crate::ContentBundle`].
@@ -69,7 +86,7 @@ pub enum DeferredRewardReason {
 /// Bridge-friendly, plain-data command accepted by [`crate::Engine::step`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineCommand {
-    /// Start the story or advance past a resting `Say` or `Screen` frame.
+    /// Start the story or advance past a resting `Say`, `Screen`, or completed `MinigameRequest` frame.
     Continue,
     /// Select a 0-based visible option at a resting `Menu` frame.
     Choose(usize),
@@ -155,6 +172,11 @@ pub enum EngineCommand {
     },
     /// Forward a generic input event to the active minigame session.
     MinigameInput(MinigameInput),
+    /// Advance the active minigame session by a deterministic logical delta time in milliseconds.
+    Tick {
+        /// Logical elapsed milliseconds (never wall clock).
+        dt_ms: u32,
+    },
     /// Persist the current run (`GameState` + `StorySnapshot`) and `PersistentProfile` to `slot`.
     Save {
         /// Target save slot index (conventionally [`crate::AUTOSAVE_SLOT`] `0` for autosave).
@@ -197,6 +219,7 @@ impl EngineCommand {
             Self::CloseScreen => "CloseScreen",
             Self::StartMinigame { .. } => "StartMinigame",
             Self::MinigameInput(_) => "MinigameInput",
+            Self::Tick { .. } => "Tick",
             Self::Save { .. } => "Save",
             Self::Load { .. } => "Load",
             Self::Undo => "Undo",
@@ -246,12 +269,21 @@ pub enum EngineEvent {
         /// Stage after the transition.
         current: Id,
     },
+    /// A world clue was discovered (idempotent; `newly_discovered` is `false` if already known).
+    ClueDiscovered {
+        /// Clue identifier.
+        clue: Id,
+        /// `true` if this call added the clue for the first time.
+        newly_discovered: bool,
+    },
     /// The player traveled to a new location.
     TravelArrived(TravelOutcome),
     /// A shop purchase, sale, or multi-line transaction completed.
     TransactionCompleted(TransactionOutcome),
     /// An atomic currency/item grant bundle was applied.
     GrantApplied(GrantOutcome),
+    /// A recipe was crafted atomically via `vn-sim`.
+    CraftCompleted(CraftOutcome),
     /// A loot table was rolled and its award granted.
     LootRolled(LootOutcome),
     /// A shop's limited stock entries were restocked.
@@ -349,6 +381,16 @@ pub enum EngineEvent {
         source: LoadSource,
         /// `true` if primary was missing, corrupt, or older than backup.
         fell_back: bool,
+    },
+    /// A save created against an earlier version of the same story program was loaded
+    /// under [`crate::LoadPolicy::PatchCompatible`].
+    ProgramPatched {
+        /// Program identifier.
+        program: Id,
+        /// Content hash recorded in the loaded save file.
+        saved_hash: u64,
+        /// Content hash of the currently loaded story program.
+        current_hash: u64,
     },
     /// Paired rollback restored the previous checkpoint.
     Undone {

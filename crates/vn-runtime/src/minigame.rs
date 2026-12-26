@@ -12,6 +12,21 @@ use crate::error::{MinigameError, RegistryError};
 /// Golden-ratio 64-bit mixing constant used when deriving child minigame seeds.
 const SEED_MIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
+/// Declarative execution limits for a registered minigame.
+///
+/// When both a [`MinigameSpec`] limit and a [`crate::EngineConfig`] limit are present,
+/// [`crate::Engine`] enforces the stricter (smaller) bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct MinigameSpec {
+    /// Optional maximum cumulative logical tick duration (in milliseconds) permitted
+    /// for a single session before the runtime aborts it to pre-entry state.
+    pub max_duration_ms: Option<u64>,
+    /// Optional per-minigame ceiling on self-reported work units per step.
+    pub max_work_units_per_step: Option<u32>,
+    /// Optional per-minigame ceiling on total input steps in a session.
+    pub max_steps: Option<u64>,
+}
+
 /// Pointer input action for generic minigame input events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PointerAction {
@@ -95,7 +110,7 @@ pub struct MinigameStep {
     /// Running or finished status.
     pub status: MinigameStatus,
     /// Cooperative work units consumed by this step (enforced against
-    /// [`crate::EngineConfig::minigame_step_budget`]).
+    /// [`crate::EngineConfig::minigame_step_budget`] and [`MinigameSpec::max_work_units_per_step`]).
     pub work_units: u32,
 }
 
@@ -112,6 +127,12 @@ pub trait MinigameSession: Send {
 /// Factory registered in [`MinigameRegistry`] that constructs a [`MinigameSession`]
 /// from plain-data entry parameters and a deterministically forked [`Rng`].
 pub trait MinigameFactory: Send {
+    /// Optional declarative execution limits enforced by [`crate::Engine`] for sessions
+    /// created by this factory.
+    fn spec(&self) -> MinigameSpec {
+        MinigameSpec::default()
+    }
+
     /// Creates a new minigame session.
     fn create(
         &self,
@@ -170,6 +191,12 @@ impl MinigameRegistry {
         self.factories.contains_key(&id)
     }
 
+    /// Returns the declarative [`MinigameSpec`] for `id`, if registered.
+    #[must_use]
+    pub fn spec(&self, id: Id) -> Option<MinigameSpec> {
+        self.factories.get(&id).map(|f| f.spec())
+    }
+
     /// Returns the number of registered minigames.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -187,17 +214,21 @@ impl MinigameRegistry {
         self.factories.keys().copied()
     }
 
-    /// Instantiates a registered minigame session.
+    /// Instantiates a registered minigame session along with its declarative [`MinigameSpec`].
     pub(crate) fn create(
         &self,
         id: Id,
         params: &BTreeMap<Id, Value>,
         rng: Rng,
-    ) -> Result<Box<dyn MinigameSession>, Option<MinigameError>> {
+    ) -> Result<(Box<dyn MinigameSession>, MinigameSpec), Option<MinigameError>> {
         let Some(factory) = self.factories.get(&id) else {
             return Err(None);
         };
-        factory.create(params, rng).map_err(Some)
+        let spec = factory.spec();
+        factory
+            .create(params, rng)
+            .map(|session| (session, spec))
+            .map_err(Some)
     }
 }
 

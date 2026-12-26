@@ -36,10 +36,12 @@ pub enum ArgKind {
     Str,
     /// Requires `Some(Value::Int(v))` with `1 <= v <= u32::MAX` (interned [`Id`]).
     Id,
-    /// Accepts `None`, `Some(Value::Null)`, or `Some(Value::Int(v))` with `1 <= v <= u32::MAX`.
+    /// Accepts `None`, `Some(Value::Null)`, `Some(Value::Id(id))`, or `Some(Value::Int(v))` with `1 <= v <= u32::MAX`.
     OptionalId,
     /// Accepts any `Option<Value>` (handler performs its own validation).
     Any,
+    /// Accepts a named multi-argument map (`BTreeMap<Id, Value>`) validated by the handler.
+    Named,
 }
 
 impl ArgKind {
@@ -60,10 +62,12 @@ impl ArgKind {
             (Self::Float, Some(Value::Float(_))) => Ok(()),
             (Self::Bool, Some(Value::Bool(_))) => Ok(()),
             (Self::Str, Some(Value::Str(_))) => Ok(()),
+            (Self::Id, Some(Value::Id(id))) if id.is_valid() => Ok(()),
             (Self::Id, Some(Value::Int(v))) if decode_id(*v).is_some() => Ok(()),
             (Self::OptionalId, None | Some(Value::Null)) => Ok(()),
+            (Self::OptionalId, Some(Value::Id(id))) if id.is_valid() => Ok(()),
             (Self::OptionalId, Some(Value::Int(v))) if decode_id(*v).is_some() => Ok(()),
-            (Self::Any, _) => Ok(()),
+            (Self::Any | Self::Named, _) => Ok(()),
             (_, None) => Err(None),
             (_, Some(v)) => Err(Some(v.type_name())),
         }
@@ -168,13 +172,84 @@ pub trait HostHandler: Send {
     /// Argument schema validated by the runtime before [`Self::execute`] is called.
     fn arg_kind(&self) -> ArgKind;
 
-    /// Executes the host effect and returns any resulting [`EngineEvent`]s.
+    /// Executes the host effect with a single optional argument and returns any resulting
+    /// [`EngineEvent`]s.
     fn execute(
         &self,
         ctx: &mut HostContext<'_>,
         effect: Id,
         arg: Option<Value>,
     ) -> Result<Vec<EngineEvent>, RuntimeError>;
+
+    /// Executes the host effect with the full named argument map (`BTreeMap<Id, Value>`).
+    ///
+    /// The default implementation validates the single-argument [`Self::arg_kind`] schema
+    /// and forwards the sole value (if any) to [`Self::execute`], preserving backwards
+    /// compatibility for single-argument handlers.
+    fn execute_named(
+        &self,
+        ctx: &mut HostContext<'_>,
+        effect: Id,
+        args: &BTreeMap<Id, Value>,
+    ) -> Result<Vec<EngineEvent>, RuntimeError> {
+        let phase = ctx.phase();
+        let expected = self.arg_kind();
+        if args.len() > 1 && !matches!(expected, ArgKind::Any | ArgKind::Named) {
+            return Err(RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: format!(
+                    "expected at most 1 argument for {expected:?}, got {}",
+                    args.len()
+                ),
+            });
+        }
+        let single = args.values().next().cloned();
+        if let Err(found) = expected.validate(single.as_ref()) {
+            return Err(RuntimeError::HostArgTypeMismatch {
+                phase,
+                effect,
+                expected,
+                found,
+            });
+        }
+        self.execute(ctx, effect, single)
+    }
+}
+
+/// Closure adapter implementing multi-argument [`HostHandler`].
+struct FnNamedHostHandler<F> {
+    arg_kind: ArgKind,
+    func: F,
+}
+
+impl<F> HostHandler for FnNamedHostHandler<F>
+where
+    F: Fn(&mut HostContext<'_>, Id, &BTreeMap<Id, Value>) -> Result<Vec<EngineEvent>, RuntimeError>
+        + Send,
+{
+    fn arg_kind(&self) -> ArgKind {
+        self.arg_kind
+    }
+
+    fn execute(
+        &self,
+        ctx: &mut HostContext<'_>,
+        effect: Id,
+        _arg: Option<Value>,
+    ) -> Result<Vec<EngineEvent>, RuntimeError> {
+        let empty = BTreeMap::new();
+        (self.func)(ctx, effect, &empty)
+    }
+
+    fn execute_named(
+        &self,
+        ctx: &mut HostContext<'_>,
+        effect: Id,
+        args: &BTreeMap<Id, Value>,
+    ) -> Result<Vec<EngineEvent>, RuntimeError> {
+        (self.func)(ctx, effect, args)
+    }
 }
 
 /// Closure adapter implementing [`HostHandler`].
@@ -289,27 +364,56 @@ impl HostRegistry {
         self.handlers.keys().copied()
     }
 
-    /// Validates argument schema and executes the handler for `effect`.
-    pub(crate) fn dispatch(
+    /// Convenience helper to register a multi-argument closure handler (`ArgKind::Named`).
+    pub fn register_named_fn<F>(&mut self, effect: Id, func: F) -> Result<&mut Self, RegistryError>
+    where
+        F: Fn(
+                &mut HostContext<'_>,
+                Id,
+                &BTreeMap<Id, Value>,
+            ) -> Result<Vec<EngineEvent>, RuntimeError>
+            + Send
+            + 'static,
+    {
+        self.register(
+            effect,
+            FnNamedHostHandler {
+                arg_kind: ArgKind::Named,
+                func,
+            },
+        )
+    }
+
+    /// Registers all canonical `std.*` multi-argument built-in handlers, interning their
+    /// effect names into `interner`.
+    pub fn register_std_builtins(
+        &mut self,
+        interner: &mut Interner,
+    ) -> Result<&mut Self, RegistryError> {
+        std_builtin::register_all(self, interner)?;
+        Ok(self)
+    }
+
+    /// Creates a new [`HostRegistry`] pre-populated with all canonical `std.*` multi-argument
+    /// built-in handlers.
+    pub fn with_std_builtins(interner: &mut Interner) -> Result<Self, RegistryError> {
+        let mut reg = Self::new();
+        reg.register_std_builtins(interner)?;
+        Ok(reg)
+    }
+
+    /// Validates argument schema and executes the handler for `effect` with named arguments.
+    pub(crate) fn dispatch_named(
         &self,
         ctx: &mut HostContext<'_>,
         effect: Id,
-        arg: Option<Value>,
+        args: &BTreeMap<Id, Value>,
     ) -> Result<Vec<EngineEvent>, RuntimeError> {
         let phase = ctx.phase();
         let Some(handler) = self.handlers.get(&effect) else {
             return Err(RuntimeError::UnknownHostEffect { phase, effect });
         };
-        let expected = handler.arg_kind();
-        if let Err(found) = expected.validate(arg.as_ref()) {
-            return Err(RuntimeError::HostArgTypeMismatch {
-                phase,
-                effect,
-                expected,
-                found,
-            });
-        }
-        handler.execute(ctx, effect, arg)
+        handler.execute_named(ctx, effect, args)
     }
 }
 
@@ -358,6 +462,12 @@ pub mod builtin {
 
     fn require_id(arg: Option<Value>, phase: StepPhase, effect: Id) -> Result<Id, RuntimeError> {
         match arg {
+            Some(Value::Id(id)) if id.is_valid() => Ok(id),
+            Some(Value::Id(_)) => Err(RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: "Id(0) is not a valid non-zero Id".to_string(),
+            }),
             Some(Value::Int(v)) => decode_id(v).ok_or_else(|| RuntimeError::InvalidArgument {
                 phase,
                 effect: Some(effect),
@@ -379,6 +489,12 @@ pub mod builtin {
     ) -> Result<Option<Id>, RuntimeError> {
         match arg {
             None | Some(Value::Null) => Ok(None),
+            Some(Value::Id(id)) if id.is_valid() => Ok(Some(id)),
+            Some(Value::Id(_)) => Err(RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: "Id(0) is not a valid non-zero Id".to_string(),
+            }),
             Some(Value::Int(v)) => {
                 decode_id(v)
                     .map(Some)
@@ -1084,6 +1200,662 @@ pub mod builtin {
                     current_minute,
                 }])
             },
+        }
+    }
+}
+
+/// Canonical `std.*` multi-argument built-in host handlers.
+///
+/// Every handler validates exact argument names (rejecting missing or unknown keys),
+/// decodes `Value::Id` or non-zero `Value::Int` identifiers, enforces sub-engine caps
+/// (`max_balance`, `max_stack`, stat bounds, quest transitions, clock bounds), and
+/// returns typed [`RuntimeError`]s on any invalid input.
+pub mod std_builtin {
+    use super::*;
+
+    /// Canonical effect name for adding currency (`currency`, `amount`).
+    pub const STD_ADD_CURRENCY: &str = "std.add_currency";
+    /// Canonical effect name for removing currency (`currency`, `amount`).
+    pub const STD_REMOVE_CURRENCY: &str = "std.remove_currency";
+    /// Canonical effect name for adding inventory items (`item`, `qty`).
+    pub const STD_ADD_ITEM: &str = "std.add_item";
+    /// Canonical effect name for removing inventory items (`item`, `qty`).
+    pub const STD_REMOVE_ITEM: &str = "std.remove_item";
+    /// Canonical effect name for crafting a recipe (`recipe`).
+    pub const STD_CRAFT: &str = "std.craft";
+    /// Canonical effect name for adding a delta to an actor stat (`actor`, `stat`, `delta`).
+    pub const STD_ADD_STAT: &str = "std.add_stat";
+    /// Canonical effect name for setting an actor stat (`actor`, `stat`, `value`).
+    pub const STD_SET_STAT: &str = "std.set_stat";
+    /// Canonical effect name for setting an actor outfit (`actor`, `outfit`).
+    pub const STD_SET_OUTFIT: &str = "std.set_outfit";
+    /// Canonical effect name for setting an actor pose (`actor`, `pose`).
+    pub const STD_SET_POSE: &str = "std.set_pose";
+    /// Canonical effect name for advancing a quest (`quest`, `to_stage`).
+    pub const STD_ADVANCE_QUEST: &str = "std.advance_quest";
+    /// Canonical effect name for discovering a clue (`clue`).
+    pub const STD_DISCOVER_CLUE: &str = "std.discover_clue";
+    /// Canonical effect name for advancing logical time (`minutes` or `to_minute`).
+    pub const STD_ADVANCE_TIME: &str = "std.advance_time";
+    /// Canonical effect name for advancing to the next day (optional `to_minute`, default `0`).
+    pub const STD_ADVANCE_DAY: &str = "std.advance_day";
+
+    fn check_allowed_keys(
+        ctx: &HostContext<'_>,
+        effect: Id,
+        args: &BTreeMap<Id, Value>,
+        allowed: &[&str],
+    ) -> Result<(), RuntimeError> {
+        let phase = ctx.phase();
+        for &key_id in args.keys() {
+            let Some(name) = ctx.interner.resolve(key_id) else {
+                return Err(RuntimeError::InvalidArgument {
+                    phase,
+                    effect: Some(effect),
+                    reason: format!("uninterned argument key id={}", key_id.raw()),
+                });
+            };
+            if !allowed.contains(&name) {
+                return Err(RuntimeError::InvalidArgument {
+                    phase,
+                    effect: Some(effect),
+                    reason: format!("unexpected argument `{name}`"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn get_named<'a>(
+        ctx: &HostContext<'_>,
+        args: &'a BTreeMap<Id, Value>,
+        name: &str,
+    ) -> Option<&'a Value> {
+        let key_id = ctx.interner.get(name)?;
+        args.get(&key_id)
+    }
+
+    fn require_named_id(
+        ctx: &HostContext<'_>,
+        effect: Id,
+        args: &BTreeMap<Id, Value>,
+        name: &'static str,
+    ) -> Result<Id, RuntimeError> {
+        let phase = ctx.phase();
+        let Some(val) = get_named(ctx, args, name) else {
+            return Err(RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: format!("missing required argument `{name}`"),
+            });
+        };
+        match val {
+            Value::Id(id) if id.is_valid() => Ok(*id),
+            Value::Id(_) => Err(RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: format!("argument `{name}` cannot be Id(0)"),
+            }),
+            Value::Int(v) => decode_id(*v).ok_or_else(|| RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: format!("argument `{name}` integer {v} is not a valid non-zero Id"),
+            }),
+            other => Err(RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: format!(
+                    "argument `{name}` expected Id or Int, found {}",
+                    other.type_name()
+                ),
+            }),
+        }
+    }
+
+    fn require_named_int(
+        ctx: &HostContext<'_>,
+        effect: Id,
+        args: &BTreeMap<Id, Value>,
+        name: &'static str,
+    ) -> Result<i64, RuntimeError> {
+        let phase = ctx.phase();
+        let Some(val) = get_named(ctx, args, name) else {
+            return Err(RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: format!("missing required argument `{name}`"),
+            });
+        };
+        match val {
+            Value::Int(v) => Ok(*v),
+            other => Err(RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: format!(
+                    "argument `{name}` expected Int, found {}",
+                    other.type_name()
+                ),
+            }),
+        }
+    }
+
+    fn require_named_positive_u32(
+        ctx: &HostContext<'_>,
+        effect: Id,
+        args: &BTreeMap<Id, Value>,
+        name: &'static str,
+    ) -> Result<u32, RuntimeError> {
+        let phase = ctx.phase();
+        let v = require_named_int(ctx, effect, args, name)?;
+        if v <= 0 {
+            return Err(RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: format!("argument `{name}` must be >= 1, got {v}"),
+            });
+        }
+        u32::try_from(v).map_err(|_| RuntimeError::InvalidArgument {
+            phase,
+            effect: Some(effect),
+            reason: format!("argument `{name}` value {v} exceeds u32::MAX"),
+        })
+    }
+
+    fn require_minute_of_day(
+        ctx: &HostContext<'_>,
+        effect: Id,
+        val: &Value,
+        name: &'static str,
+    ) -> Result<u16, RuntimeError> {
+        let phase = ctx.phase();
+        let Value::Int(raw) = val else {
+            return Err(RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: format!("argument `{name}` expected Int, found {}", val.type_name()),
+            });
+        };
+        if *raw < 0 || *raw >= i64::from(vn_core::MINUTES_PER_DAY as u16) {
+            return Err(RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason: format!("argument `{name}` must be in 0..=1439, got {raw}"),
+            });
+        }
+        Ok(*raw as u16)
+    }
+
+    /// `std.add_currency(currency, amount)` — adds `amount >= 1` to `currency` enforcing `max_balance`.
+    #[must_use]
+    pub fn add_currency() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["currency", "amount"])?;
+                let currency = require_named_id(ctx, effect, args, "currency")?;
+                let amount = require_named_int(ctx, effect, args, "amount")?;
+                let phase = ctx.phase();
+                let outcome =
+                    ctx.sim
+                        .add_currency(ctx.state, currency, amount)
+                        .map_err(|source| RuntimeError::Sim {
+                            phase,
+                            effect: Some(effect),
+                            achievement: None,
+                            source,
+                        })?;
+                Ok(vec![EngineEvent::CurrencyChanged(outcome)])
+            },
+        }
+    }
+
+    /// `std.remove_currency(currency, amount)` — deducts `amount >= 1` from `currency`.
+    #[must_use]
+    pub fn remove_currency() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["currency", "amount"])?;
+                let currency = require_named_id(ctx, effect, args, "currency")?;
+                let amount = require_named_int(ctx, effect, args, "amount")?;
+                let phase = ctx.phase();
+                let outcome = ctx
+                    .sim
+                    .remove_currency(ctx.state, currency, amount)
+                    .map_err(|source| RuntimeError::Sim {
+                        phase,
+                        effect: Some(effect),
+                        achievement: None,
+                        source,
+                    })?;
+                Ok(vec![EngineEvent::CurrencyChanged(outcome)])
+            },
+        }
+    }
+
+    /// `std.add_item(item, qty)` — adds `qty >= 1` of `item` enforcing `max_stack`.
+    #[must_use]
+    pub fn add_item() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["item", "qty"])?;
+                let item = require_named_id(ctx, effect, args, "item")?;
+                let qty = require_named_positive_u32(ctx, effect, args, "qty")?;
+                let phase = ctx.phase();
+                let outcome =
+                    ctx.sim
+                        .add_item(ctx.state, item, qty)
+                        .map_err(|source| RuntimeError::Sim {
+                            phase,
+                            effect: Some(effect),
+                            achievement: None,
+                            source,
+                        })?;
+                Ok(vec![EngineEvent::ItemCountChanged(outcome)])
+            },
+        }
+    }
+
+    /// `std.remove_item(item, qty)` — removes `qty >= 1` of `item`.
+    #[must_use]
+    pub fn remove_item() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["item", "qty"])?;
+                let item = require_named_id(ctx, effect, args, "item")?;
+                let qty = require_named_positive_u32(ctx, effect, args, "qty")?;
+                let phase = ctx.phase();
+                let outcome = ctx
+                    .sim
+                    .remove_item(ctx.state, item, qty)
+                    .map_err(|source| RuntimeError::Sim {
+                        phase,
+                        effect: Some(effect),
+                        achievement: None,
+                        source,
+                    })?;
+                Ok(vec![EngineEvent::ItemCountChanged(outcome)])
+            },
+        }
+    }
+
+    /// `std.craft(recipe)` — crafts `recipe` atomically via `vn-sim`.
+    #[must_use]
+    pub fn craft() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["recipe"])?;
+                let recipe = require_named_id(ctx, effect, args, "recipe")?;
+                let phase = ctx.phase();
+                let outcome =
+                    ctx.sim
+                        .craft(ctx.state, recipe)
+                        .map_err(|source| RuntimeError::Sim {
+                            phase,
+                            effect: Some(effect),
+                            achievement: None,
+                            source,
+                        })?;
+                Ok(vec![EngineEvent::CraftCompleted(outcome)])
+            },
+        }
+    }
+
+    /// `std.add_stat(actor, stat, delta)` — adds `delta` to `actor`'s `stat` (clamped by `vn-actor`).
+    #[must_use]
+    pub fn add_stat() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["actor", "stat", "delta"])?;
+                let actor = require_named_id(ctx, effect, args, "actor")?;
+                let stat = require_named_id(ctx, effect, args, "stat")?;
+                let delta = require_named_int(ctx, effect, args, "delta")?;
+                let phase = ctx.phase();
+                let change =
+                    ctx.actors
+                        .add_stat(ctx.state, actor, stat, delta)
+                        .map_err(|source| RuntimeError::Actor {
+                            phase,
+                            effect: Some(effect),
+                            source,
+                        })?;
+                Ok(vec![EngineEvent::ActorStatChanged {
+                    actor,
+                    stat,
+                    change,
+                }])
+            },
+        }
+    }
+
+    /// `std.set_stat(actor, stat, value)` — sets `actor`'s `stat` to `value` (clamped by `vn-actor`).
+    #[must_use]
+    pub fn set_stat() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["actor", "stat", "value"])?;
+                let actor = require_named_id(ctx, effect, args, "actor")?;
+                let stat = require_named_id(ctx, effect, args, "stat")?;
+                let value = require_named_int(ctx, effect, args, "value")?;
+                let phase = ctx.phase();
+                let change =
+                    ctx.actors
+                        .set_stat(ctx.state, actor, stat, value)
+                        .map_err(|source| RuntimeError::Actor {
+                            phase,
+                            effect: Some(effect),
+                            source,
+                        })?;
+                Ok(vec![EngineEvent::ActorStatChanged {
+                    actor,
+                    stat,
+                    change,
+                }])
+            },
+        }
+    }
+
+    /// `std.set_outfit(actor, outfit)` — changes `actor`'s worn outfit via `vn-actor`.
+    #[must_use]
+    pub fn set_outfit() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["actor", "outfit"])?;
+                let actor = require_named_id(ctx, effect, args, "actor")?;
+                let outfit = require_named_id(ctx, effect, args, "outfit")?;
+                let phase = ctx.phase();
+                let outcome =
+                    ctx.actors
+                        .set_outfit(ctx.state, actor, outfit)
+                        .map_err(|source| RuntimeError::Actor {
+                            phase,
+                            effect: Some(effect),
+                            source,
+                        })?;
+                Ok(vec![EngineEvent::ActorOutfitChanged {
+                    actor,
+                    previous: outcome.previous,
+                    current: outcome.current,
+                }])
+            },
+        }
+    }
+
+    /// `std.set_pose(actor, pose)` — changes `actor`'s pose via `vn-actor`.
+    #[must_use]
+    pub fn set_pose() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["actor", "pose"])?;
+                let actor = require_named_id(ctx, effect, args, "actor")?;
+                let pose = require_named_id(ctx, effect, args, "pose")?;
+                let phase = ctx.phase();
+                let outcome = ctx
+                    .actors
+                    .set_pose(ctx.state, actor, pose)
+                    .map_err(|source| RuntimeError::Actor {
+                        phase,
+                        effect: Some(effect),
+                        source,
+                    })?;
+                Ok(vec![EngineEvent::ActorPoseChanged {
+                    actor,
+                    previous: outcome.previous,
+                    current: outcome.current,
+                }])
+            },
+        }
+    }
+
+    /// `std.advance_quest(quest, to_stage)` — advances `quest` along a declared edge via `vn-world`.
+    #[must_use]
+    pub fn advance_quest() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["quest", "to_stage"])?;
+                let quest = require_named_id(ctx, effect, args, "quest")?;
+                let to_stage = require_named_id(ctx, effect, args, "to_stage")?;
+                let phase = ctx.phase();
+                let outcome = ctx
+                    .world
+                    .advance_quest(ctx.state, quest, to_stage)
+                    .map_err(|source| RuntimeError::World {
+                        phase,
+                        effect: Some(effect),
+                        source,
+                    })?;
+                Ok(vec![EngineEvent::QuestAdvanced {
+                    quest,
+                    previous: outcome.previous,
+                    current: outcome.current,
+                }])
+            },
+        }
+    }
+
+    /// `std.discover_clue(clue)` — records `clue` as discovered via `vn-world`.
+    #[must_use]
+    pub fn discover_clue() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["clue"])?;
+                let clue = require_named_id(ctx, effect, args, "clue")?;
+                let phase = ctx.phase();
+                let newly_discovered =
+                    ctx.world.discover_clue(ctx.state, clue).map_err(|source| {
+                        RuntimeError::World {
+                            phase,
+                            effect: Some(effect),
+                            source,
+                        }
+                    })?;
+                Ok(vec![EngineEvent::ClueDiscovered {
+                    clue,
+                    newly_discovered,
+                }])
+            },
+        }
+    }
+
+    /// `std.advance_time(minutes | to_minute)` — advances logical clock by `minutes` (>= 0)
+    /// or forward to `to_minute` (0..=1439, rolling over to next day if earlier).
+    #[must_use]
+    pub fn advance_time() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Named,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["minutes", "to_minute"])?;
+                let phase = ctx.phase();
+                let has_minutes = get_named(ctx, args, "minutes");
+                let has_to_minute = get_named(ctx, args, "to_minute");
+                let previous_minute = ctx.state.clock().total_minutes();
+
+                match (has_minutes, has_to_minute) {
+                    (Some(Value::Int(raw)), None) => {
+                        let minutes =
+                            u64::try_from(*raw).map_err(|_| RuntimeError::InvalidArgument {
+                                phase,
+                                effect: Some(effect),
+                                reason: format!("argument `minutes` must be >= 0, got {raw}"),
+                            })?;
+                        ctx.state.clock_mut().advance(minutes).map_err(|source| {
+                            RuntimeError::Core {
+                                phase,
+                                context: "std.advance_time",
+                                source,
+                            }
+                        })?;
+                    }
+                    (Some(other), None) => {
+                        return Err(RuntimeError::InvalidArgument {
+                            phase,
+                            effect: Some(effect),
+                            reason: format!(
+                                "argument `minutes` expected Int, found {}",
+                                other.type_name()
+                            ),
+                        });
+                    }
+                    (None, Some(val)) => {
+                        let target = require_minute_of_day(ctx, effect, val, "to_minute")?;
+                        let next = vn_world::advance_to_time(ctx.state.clock(), target).map_err(
+                            |source| RuntimeError::Core {
+                                phase,
+                                context: "std.advance_time",
+                                source,
+                            },
+                        )?;
+                        *ctx.state.clock_mut() = next;
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(RuntimeError::InvalidArgument {
+                            phase,
+                            effect: Some(effect),
+                            reason: "pass either `minutes` or `to_minute`, not both".to_string(),
+                        });
+                    }
+                    (None, None) => {
+                        return Err(RuntimeError::InvalidArgument {
+                            phase,
+                            effect: Some(effect),
+                            reason: "missing required argument `minutes` or `to_minute`"
+                                .to_string(),
+                        });
+                    }
+                }
+
+                let current_minute = ctx.state.clock().total_minutes();
+                Ok(vec![EngineEvent::ClockAdvanced {
+                    previous_minute,
+                    current_minute,
+                }])
+            },
+        }
+    }
+
+    /// `std.advance_day([to_minute])` — advances logical clock to the next day at
+    /// `to_minute` (0..=1439, defaulting to `0` midnight when omitted).
+    #[must_use]
+    pub fn advance_day() -> impl HostHandler {
+        FnNamedHostHandler {
+            arg_kind: ArgKind::Any,
+            func: |ctx: &mut HostContext<'_>, effect: Id, args: &BTreeMap<Id, Value>| {
+                check_allowed_keys(ctx, effect, args, &["to_minute"])?;
+                let phase = ctx.phase();
+                let target = match get_named(ctx, args, "to_minute") {
+                    Some(val) => require_minute_of_day(ctx, effect, val, "to_minute")?,
+                    None => 0,
+                };
+                let previous_minute = ctx.state.clock().total_minutes();
+                let next = vn_world::advance_day(ctx.state.clock(), target).map_err(|source| {
+                    RuntimeError::Core {
+                        phase,
+                        context: "std.advance_day",
+                        source,
+                    }
+                })?;
+                *ctx.state.clock_mut() = next;
+                let current_minute = ctx.state.clock().total_minutes();
+                Ok(vec![EngineEvent::ClockAdvanced {
+                    previous_minute,
+                    current_minute,
+                }])
+            },
+        }
+    }
+
+    /// Registers all canonical `std.*` multi-argument built-ins into `registry`, interning
+    /// their names into `interner`.
+    pub(crate) fn register_all(
+        registry: &mut HostRegistry,
+        interner: &mut Interner,
+    ) -> Result<(), RegistryError> {
+        let entries: [(&str, Box<dyn HostHandler>); 13] = [
+            (STD_ADD_CURRENCY, Box::new(add_currency())),
+            (STD_REMOVE_CURRENCY, Box::new(remove_currency())),
+            (STD_ADD_ITEM, Box::new(add_item())),
+            (STD_REMOVE_ITEM, Box::new(remove_item())),
+            (STD_CRAFT, Box::new(craft())),
+            (STD_ADD_STAT, Box::new(add_stat())),
+            (STD_SET_STAT, Box::new(set_stat())),
+            (STD_SET_OUTFIT, Box::new(set_outfit())),
+            (STD_SET_POSE, Box::new(set_pose())),
+            (STD_ADVANCE_QUEST, Box::new(advance_quest())),
+            (STD_DISCOVER_CLUE, Box::new(discover_clue())),
+            (STD_ADVANCE_TIME, Box::new(advance_time())),
+            (STD_ADVANCE_DAY, Box::new(advance_day())),
+        ];
+        for (name, handler) in entries {
+            let id = interner.intern(name);
+            registry.register(id, BoxedHostHandler(handler))?;
+        }
+        Ok(())
+    }
+
+    /// Auto-registers any canonical `std.*` effect names already interned in `interner`
+    /// that are not yet registered in `registry`, without mutating `interner`.
+    pub(crate) fn auto_register_interned(
+        registry: &mut HostRegistry,
+        interner: &Interner,
+    ) -> Result<(), RegistryError> {
+        type StdEntry = (&'static str, fn() -> Box<dyn HostHandler>);
+        let entries: [StdEntry; 13] = [
+            (STD_ADD_CURRENCY, || Box::new(add_currency())),
+            (STD_REMOVE_CURRENCY, || Box::new(remove_currency())),
+            (STD_ADD_ITEM, || Box::new(add_item())),
+            (STD_REMOVE_ITEM, || Box::new(remove_item())),
+            (STD_CRAFT, || Box::new(craft())),
+            (STD_ADD_STAT, || Box::new(add_stat())),
+            (STD_SET_STAT, || Box::new(set_stat())),
+            (STD_SET_OUTFIT, || Box::new(set_outfit())),
+            (STD_SET_POSE, || Box::new(set_pose())),
+            (STD_ADVANCE_QUEST, || Box::new(advance_quest())),
+            (STD_DISCOVER_CLUE, || Box::new(discover_clue())),
+            (STD_ADVANCE_TIME, || Box::new(advance_time())),
+            (STD_ADVANCE_DAY, || Box::new(advance_day())),
+        ];
+        for (name, make) in entries {
+            if let Some(id) = interner.get(name) {
+                if !registry.contains(id) {
+                    registry.register(id, BoxedHostHandler(make()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    struct BoxedHostHandler(Box<dyn HostHandler>);
+
+    impl HostHandler for BoxedHostHandler {
+        fn arg_kind(&self) -> ArgKind {
+            self.0.arg_kind()
+        }
+
+        fn execute(
+            &self,
+            ctx: &mut HostContext<'_>,
+            effect: Id,
+            arg: Option<Value>,
+        ) -> Result<Vec<EngineEvent>, RuntimeError> {
+            self.0.execute(ctx, effect, arg)
+        }
+
+        fn execute_named(
+            &self,
+            ctx: &mut HostContext<'_>,
+            effect: Id,
+            args: &BTreeMap<Id, Value>,
+        ) -> Result<Vec<EngineEvent>, RuntimeError> {
+            self.0.execute_named(ctx, effect, args)
         }
     }
 }

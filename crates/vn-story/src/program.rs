@@ -853,6 +853,26 @@ impl Program {
         vars.into_iter().collect()
     }
 
+    /// Returns every distinct frame-local variable [`Id`] bound anywhere in this
+    /// program ([`Instruction::Let`] targets and [`LabelDef::params`] formal parameters),
+    /// sorted in ascending [`Id`] order.
+    ///
+    /// Frame-local variables are scoped to subroutine call frames and never write to
+    /// global [`vn_state::GameState`] variables.
+    #[must_use]
+    pub fn local_vars(&self) -> Vec<Id> {
+        let mut vars = BTreeSet::new();
+        for def in self.labels.values() {
+            vars.extend(def.params.iter().copied());
+        }
+        for node in &self.nodes {
+            if let CompiledInstruction::Let { name, .. } = &node.instruction {
+                vars.insert(*name);
+            }
+        }
+        vars.into_iter().collect()
+    }
+
     /// Returns every distinct variable [`Id`] read or written anywhere in this
     /// program (the sorted union of [`Program::written_vars`] and [`Program::read_vars`]).
     #[must_use]

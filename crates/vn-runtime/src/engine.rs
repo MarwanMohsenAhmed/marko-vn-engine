@@ -1,32 +1,33 @@
 //! Core [`Engine`] orchestrator: startup validation, atomic fixed-order stepping,
 //! presence join, achievements, minigames, paired rollback, and save/load coordination.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use vn_actor::ActorCatalog;
 use vn_core::{Id, Interner, Value};
 use vn_save::{LoadOutcome, SaveStore};
 use vn_sim::{Grant, SimCatalog, SimError};
-use vn_state::{GameState, PersistentProfile};
-use vn_story::{Cue, Frame, HostCommand, Input, Program, StoryMachine, StorySnapshot};
+use vn_state::{GameState, PersistentProfile, StageState};
+use vn_story::{Cue, Frame, FrameKind, HostCommand, Input, Program, StoryMachine, StorySnapshot};
 use vn_world::WorldCatalog;
 
 use crate::bundle::ContentBundle;
 use crate::config::{
-    AchievementRewardPolicy, CheckpointPolicy, EngineConfig, PresencePolicy, MAX_ACHIEVEMENTS,
+    AchievementRewardPolicy, CheckpointPolicy, EngineConfig, LoadPolicy, PresencePolicy,
+    MAX_ACHIEVEMENTS,
 };
 use crate::error::{
     ConditionOwner, MinigameBudgetKind, RuntimeError, StartupIssue, StepPhase, VarCatalogOwner,
 };
-use crate::host::{HostContext, HostRegistry};
+use crate::host::{std_builtin, HostContext, HostRegistry};
 use crate::minigame::{
     fork_rng, MinigameFrame, MinigameInput, MinigameOutcome, MinigameRegistry, MinigameSession,
-    MinigameStatus,
+    MinigameSpec, MinigameStatus,
 };
 use crate::rollback::PairedRollback;
 use crate::types::{
-    AchievementDef, ActorPresence, DeferredRewardReason, EngineCommand, EngineEvent, EngineOutput,
-    Mode,
+    AchievementDef, ActorPresence, BacklogEntry, DeferredRewardReason, EngineCommand, EngineEvent,
+    EngineOutput, Mode,
 };
 
 /// Saved pre-entry state held while a minigame session is active so abort, budget-exceeded,
@@ -36,6 +37,7 @@ struct StoryStepResult {
     cues: Vec<Cue>,
     visited: Vec<Id>,
     events: Vec<EngineEvent>,
+    started_minigame: Option<(Id, Box<dyn MinigameSession>, MinigameSpec)>,
 }
 
 struct ValidatedStartup {
@@ -47,13 +49,16 @@ struct ValidatedStartup {
 struct ActiveMinigame {
     id: Id,
     session: Box<dyn MinigameSession>,
+    spec: MinigameSpec,
     steps_taken: u64,
+    elapsed_ms: u64,
     pre_entry_state: GameState,
     pre_entry_story: StorySnapshot,
     pre_entry_frame: Option<Frame>,
     pre_entry_rendered_menu: Option<(Id, Vec<usize>)>,
     pre_entry_profile: PersistentProfile,
     pre_entry_mode: Mode,
+    pre_entry_backlog: VecDeque<BacklogEntry>,
 }
 
 /// Deterministic headless orchestrator owning one running game instance.
@@ -87,6 +92,7 @@ pub struct Engine {
     profile: PersistentProfile,
     story: StoryMachine,
     current_frame: Option<Frame>,
+    backlog: VecDeque<BacklogEntry>,
     rollback: PairedRollback,
     mode: Mode,
     active_minigame: Option<ActiveMinigame>,
@@ -131,11 +137,23 @@ impl Engine {
     }
 
     fn construct(
-        bundle: ContentBundle,
+        mut bundle: ContentBundle,
         config: EngineConfig,
         seed: u64,
         save_store: Option<SaveStore>,
     ) -> Result<Self, RuntimeError> {
+        if let Err(crate::error::RegistryError::LimitExceeded { kind, limit }) =
+            std_builtin::auto_register_interned(&mut bundle.host_registry, &bundle.interner)
+        {
+            return Err(RuntimeError::StartupValidation {
+                issues: vec![StartupIssue::LimitExceeded {
+                    kind,
+                    limit,
+                    actual: limit.saturating_add(1),
+                }],
+            });
+        }
+
         let ValidatedStartup {
             achievements,
             owned_vars,
@@ -161,6 +179,7 @@ impl Engine {
             StepPhase::Startup,
         )?;
 
+        let backlog_capacity = config.backlog_capacity;
         Ok(Self {
             actors: bundle.actors,
             world: bundle.world,
@@ -176,6 +195,7 @@ impl Engine {
             profile: PersistentProfile::new(),
             story,
             current_frame: None,
+            backlog: VecDeque::with_capacity(backlog_capacity),
             rollback,
             mode: Mode::Story,
             active_minigame: None,
@@ -253,6 +273,24 @@ impl Engine {
     #[must_use]
     pub const fn current_frame(&self) -> Option<&Frame> {
         self.current_frame.as_ref()
+    }
+
+    /// Read-only access to the tracked presentation [`StageState`] (background, actors, audio).
+    #[must_use]
+    pub const fn stage(&self) -> &StageState {
+        self.state.stage()
+    }
+
+    /// Read-only access to the dialogue backlog ring buffer (oldest to newest).
+    #[must_use]
+    pub const fn backlog(&self) -> &VecDeque<BacklogEntry> {
+        &self.backlog
+    }
+
+    /// Number of entries currently stored in the dialogue backlog ring buffer.
+    #[must_use]
+    pub fn backlog_len(&self) -> usize {
+        self.backlog.len()
     }
 
     /// Deterministic 64-bit hash of the live [`GameState`].
@@ -453,6 +491,9 @@ impl Engine {
             EngineCommand::CloseScreen => self.exec_close_screen(),
             EngineCommand::StartMinigame { id, params } => self.exec_start_minigame(id, &params),
             EngineCommand::MinigameInput(input) => self.exec_minigame_input(input),
+            EngineCommand::Tick { dt_ms } => {
+                self.exec_minigame_input(MinigameInput::Tick { elapsed_ms: dt_ms })
+            }
             EngineCommand::Save { slot } => self.exec_save(slot),
             EngineCommand::Load { slot } => self.exec_load(slot),
             EngineCommand::Undo => self.exec_undo(),
@@ -468,17 +509,21 @@ impl Engine {
         let legal = match self.mode {
             Mode::Story => !matches!(
                 command,
-                EngineCommand::CloseScreen | EngineCommand::MinigameInput(_)
+                EngineCommand::CloseScreen
+                    | EngineCommand::MinigameInput(_)
+                    | EngineCommand::Tick { .. }
             ),
             Mode::Screen(_) => !matches!(
                 command,
                 EngineCommand::Continue
                     | EngineCommand::Choose(_)
                     | EngineCommand::MinigameInput(_)
+                    | EngineCommand::Tick { .. }
             ),
             Mode::Minigame(_) => matches!(
                 command,
                 EngineCommand::MinigameInput(_)
+                    | EngineCommand::Tick { .. }
                     | EngineCommand::Undo
                     | EngineCommand::Load { .. }
                     | EngineCommand::NewGame { .. }
@@ -540,6 +585,8 @@ impl Engine {
         let pre_profile = self.profile.clone();
         let pre_frame = self.current_frame.clone();
         let pre_rendered_menu = self.story.rendered_menu_snapshot();
+        let pre_backlog = self.backlog.clone();
+        let pre_mode = self.mode;
 
         let result = (|| -> Result<StoryStepResult, RuntimeError> {
             let outcome = self
@@ -561,11 +608,55 @@ impl Engine {
             )?;
             self.run_triggers_and_achievements(&mut dispatched, &mut events)?;
 
+            let started_minigame = if outcome.frame.kind == FrameKind::MinigameRequest {
+                let id = outcome
+                    .frame
+                    .minigame
+                    .ok_or_else(|| RuntimeError::InvalidArgument {
+                        phase: StepPhase::MinigameStart,
+                        effect: None,
+                        reason: "MinigameRequest frame missing minigame ID".to_string(),
+                    })?;
+                if !id.is_valid() || !self.minigame_registry.contains(id) {
+                    return Err(RuntimeError::UnknownMinigame { id });
+                }
+                let child_rng = fork_rng(self.state.rng_mut(), id);
+                let params = &outcome.frame.minigame_params;
+                let create_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.minigame_registry.create(id, params, child_rng)
+                }));
+                let (session, spec) = match create_result {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(Some(source))) => {
+                        return Err(RuntimeError::MinigameFailed {
+                            minigame: id,
+                            phase: StepPhase::MinigameStart,
+                            source,
+                        });
+                    }
+                    Ok(Err(None)) => {
+                        return Err(RuntimeError::UnknownMinigame { id });
+                    }
+                    Err(payload) => {
+                        return Err(RuntimeError::MinigamePanicked {
+                            minigame: id,
+                            phase: StepPhase::MinigameStart,
+                            message: extract_panic_message(payload),
+                        });
+                    }
+                };
+                events.push(EngineEvent::MinigameStarted { minigame: id });
+                Some((id, session, spec))
+            } else {
+                None
+            };
+
             Ok(StoryStepResult {
                 frame: outcome.frame,
                 cues: outcome.cues,
                 visited: outcome.visited,
                 events,
+                started_minigame,
             })
         })();
 
@@ -575,14 +666,36 @@ impl Engine {
                 cues,
                 visited,
                 events,
+                started_minigame,
             }) => {
-                self.current_frame = Some(frame);
-                self.rollback.commit_checkpoint(
-                    &pre_state,
-                    pre_story,
-                    pre_frame,
-                    pre_rendered_menu,
-                );
+                if let Some((id, session, spec)) = started_minigame {
+                    self.active_minigame = Some(ActiveMinigame {
+                        id,
+                        session,
+                        spec,
+                        steps_taken: 0,
+                        elapsed_ms: 0,
+                        pre_entry_state: pre_state,
+                        pre_entry_story: pre_story,
+                        pre_entry_frame: pre_frame,
+                        pre_entry_rendered_menu: pre_rendered_menu,
+                        pre_entry_profile: pre_profile,
+                        pre_entry_mode: pre_mode,
+                        pre_entry_backlog: pre_backlog,
+                    });
+                    self.mode = Mode::Minigame(id);
+                    self.current_frame = Some(frame);
+                } else {
+                    self.record_backlog_if_say(&frame);
+                    self.current_frame = Some(frame);
+                    self.rollback.commit_checkpoint(
+                        &pre_state,
+                        pre_story,
+                        pre_frame,
+                        pre_rendered_menu,
+                        pre_backlog,
+                    );
+                }
                 Ok(self.build_output(cues, visited, events, None))
             }
             Err(err) => {
@@ -592,6 +705,8 @@ impl Engine {
                     pre_profile,
                     pre_frame,
                     pre_rendered_menu,
+                    pre_mode,
+                    pre_backlog,
                 );
                 Err(err)
             }
@@ -607,8 +722,10 @@ impl Engine {
         let pre_profile = self.profile.clone();
         let pre_frame = self.current_frame.clone();
         let pre_rendered_menu = self.story.rendered_menu_snapshot();
+        let pre_backlog = self.backlog.clone();
+        let pre_mode = self.mode;
 
-        let result = (|| -> Result<Vec<EngineEvent>, RuntimeError> {
+        let result = (|| -> Result<(Vec<EngineEvent>, Option<Option<Frame>>), RuntimeError> {
             let mut events = Vec::new();
             let mut dispatched = 0usize;
 
@@ -748,17 +865,38 @@ impl Engine {
             }
 
             self.run_triggers_and_achievements(&mut dispatched, &mut events)?;
-            Ok(events)
+
+            let refreshed_frame = if matches!(
+                self.current_frame.as_ref().map(|f| f.kind),
+                Some(FrameKind::Menu)
+            ) {
+                let rebuilt = self
+                    .story
+                    .reconstruct_frame(&self.state)
+                    .map_err(|source| RuntimeError::Story {
+                        phase: StepPhase::Management,
+                        source,
+                    })?;
+                Some(rebuilt)
+            } else {
+                None
+            };
+
+            Ok((events, refreshed_frame))
         })();
 
         match result {
-            Ok(events) => {
+            Ok((events, refreshed_frame)) => {
+                if let Some(frame) = refreshed_frame {
+                    self.current_frame = frame;
+                }
                 if self.config.checkpoint_policy == CheckpointPolicy::AllMutatingSteps {
                     self.rollback.commit_checkpoint(
                         &pre_state,
                         pre_story,
                         pre_frame,
                         pre_rendered_menu,
+                        pre_backlog,
                     );
                 } else {
                     self.rollback.clear_redo();
@@ -772,6 +910,8 @@ impl Engine {
                     pre_profile,
                     pre_frame,
                     pre_rendered_menu,
+                    pre_mode,
+                    pre_backlog,
                 );
                 Err(err)
             }
@@ -807,7 +947,7 @@ impl Engine {
                     phase,
                 );
                 self.host_registry
-                    .dispatch(&mut ctx, cmd.effect, cmd.args.values().next().cloned())
+                    .dispatch_named(&mut ctx, cmd.effect, &cmd.args)
             }));
             let mut emitted = match dispatch_result {
                 Ok(res) => res?,
@@ -928,6 +1068,27 @@ impl Engine {
         Ok(())
     }
 
+    fn record_backlog_if_say(&mut self, frame: &Frame) {
+        if frame.kind != FrameKind::Say {
+            return;
+        }
+        let (Some(node), Some(text)) = (frame.node, frame.text) else {
+            return;
+        };
+        if self.backlog.len() == self.config.backlog_capacity {
+            let _ = self.backlog.pop_front();
+        }
+        self.backlog.push_back(BacklogEntry {
+            node,
+            speaker: frame.speaker,
+            face: frame.face,
+            text,
+            text_args: frame.text_args.clone(),
+            voice: frame.voice,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn restore_pre_step(
         &mut self,
         pre_state: GameState,
@@ -935,12 +1096,17 @@ impl Engine {
         pre_profile: PersistentProfile,
         pre_frame: Option<Frame>,
         pre_rendered_menu: Option<(Id, Vec<usize>)>,
+        pre_mode: Mode,
+        pre_backlog: VecDeque<BacklogEntry>,
     ) {
         self.state = pre_state;
         let _ = self.story.restore_snapshot(pre_story);
         self.story.restore_rendered_menu(pre_rendered_menu);
         self.profile = pre_profile;
         self.current_frame = pre_frame;
+        self.mode = pre_mode;
+        self.backlog = pre_backlog;
+        self.active_minigame = None;
     }
 
     // -----------------------------------------------------------------------
@@ -962,13 +1128,14 @@ impl Engine {
         let pre_entry_rendered_menu = self.story.rendered_menu_snapshot();
         let pre_entry_profile = self.profile.clone();
         let pre_entry_mode = self.mode;
+        let pre_entry_backlog = self.backlog.clone();
 
         let child_rng = fork_rng(self.state.rng_mut(), id);
         let create_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.minigame_registry.create(id, params, child_rng)
         }));
-        let session = match create_result {
-            Ok(Ok(session)) => session,
+        let (session, spec) = match create_result {
+            Ok(Ok(pair)) => pair,
             Ok(Err(Some(source))) => {
                 self.state = pre_entry_state;
                 return Err(RuntimeError::MinigameFailed {
@@ -994,13 +1161,16 @@ impl Engine {
         self.active_minigame = Some(ActiveMinigame {
             id,
             session,
+            spec,
             steps_taken: 0,
+            elapsed_ms: 0,
             pre_entry_state,
             pre_entry_story,
             pre_entry_frame,
             pre_entry_rendered_menu,
             pre_entry_profile,
             pre_entry_mode,
+            pre_entry_backlog,
         });
         self.mode = Mode::Minigame(id);
 
@@ -1020,17 +1190,57 @@ impl Engine {
             });
         };
 
+        let effective_max_steps = active
+            .spec
+            .max_steps
+            .map_or(self.config.minigame_max_steps, |s| {
+                s.min(self.config.minigame_max_steps)
+            });
+        let effective_step_budget = active
+            .spec
+            .max_work_units_per_step
+            .map_or(self.config.minigame_step_budget, |s| {
+                s.min(self.config.minigame_step_budget)
+            });
+        let effective_max_duration = match (
+            active.spec.max_duration_ms,
+            self.config.minigame_max_duration_ms,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+
         let next_steps = active.steps_taken.saturating_add(1);
-        if next_steps > self.config.minigame_max_steps {
+        if next_steps > effective_max_steps {
             let minigame = active.id;
             self.abort_minigame_to_pre_entry(active);
             return Err(RuntimeError::MinigameBudgetExceeded {
                 minigame,
                 kind: MinigameBudgetKind::TotalSessionSteps,
-                limit: self.config.minigame_max_steps,
+                limit: effective_max_steps,
                 actual: next_steps,
             });
         }
+
+        let next_elapsed_ms = match input {
+            MinigameInput::Tick { elapsed_ms } => {
+                let next = active.elapsed_ms.saturating_add(u64::from(elapsed_ms));
+                if let Some(limit) = effective_max_duration {
+                    if next > limit {
+                        let minigame = active.id;
+                        self.abort_minigame_to_pre_entry(active);
+                        return Err(RuntimeError::MinigameBudgetExceeded {
+                            minigame,
+                            kind: MinigameBudgetKind::MaxDurationMs,
+                            limit,
+                            actual: next,
+                        });
+                    }
+                }
+                next
+            }
+            _ => active.elapsed_ms,
+        };
 
         let step_result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             active.session.step(input)
@@ -1056,18 +1266,19 @@ impl Engine {
             }
         };
 
-        if step_result.work_units > self.config.minigame_step_budget {
+        if step_result.work_units > effective_step_budget {
             let minigame = active.id;
             self.abort_minigame_to_pre_entry(active);
             return Err(RuntimeError::MinigameBudgetExceeded {
                 minigame,
                 kind: MinigameBudgetKind::WorkUnitsPerStep,
-                limit: u64::from(self.config.minigame_step_budget),
+                limit: u64::from(effective_step_budget),
                 actual: u64::from(step_result.work_units),
             });
         }
 
         active.steps_taken = next_steps;
+        active.elapsed_ms = next_elapsed_ms;
         let cues = step_result.frame.cues.clone();
         let mg_frame = step_result.frame;
 
@@ -1089,6 +1300,7 @@ impl Engine {
                             active.pre_entry_story,
                             active.pre_entry_frame,
                             active.pre_entry_rendered_menu,
+                            active.pre_entry_backlog,
                         );
                         Ok(self.build_output(cues, Vec::new(), events, Some(mg_frame)))
                     }
@@ -1160,6 +1372,7 @@ impl Engine {
             pre_entry_rendered_menu,
             pre_entry_profile,
             pre_entry_mode,
+            pre_entry_backlog,
             ..
         } = active;
         self.state = pre_entry_state;
@@ -1168,6 +1381,7 @@ impl Engine {
         self.profile = pre_entry_profile;
         self.current_frame = pre_entry_frame;
         self.mode = pre_entry_mode;
+        self.backlog = pre_entry_backlog;
         self.active_minigame = None;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(session)));
     }
@@ -1264,18 +1478,29 @@ impl Engine {
             }
         }
 
-        // Validate StorySnapshot against current Program (checks program ID, content_hash,
-        // call stack depth, and every return node ID).
-        let mut new_story = StoryMachine::from_snapshot_with_limits(
-            self.story.program().clone(),
-            &loaded_snap,
-            self.config.story_step_limit,
-            self.config.story_max_call_depth,
-        )
+        // Validate StorySnapshot against current Program according to LoadPolicy.
+        let mut new_story = match self.config.load_policy {
+            LoadPolicy::Strict => StoryMachine::from_snapshot_with_limits(
+                self.story.program().clone(),
+                &loaded_snap,
+                self.config.story_step_limit,
+                self.config.story_max_call_depth,
+            ),
+            LoadPolicy::PatchCompatible => StoryMachine::from_snapshot_compatible_with_limits(
+                self.story.program().clone(),
+                &loaded_snap,
+                self.config.story_step_limit,
+                self.config.story_max_call_depth,
+            ),
+        }
         .map_err(|source| RuntimeError::Story {
             phase: StepPhase::Load,
             source,
         })?;
+
+        let current_hash = self.story.program().content_hash();
+        let program_patched = self.config.load_policy == LoadPolicy::PatchCompatible
+            && loaded_snap.program_hash != current_hash;
 
         // Validate scene/anchor consistency with Program.
         validate_loaded_story_position(self.story.program(), &loaded_state, &new_story)?;
@@ -1301,50 +1526,63 @@ impl Engine {
         }
 
         // All validation passed — swap atomically.
+        let previous_stage = self.state.stage().clone();
         self.state = loaded_state;
         self.story = new_story;
         self.mode = Mode::Story;
         self.active_minigame = None;
         self.current_frame = restored_frame;
         self.rollback.clear();
+        self.backlog.clear();
 
         let entry = self.run_generations.entry(slot).or_insert(0);
         *entry = (*entry).max(outcome.generation);
 
-        Ok(self.build_output(
-            Vec::new(),
-            Vec::new(),
-            vec![EngineEvent::GameLoaded {
-                slot,
-                generation: outcome.generation,
-                source: outcome.source,
-                fell_back: outcome.fell_back,
-            }],
-            None,
-        ))
+        let cues = stage_restore_cues(&previous_stage, self.state.stage());
+        let mut events = vec![EngineEvent::GameLoaded {
+            slot,
+            generation: outcome.generation,
+            source: outcome.source,
+            fell_back: outcome.fell_back,
+        }];
+        if program_patched {
+            events.push(EngineEvent::ProgramPatched {
+                program: self.story.program().id(),
+                saved_hash: loaded_snap.program_hash,
+                current_hash,
+            });
+        }
+
+        Ok(self.build_output(cues, Vec::new(), events, None))
     }
 
     fn exec_undo(&mut self) -> Result<EngineOutput, RuntimeError> {
+        let previous_stage = self.state.stage().clone();
         if let Some(active) = self.active_minigame.take() {
             let minigame = active.id;
             self.abort_minigame_to_pre_entry(active);
+            let cues = stage_restore_cues(&previous_stage, self.state.stage());
             return Ok(self.build_output(
-                Vec::new(),
+                cues,
                 Vec::new(),
                 vec![EngineEvent::MinigameAborted { minigame }],
                 None,
             ));
         }
 
-        let restored =
-            self.rollback
-                .undo(&mut self.state, &mut self.story, &mut self.current_frame)?;
+        let restored = self.rollback.undo(
+            &mut self.state,
+            &mut self.story,
+            &mut self.current_frame,
+            &mut self.backlog,
+        )?;
         if !restored {
             return Err(RuntimeError::NothingToUndo);
         }
 
+        let cues = stage_restore_cues(&previous_stage, self.state.stage());
         Ok(self.build_output(
-            Vec::new(),
+            cues,
             Vec::new(),
             vec![EngineEvent::Undone {
                 undo_remaining: self.rollback.undo_len(),
@@ -1355,15 +1593,20 @@ impl Engine {
     }
 
     fn exec_redo(&mut self) -> Result<EngineOutput, RuntimeError> {
-        let restored =
-            self.rollback
-                .redo(&mut self.state, &mut self.story, &mut self.current_frame)?;
+        let previous_stage = self.state.stage().clone();
+        let restored = self.rollback.redo(
+            &mut self.state,
+            &mut self.story,
+            &mut self.current_frame,
+            &mut self.backlog,
+        )?;
         if !restored {
             return Err(RuntimeError::NothingToRedo);
         }
 
+        let cues = stage_restore_cues(&previous_stage, self.state.stage());
         Ok(self.build_output(
-            Vec::new(),
+            cues,
             Vec::new(),
             vec![EngineEvent::Redone {
                 undo_remaining: self.rollback.undo_len(),
@@ -1390,6 +1633,7 @@ impl Engine {
         self.active_minigame = None;
         self.current_frame = None;
         self.rollback.clear();
+        self.backlog.clear();
 
         Ok(self.build_output(
             Vec::new(),
@@ -1527,10 +1771,21 @@ fn validate_startup(
         }
     }
 
-    // 3. Collect known variables (owned ∪ program.referenced_vars ∪ external_vars).
+    // 3. Owned-var write protection: reject direct story Set/AddVar on catalog-owned vars.
     let owned_vars: BTreeSet<Id> = owned_owners.keys().copied().collect();
+    let story_written_vars = bundle.program.written_vars();
+    for &var in &story_written_vars {
+        if let Some(&owner) = owned_owners.get(&var) {
+            issues.push(StartupIssue::StoryWritesOwnedVar { var, owner });
+        }
+    }
+
+    // 3b. Collect known global variables (owned ∪ program.written_vars ∪ external_vars).
+    // Deliberately excludes program.read_vars (so read typos are caught instead of promoted)
+    // and program.local_vars (frame-scoped Let targets and LabelDef formal params cannot be
+    // promoted into global World/Sim/Achievement conditions or minigame/save validation).
     let mut known_vars: BTreeSet<Id> = owned_vars.clone();
-    for var in bundle.program.referenced_vars() {
+    for var in story_written_vars {
         known_vars.insert(var);
     }
     for &var in &bundle.external_vars {
@@ -1541,6 +1796,18 @@ fn validate_startup(
             });
         } else {
             known_vars.insert(var);
+        }
+    }
+
+    // 3c. Verify every variable read by story expressions is declared in known_vars
+    // or bound as a frame-local variable (Let target or LabelDef formal parameter).
+    let story_local_vars: BTreeSet<Id> = bundle.program.local_vars().into_iter().collect();
+    for var in bundle.program.read_vars() {
+        if !known_vars.contains(&var) && !story_local_vars.contains(&var) {
+            issues.push(StartupIssue::UndeclaredConditionVar {
+                var,
+                owner: ConditionOwner::Story,
+            });
         }
     }
 
@@ -1876,4 +2143,38 @@ fn extract_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     } else {
         "non-string panic payload".to_string()
     }
+}
+
+/// Builds deterministic presentation restore cues synchronizing a renderer from `previous`
+/// to `restored` (`HideAll` when clearing previous actors, `Background`, `Show` per actor
+/// in ascending `Id` order, `StopAudio` for stopped channels, and `Audio` for active channels).
+fn stage_restore_cues(previous: &StageState, restored: &StageState) -> Vec<Cue> {
+    if previous.is_empty() && restored.is_empty() {
+        return Vec::new();
+    }
+    let mut cues = Vec::new();
+    if !previous.actors().is_empty() {
+        cues.push(Cue::HideAll);
+    }
+    if let Some(asset) = restored.background() {
+        cues.push(Cue::Background { asset });
+    }
+    for (&actor, entry) in restored.actors() {
+        cues.push(Cue::Show {
+            actor,
+            asset: entry.asset,
+            layer: entry.layer,
+            x: entry.x,
+            y: entry.y,
+        });
+    }
+    for &channel in previous.audio().keys() {
+        if !restored.audio().contains_key(&channel) {
+            cues.push(Cue::StopAudio { channel });
+        }
+    }
+    for (&channel, &cue) in restored.audio() {
+        cues.push(Cue::Audio { channel, cue });
+    }
+    cues
 }

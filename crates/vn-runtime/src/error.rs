@@ -98,6 +98,8 @@ pub enum ConditionOwner {
     Sim,
     /// A specific achievement's unlock condition.
     Achievement(Id),
+    /// A story program expression or condition.
+    Story,
 }
 
 impl fmt::Display for ConditionOwner {
@@ -106,6 +108,7 @@ impl fmt::Display for ConditionOwner {
             Self::World => f.write_str("world"),
             Self::Sim => f.write_str("sim"),
             Self::Achievement(id) => write!(f, "achievement({})", id.raw()),
+            Self::Story => f.write_str("story"),
         }
     }
 }
@@ -135,6 +138,13 @@ pub enum StartupIssue {
         first: VarCatalogOwner,
         /// Second catalog owner.
         second: VarCatalogOwner,
+    },
+    /// The story program directly writes (`Set` / `AddVar`) a catalog-owned variable.
+    StoryWritesOwnedVar {
+        /// Catalog-owned variable ID written by the story program.
+        var: Id,
+        /// Catalog owning the variable.
+        owner: VarCatalogOwner,
     },
     /// A condition expression referenced a variable not owned by any catalog,
     /// not referenced by the story program, and not listed in `external_vars`.
@@ -221,6 +231,13 @@ impl fmt::Display for StartupIssue {
                 write!(
                     f,
                     "owned variable collision on id={}: claimed by {first} and {second}",
+                    var.raw()
+                )
+            }
+            Self::StoryWritesOwnedVar { var, owner } => {
+                write!(
+                    f,
+                    "story program directly writes catalog-owned variable id={} (owned by {owner})",
                     var.raw()
                 )
             }
@@ -389,6 +406,8 @@ pub enum MinigameBudgetKind {
     WorkUnitsPerStep,
     /// Total input steps in the session exceeded `minigame_max_steps`.
     TotalSessionSteps,
+    /// Cumulative logical tick duration exceeded the configured or spec `max_duration_ms`.
+    MaxDurationMs,
 }
 
 /// Unified typed error returned by [`crate::Engine`] construction, stepping, and queries.

@@ -2474,18 +2474,21 @@ fn p0_3_runtime_menu_choice_honors_rendered_snapshot_after_management_command() 
     assert_eq!(menu.frame.as_ref().unwrap().options.len(), 2);
 
     // Spend 60 gold via management command -> v.gold is now 40 (< 100).
-    eng.step(EngineCommand::Buy {
-        shop: shop_cafe,
-        item: item_tea,
-        qty: 1,
-    })
-    .unwrap();
+    // Phase 5 refreshes stale resting menus after management steps so opt.vip is no longer offered.
+    let after_buy = eng
+        .step(EngineCommand::Buy {
+            shop: shop_cafe,
+            item: item_tea,
+            qty: 1,
+        })
+        .unwrap();
     assert_eq!(eng.sim().balance(eng.state(), cur_gold).unwrap(), 40);
+    assert_eq!(after_buy.frame.as_ref().unwrap().options.len(), 1);
 
-    // Choose displayed index 0 -> must execute opt.vip (picked = 1), not silently remap to opt.regular (2).
+    // Choose refreshed index 0 -> executes opt.regular (picked = 2).
     let out = eng.step(EngineCommand::Choose(0)).unwrap();
     assert_eq!(out.frame.as_ref().unwrap().kind, FrameKind::End);
-    assert_eq!(eng.state().get_int(picked), Ok(1));
+    assert_eq!(eng.state().get_int(picked), Ok(2));
 }
 
 #[test]

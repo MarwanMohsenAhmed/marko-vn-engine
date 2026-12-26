@@ -5,7 +5,7 @@
 //! - [`program`]: Immutable, validated [`Program`] content with stable authoring-time
 //!   node [`vn_core::Id`]s, parameterized [`LabelDef`] subroutines, canonical
 //!   [`Program::content_hash`], static read/write variable analysis
-//!   ([`Program::written_vars`], [`Program::read_vars`], [`Program::referenced_vars`]),
+//!   ([`Program::written_vars`], [`Program::read_vars`], [`Program::local_vars`], [`Program::referenced_vars`]),
 //!   and reachability warnings ([`Program::validation_report`]).
 //! - [`machine`]: Pure blocking-instruction [`StoryMachine`] operating over
 //!   [`vn_state::GameState`] and [`vn_state::PersistentProfile`] with strict
