@@ -1,61 +1,90 @@
 {
   "currencies": [
     {
-      "id": "egp",
-      "name_key": "cur.egp.name",
       "balance_var": "egp_bal",
       "default_balance": 250,
-      "max_balance": 9999
+      "id": "egp",
+      "max_balance": 9999,
+      "name_key": "cur.egp.name"
     }
   ],
   "items": [
     {
-      "id": "ing_coffee_dark",
-      "name_key": "item.coffee_dark.name",
-      "description_key": "item.coffee_dark.desc",
-      "icon_asset": "icon_coffee",
+      "base_price": 12,
       "count_var": "ing_coffee_dark_count",
       "default_count": 4,
+      "description_key": "item.coffee_dark.desc",
+      "icon_asset": "icon_coffee",
+      "id": "ing_coffee_dark",
       "max_stack": 20,
-      "base_price": 12,
+      "name_key": "item.coffee_dark.name",
       "sell_permille": 500
     },
     {
-      "id": "ing_cardamom",
-      "name_key": "item.cardamom.name",
-      "description_key": "item.cardamom.desc",
-      "icon_asset": "icon_cardamom",
+      "base_price": 18,
       "count_var": "ing_cardamom_count",
       "default_count": 0,
+      "description_key": "item.cardamom.desc",
+      "icon_asset": "icon_cardamom",
+      "id": "ing_cardamom",
       "max_stack": 20,
-      "base_price": 18,
+      "name_key": "item.cardamom.name",
       "sell_permille": 500
     },
     {
-      "id": "ing_tea_leaf",
-      "name_key": "item.tea_leaf.name",
-      "description_key": "item.tea_leaf.desc",
-      "icon_asset": "icon_tea",
+      "base_price": 6,
       "count_var": "ing_tea_leaf_count",
       "default_count": 4,
+      "description_key": "item.tea_leaf.desc",
+      "icon_asset": "icon_tea",
+      "id": "ing_tea_leaf",
       "max_stack": 20,
-      "base_price": 6,
+      "name_key": "item.tea_leaf.name",
       "sell_permille": 500
     },
     {
-      "id": "drink_plain_coffee",
-      "name_key": "item.plain_coffee.name",
-      "description_key": "item.plain_coffee.desc",
-      "icon_asset": "icon_plain_coffee",
+      "base_price": 25,
       "count_var": "drink_plain_coffee_count",
       "default_count": 0,
+      "description_key": "item.plain_coffee.desc",
+      "icon_asset": "icon_plain_coffee",
+      "id": "drink_plain_coffee",
       "max_stack": 20,
-      "base_price": 25,
+      "name_key": "item.plain_coffee.name",
       "sell_permille": 500
+    }
+  ],
+  "loot_tables": [
+    {
+      "entries": [
+        {
+          "item": "ing_coffee_dark",
+          "kind": "item",
+          "max_qty": 2,
+          "min_qty": 1,
+          "weight": 35
+        },
+        {
+          "currency": "egp",
+          "kind": "currency",
+          "max_qty": 25,
+          "min_qty": 10,
+          "weight": 25
+        },
+        {
+          "item": "ing_cardamom",
+          "kind": "item",
+          "max_qty": 1,
+          "min_qty": 1,
+          "weight": 20
+        }
+      ],
+      "id": "loot_market_crate"
     }
   ],
   "recipes": [
     {
+      "currency_costs": [],
       "id": "brew_plain_coffee",
       "inputs": [
         {
@@ -67,7 +96,6 @@
           "qty": 1
         }
       ],
-      "currency_costs": [],
       "outputs": [
         {
           "item": "drink_plain_coffee",
@@ -79,66 +107,38 @@
   ],
   "shops": [
     {
-      "id": "saber_stall",
-      "name_key": "shop.saber_stall.name",
       "currency": "egp",
       "entries": [
         {
           "item": "ing_coffee_dark",
           "stock": {
-            "kind": "limited",
-            "stock_var": "saber_coffee_stock",
             "default_stock": 8,
-            "max_stock": 8
+            "kind": "limited",
+            "max_stock": 8,
+            "stock_var": "saber_coffee_stock"
           }
         },
         {
           "item": "ing_cardamom",
           "stock": {
-            "kind": "limited",
-            "stock_var": "saber_cardamom_stock",
             "default_stock": 3,
-            "max_stock": 3
+            "kind": "limited",
+            "max_stock": 3,
+            "stock_var": "saber_cardamom_stock"
           }
         },
         {
           "item": "ing_tea_leaf",
           "stock": {
-            "kind": "limited",
-            "stock_var": "saber_tea_stock",
             "default_stock": 10,
-            "max_stock": 10
+            "kind": "limited",
+            "max_stock": 10,
+            "stock_var": "saber_tea_stock"
           }
         }
-      ]
-    }
-  ],
-  "loot_tables": [
-    {
-      "id": "loot_market_crate",
-      "entries": [
-        {
-          "kind": "item",
-          "item": "ing_coffee_dark",
-          "min_qty": 1,
-          "max_qty": 2,
-          "weight": 35
-        },
-        {
-          "kind": "currency",
-          "currency": "egp",
-          "min_qty": 10,
-          "max_qty": 25,
-          "weight": 25
-        },
-        {
-          "kind": "item",
-          "item": "ing_cardamom",
-          "min_qty": 1,
-          "max_qty": 1,
-          "weight": 20
-        }
-      ]
+      ],
+      "id": "saber_stall",
+      "name_key": "shop.saber_stall.name"
     }
   ]
 }

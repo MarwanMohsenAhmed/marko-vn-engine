@@ -2,42 +2,42 @@
   "assets": [
     {
       "id": "bg_cafe_day",
-      "path": "bg_cafe_day.png",
+      "path": "bg_cafe_day.webp",
       "kind": "background"
     },
     {
       "id": "bg_market_day",
-      "path": "bg_market_day.png",
+      "path": "bg_market_day.webp",
       "kind": "background"
     },
     {
       "id": "hosny_tram_uniform",
-      "path": "hosny_tram_uniform.png",
+      "path": "hosny_tram_uniform.webp",
       "kind": "doll_layer"
     },
     {
       "id": "hosny_casual",
-      "path": "hosny_casual.png",
+      "path": "hosny_casual.webp",
       "kind": "doll_layer"
     },
     {
       "id": "hosny_neutral",
-      "path": "hosny_neutral.png",
+      "path": "hosny_neutral.webp",
       "kind": "doll_layer"
     },
     {
       "id": "hosny_happy",
-      "path": "hosny_happy.png",
+      "path": "hosny_happy.webp",
       "kind": "doll_layer"
     },
     {
       "id": "saber_apron",
-      "path": "saber_apron.png",
+      "path": "saber_apron.webp",
       "kind": "doll_layer"
     },
     {
       "id": "saber_neutral",
-      "path": "saber_neutral.png",
+      "path": "saber_neutral.webp",
       "kind": "doll_layer"
     },
     {
@@ -62,22 +62,22 @@
     },
     {
       "id": "icon_coffee",
-      "path": "icon_coffee.png",
+      "path": "icon_coffee.webp",
       "kind": "other"
     },
     {
       "id": "icon_cardamom",
-      "path": "icon_cardamom.png",
+      "path": "icon_cardamom.webp",
       "kind": "other"
     },
     {
       "id": "icon_tea",
-      "path": "icon_tea.png",
+      "path": "icon_tea.webp",
       "kind": "other"
     },
     {
       "id": "icon_plain_coffee",
-      "path": "icon_plain_coffee.png",
+      "path": "icon_plain_coffee.webp",
       "kind": "other"
     }
   ]

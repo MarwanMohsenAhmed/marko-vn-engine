@@ -32,12 +32,12 @@
   "asset_root": "assets",
   "asset_budgets": {
     "policy": "error",
-    "total_max_bytes": 1048576,
+    "total_max_bytes": 8388608,
     "per_kind_max_bytes": {
-      "background": 262144,
-      "doll_layer": 262144,
-      "audio": 262144,
-      "other": 262144
+      "background": 2097152,
+      "doll_layer": 2097152,
+      "audio": 4194304,
+      "other": 1048576
     }
   }
 }

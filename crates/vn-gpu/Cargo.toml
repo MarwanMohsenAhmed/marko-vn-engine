@@ -7,7 +7,8 @@ description = "Cross-platform wgpu + WGSL GPU renderer for vn-ui draw lists (Win
 [dependencies]
 vn-ui = { path = "../vn-ui" }
 vn-media = { path = "../vn-media" }
-wgpu = "24"
+wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.12"
 pollster = "0.4"
+unicode-segmentation = "1"

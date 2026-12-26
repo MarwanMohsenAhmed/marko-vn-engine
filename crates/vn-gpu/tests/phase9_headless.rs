@@ -132,6 +132,7 @@ fn hostile_unbalanced_clips_non_finite_rects_and_zero_viewport_never_panic() {
             color: Color::rgb(255, 255, 255),
             align: Align::Start,
             direction: Direction::Ltr,
+            reveal_clusters: None,
         },
     ];
     let rgba = gpu
@@ -157,6 +158,7 @@ fn text_cache_r8_lru_evicts_least_recently_used_entry() {
             color: Color::rgb(255, 255, 255),
             align: Align::Start,
             direction: Direction::Ltr,
+            reveal_clusters: None,
         }]
     };
     let clear = Color::rgb(0, 0, 0);
@@ -207,15 +209,22 @@ fn arabic_lam_alef_ligature_reveal_is_cluster_stable() {
         color: Color::rgb(255, 255, 255),
         align: Align::Start,
         direction: Direction::Rtl,
+        reveal_clusters: None,
     }];
     let clear = Color::rgb(0, 0, 0);
 
     let r1 = gpu
         .render_to_rgba_with_reveals(&cmd, &[(0, 1)], clear, 300, 100)
         .unwrap();
+    let layout_count_after_1 = gpu.layout_cache_len();
     let r2 = gpu
         .render_to_rgba_with_reveals(&cmd, &[(0, 2)], clear, 300, 100)
         .unwrap();
+    assert_eq!(
+        gpu.layout_cache_len(),
+        layout_count_after_1,
+        "layout cache must not grow across typewriter reveal steps"
+    );
     let rfull = gpu
         .render_to_rgba_with_reveals(&cmd, &[], clear, 300, 100)
         .unwrap();

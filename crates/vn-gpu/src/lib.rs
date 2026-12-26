@@ -19,8 +19,9 @@ use std::hash::Hash;
 
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::{
-    Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache,
+    Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use vn_media::DecodedImage;
 use vn_ui::{Align, Color, Direction, DrawCmd, Icon, Rect};
 use wgpu::util::DeviceExt;
@@ -97,6 +98,16 @@ struct TextShapeReq<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LayoutCacheKey {
+    text: String,
+    size_bits: u32,
+    width_bits: u32,
+    height_bits: u32,
+    align: Align,
+    direction: Direction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct TextCacheKey {
     text: String,
     size_bits: u32,
@@ -106,6 +117,8 @@ struct TextCacheKey {
     direction: Direction,
     reveal_chars: Option<usize>,
 }
+
+const DEFAULT_LAYOUT_CACHE_MAX_ENTRIES: usize = 64;
 
 struct CachedTextTex {
     tex_id: u64,
@@ -481,11 +494,12 @@ fn request_adapter(
         (wgpu::PowerPreference::LowPower, true),
     ];
     for (power_preference, force_fallback_adapter) in attempts {
-        if let Some(adapter) =
+        if let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference,
                 compatible_surface,
                 force_fallback_adapter,
+                apply_limit_buckets: false,
             }))
         {
             return Ok(adapter);
@@ -540,12 +554,31 @@ fn pick_surface_config(
         alpha_mode,
         view_formats: vec![],
         desired_maximum_frame_latency: 2,
+        color_space: wgpu::SurfaceColorSpace::default(),
     })
 }
 
-fn build_font_system(fonts: Option<Vec<Vec<u8>>>) -> FontSystem {
-    match fonts {
-        None => FontSystem::new(),
+struct FontConfig<'a> {
+    blobs: Option<Vec<Vec<u8>>>,
+    locale: Option<&'a str>,
+}
+
+fn build_font_system(config: FontConfig<'_>) -> FontSystem {
+    let locale_tag = config
+        .locale
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("en-US");
+    match config.blobs {
+        None => {
+            if config.locale.is_some() {
+                let mut db = cosmic_text::fontdb::Database::new();
+                db.load_system_fonts();
+                FontSystem::new_with_locale_and_db(locale_tag.to_string(), db)
+            } else {
+                FontSystem::new()
+            }
+        }
         Some(blobs) => {
             let mut db = cosmic_text::fontdb::Database::new();
             for bytes in blobs {
@@ -559,7 +592,7 @@ fn build_font_system(fonts: Option<Vec<Vec<u8>>>) -> FontSystem {
             if let Some(family) = first_family {
                 db.set_sans_serif_family(family);
             }
-            FontSystem::new_with_locale_and_db("en-US".to_string(), db)
+            FontSystem::new_with_locale_and_db(locale_tag.to_string(), db)
         }
     }
 }
@@ -579,8 +612,8 @@ fn build_pipelines(
 
     let rect_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("rect layout"),
-        bind_group_layouts: &[globals_bgl],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(globals_bgl)],
+        immediate_size: 0,
     });
     let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("rect pipeline"),
@@ -588,7 +621,7 @@ fn build_pipelines(
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_rect"),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<RectInstance>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &wgpu::vertex_attr_array![
@@ -597,7 +630,7 @@ fn build_pipelines(
                     2 => Uint32x4,
                     3 => Uint32x2
                 ],
-            }],
+            })],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -613,14 +646,14 @@ fn build_pipelines(
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     });
 
     let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("quad layout"),
-        bind_group_layouts: &[globals_bgl, tex_bgl],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(globals_bgl), Some(tex_bgl)],
+        immediate_size: 0,
     });
     let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("quad pipeline"),
@@ -628,7 +661,7 @@ fn build_pipelines(
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_quad"),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<QuadInstance>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &wgpu::vertex_attr_array![
@@ -637,7 +670,7 @@ fn build_pipelines(
                     2 => Float32x4,
                     3 => Uint32
                 ],
-            }],
+            })],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -653,14 +686,14 @@ fn build_pipelines(
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     });
 
     let icon_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("icon layout"),
-        bind_group_layouts: &[globals_bgl],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(globals_bgl)],
+        immediate_size: 0,
     });
     let icon_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("icon pipeline"),
@@ -668,14 +701,14 @@ fn build_pipelines(
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_icon"),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<IconInstance>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &wgpu::vertex_attr_array![
                     0 => Float32x4,
                     1 => Float32x4
                 ],
-            }],
+            })],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -691,7 +724,7 @@ fn build_pipelines(
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     });
 
@@ -700,8 +733,8 @@ fn build_pipelines(
 
 /// Hardware GPU renderer for [`vn_ui::DrawCmd`] lists.
 pub struct GpuRenderer {
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
+    instance: Option<wgpu::Instance>,
+    adapter: Option<wgpu::Adapter>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface: Option<wgpu::Surface<'static>>,
@@ -724,6 +757,7 @@ pub struct GpuRenderer {
     next_tex_id: u64,
     images: LruCache<String, GpuImage>,
     text_cache: LruCache<TextCacheKey, CachedTextTex>,
+    layout_cache: LruCache<LayoutCacheKey, Buffer>,
     font_system: FontSystem,
     swash: SwashCache,
     adapter_label: String,
@@ -733,7 +767,7 @@ pub struct GpuRenderer {
 impl GpuRenderer {
     /// Create a headless offscreen GPU renderer using the system font database.
     pub fn new_headless(width: u32, height: u32) -> Result<Self, GpuError> {
-        Self::new_headless_inner(width, height, None)
+        Self::new_headless_inner(width, height, None, None)
     }
 
     /// Create a headless offscreen GPU renderer using only the supplied TTF/OTF
@@ -743,19 +777,42 @@ impl GpuRenderer {
         height: u32,
         fonts: Vec<Vec<u8>>,
     ) -> Result<Self, GpuError> {
-        Self::new_headless_inner(width, height, Some(fonts))
+        Self::new_headless_inner(width, height, Some(fonts), None)
+    }
+
+    /// Create a headless offscreen GPU renderer using only the supplied TTF/OTF
+    /// font blobs and an explicit BCP-47 shaping locale (e.g. `"ar-EG"`,
+    /// `"fr-FR"`, `"zh-Hans"`, `"zh-Hant"`, `"ja"`, `"ko"`).
+    pub fn new_headless_with_fonts_and_locale(
+        width: u32,
+        height: u32,
+        fonts: Vec<Vec<u8>>,
+        locale: &str,
+    ) -> Result<Self, GpuError> {
+        Self::new_headless_inner(width, height, Some(fonts), Some(locale))
     }
 
     fn new_headless_inner(
         width: u32,
         height: u32,
         fonts: Option<Vec<Vec<u8>>>,
+        locale: Option<&str>,
     ) -> Result<Self, GpuError> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = request_adapter(&instance, None)?;
         let target_format = wgpu::TextureFormat::Rgba8Unorm;
-        let mut renderer =
-            Self::from_adapter(instance, adapter, None, target_format, width, height, fonts)?;
+        let mut renderer = Self::from_adapter(
+            instance,
+            adapter,
+            None,
+            target_format,
+            width,
+            height,
+            FontConfig {
+                blobs: fonts,
+                locale,
+            },
+        )?;
         let (w, h) = renderer.clamp_dims(width, height);
         renderer.ensure_offscreen(w, h);
         Ok(renderer)
@@ -768,7 +825,7 @@ impl GpuRenderer {
         width: u32,
         height: u32,
     ) -> Result<Self, GpuError> {
-        Self::new_windowed_inner(target, width, height, None)
+        Self::new_windowed_inner(target, width, height, None, None)
     }
 
     /// Create a windowed GPU renderer targeting `surface_target` using only the
@@ -779,7 +836,20 @@ impl GpuRenderer {
         height: u32,
         fonts: Vec<Vec<u8>>,
     ) -> Result<Self, GpuError> {
-        Self::new_windowed_inner(target, width, height, Some(fonts))
+        Self::new_windowed_inner(target, width, height, Some(fonts), None)
+    }
+
+    /// Create a windowed GPU renderer targeting `surface_target` using only the
+    /// supplied TTF/OTF font blobs and an explicit BCP-47 shaping locale (e.g.
+    /// `"ar-EG"`, `"fr-FR"`, `"zh-Hans"`, `"zh-Hant"`, `"ja"`, `"ko"`).
+    pub fn new_windowed_with_fonts_and_locale(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+        fonts: Vec<Vec<u8>>,
+        locale: &str,
+    ) -> Result<Self, GpuError> {
+        Self::new_windowed_inner(target, width, height, Some(fonts), Some(locale))
     }
 
     fn new_windowed_inner(
@@ -787,8 +857,9 @@ impl GpuRenderer {
         width: u32,
         height: u32,
         fonts: Option<Vec<Vec<u8>>>,
+        locale: Option<&str>,
     ) -> Result<Self, GpuError> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
             .create_surface(target)
             .map_err(|e| GpuError(format!("create_surface: {e}")))?;
@@ -805,7 +876,10 @@ impl GpuRenderer {
             target_format,
             config.width,
             config.height,
-            fonts,
+            FontConfig {
+                blobs: fonts,
+                locale,
+            },
         )?;
         let (w, h) = renderer.clamp_dims(config.width, config.height);
         let mut config = config;
@@ -818,6 +892,34 @@ impl GpuRenderer {
         Ok(renderer)
     }
 
+    /// Create a GPU renderer sharing an existing `wgpu::Device` and `wgpu::Queue`
+    /// (e.g. from `eframe`/`egui_wgpu::RenderState`) for zero-copy texture rendering.
+    pub fn from_shared_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        fonts: Option<Vec<Vec<u8>>>,
+        locale: Option<&str>,
+    ) -> Result<Self, GpuError> {
+        Self::init_with_device(
+            None,
+            None,
+            device,
+            queue,
+            None,
+            target_format,
+            width,
+            height,
+            "shared wgpu device".to_string(),
+            FontConfig {
+                blobs: fonts,
+                locale,
+            },
+        )
+    }
+
     fn from_adapter(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
@@ -825,22 +927,48 @@ impl GpuRenderer {
         target_format: wgpu::TextureFormat,
         width: u32,
         height: u32,
-        fonts: Option<Vec<Vec<u8>>>,
+        font_config: FontConfig<'_>,
     ) -> Result<Self, GpuError> {
         let info = adapter.get_info();
         let adapter_label = format!("{} ({:?})", info.name, info.backend);
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("vn-gpu device"),
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("vn-gpu device"),
+            required_features: wgpu::Features::empty(),
+            required_limits:
+                wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+        }))
         .map_err(|e| GpuError(format!("request_device: {e}")))?;
 
+        Self::init_with_device(
+            Some(instance),
+            Some(adapter),
+            device,
+            queue,
+            surface,
+            target_format,
+            width,
+            height,
+            adapter_label,
+            font_config,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_with_device(
+        instance: Option<wgpu::Instance>,
+        adapter: Option<wgpu::Adapter>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        surface: Option<wgpu::Surface<'static>>,
+        target_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        adapter_label: String,
+        font_config: FontConfig<'_>,
+    ) -> Result<Self, GpuError> {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vn-gpu shaders"),
             source: wgpu::ShaderSource::Wgsl(SHADERS.into()),
@@ -909,7 +1037,7 @@ impl GpuRenderer {
             label: Some("vn-gpu linear sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
@@ -946,7 +1074,8 @@ impl GpuRenderer {
             next_tex_id: 0,
             images: LruCache::new(DEFAULT_IMAGE_CACHE_BUDGET),
             text_cache: LruCache::new(DEFAULT_TEXT_CACHE_BUDGET),
-            font_system: build_font_system(fonts),
+            layout_cache: LruCache::new(DEFAULT_LAYOUT_CACHE_MAX_ENTRIES),
+            font_system: build_font_system(font_config),
             swash: SwashCache::new(),
             adapter_label,
             offscreen: None,
@@ -985,6 +1114,11 @@ impl GpuRenderer {
     /// Number of loaded font faces in the shaping database.
     pub fn font_count(&self) -> usize {
         self.font_system.db().faces().count()
+    }
+
+    /// Active BCP-47 locale configured on the shaping font system.
+    pub fn font_locale(&self) -> &str {
+        self.font_system.locale()
     }
 
     /// Total number of persistent instance buffer allocations since creation
@@ -1052,11 +1186,15 @@ impl GpuRenderer {
         width: u32,
         height: u32,
     ) -> Result<(), GpuError> {
-        let surface = self
-            .instance
+        let (Some(instance), Some(adapter)) = (&self.instance, &self.adapter) else {
+            return Err(GpuError(
+                "cannot attach a window surface to a shared-device renderer".to_string(),
+            ));
+        };
+        let surface = instance
             .create_surface(target)
             .map_err(|e| GpuError(format!("create_surface: {e}")))?;
-        let caps = surface.get_capabilities(&self.adapter);
+        let caps = surface.get_capabilities(adapter);
         let max_dim = self.max_texture_dim();
         let config = pick_surface_config(&caps, Some(self.target_format), width, height, max_dim)?;
         if config.format != self.target_format {
@@ -1190,15 +1328,22 @@ impl GpuRenderer {
         self.text_cache.len()
     }
 
-    /// Clear all cached R8 shaped-text textures.
-    pub fn clear_text_cache(&mut self) {
-        self.text_cache.clear();
+    /// Number of shaped full-paragraph buffers held in the reveal-independent layout cache.
+    pub fn layout_cache_len(&self) -> usize {
+        self.layout_cache.len()
     }
 
-    /// Clear both the GPU image cache and the R8 shaped-text cache.
+    /// Clear all cached R8 shaped-text textures and shaped paragraph layout buffers.
+    pub fn clear_text_cache(&mut self) {
+        self.text_cache.clear();
+        self.layout_cache.clear();
+    }
+
+    /// Clear both the GPU image cache and the R8 shaped-text/layout caches.
     pub fn clear_caches(&mut self) {
         self.images.clear();
         self.text_cache.clear();
+        self.layout_cache.clear();
     }
 
     fn upload_rgba_texture(
@@ -1364,26 +1509,42 @@ impl GpuRenderer {
             ));
         }
 
-        let metrics = Metrics::new(size, size * 1.35);
-        let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_size(&mut self.font_system, Some(inner_w), Some(rect_h));
-
-        let cosmic_align = match (align, direction) {
-            (Align::Center, _) => cosmic_text::Align::Center,
-            (Align::Start, Direction::Ltr) | (Align::End, Direction::Rtl) => {
-                cosmic_text::Align::Left
-            }
-            (Align::Start, Direction::Rtl) | (Align::End, Direction::Ltr) => {
-                cosmic_text::Align::Right
-            }
+        let layout_key = LayoutCacheKey {
+            text: text.to_string(),
+            size_bits: size.to_bits(),
+            width_bits: inner_w.to_bits(),
+            height_bits: rect_h.to_bits(),
+            align,
+            direction,
         };
 
-        let attrs = Attrs::new().family(Family::SansSerif);
-        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
-        for line in &mut buffer.lines {
-            line.set_align(Some(cosmic_align));
+        if self.layout_cache.get_touch(&layout_key).is_none() {
+            let metrics = Metrics::new(size, size * 1.35);
+            let mut buffer = Buffer::new(&mut self.font_system, metrics);
+            buffer.set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
+            buffer.set_size(&mut self.font_system, Some(inner_w), Some(rect_h));
+
+            let cosmic_align = match (align, direction) {
+                (Align::Center, _) => cosmic_text::Align::Center,
+                (Align::Start, Direction::Ltr) | (Align::End, Direction::Rtl) => {
+                    cosmic_text::Align::Left
+                }
+                (Align::Start, Direction::Rtl) | (Align::End, Direction::Ltr) => {
+                    cosmic_text::Align::Right
+                }
+            };
+
+            let attrs = Attrs::new().family(Family::SansSerif);
+            buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+            for line in &mut buffer.lines {
+                line.set_align(Some(cosmic_align));
+            }
+            buffer.shape_until_scroll(&mut self.font_system, false);
+            self.layout_cache.insert(layout_key.clone(), buffer, 1);
         }
-        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let max_dim = self.max_texture_dim();
+        let buffer = self.layout_cache.get_touch(&layout_key)?;
 
         // Compute per-logical-line byte cutoffs for glyph-cluster reveal.
         // Shaping always runs on the full string so Arabic contextual joining,
@@ -1393,16 +1554,16 @@ impl GpuRenderer {
             let mut cutoffs = Vec::with_capacity(buffer.lines.len());
             for line in &buffer.lines {
                 let line_text = line.text();
-                let line_chars = line_text.chars().count();
+                let line_graphemes = line_text.graphemes(true).count();
                 if remaining == 0 {
                     cutoffs.push(Some(0));
-                } else if remaining >= line_chars {
+                } else if remaining >= line_graphemes {
                     cutoffs.push(None);
                     // Account for the line break separator between lines.
-                    remaining = remaining.saturating_sub(line_chars + 1);
+                    remaining = remaining.saturating_sub(line_graphemes + 1);
                 } else {
                     let byte_idx = line_text
-                        .char_indices()
+                        .grapheme_indices(true)
                         .nth(remaining)
                         .map(|(b, _)| b)
                         .unwrap_or(line_text.len());
@@ -1413,7 +1574,6 @@ impl GpuRenderer {
             cutoffs
         });
 
-        let max_dim = self.max_texture_dim();
         let lines = buffer.layout_runs().count().max(1) as f32;
         let tex_w = (inner_w.ceil() as u32).clamp(1, max_dim);
         let tex_h = ((lines * size * 1.35).ceil().max(size * 1.6) as u32).clamp(1, max_dim);
@@ -1669,6 +1829,7 @@ impl GpuRenderer {
                     color,
                     align,
                     direction,
+                    reveal_clusters,
                 } => {
                     if text.is_empty() {
                         continue;
@@ -1684,7 +1845,8 @@ impl GpuRenderer {
                         .iter()
                         .rev()
                         .find(|(idx, _)| *idx == cmd_idx)
-                        .map(|(_, count)| *count);
+                        .map(|(_, count)| *count)
+                        .or(*reveal_clusters);
                     if reveal_chars == Some(0) {
                         continue;
                     }
@@ -1780,6 +1942,7 @@ impl GpuRenderer {
                 label: Some("vn-gpu main pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_col),
@@ -1789,6 +1952,7 @@ impl GpuRenderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
             let mut current_scissor = full_scissor;
@@ -1873,21 +2037,37 @@ impl GpuRenderer {
             .as_ref()
             .ok_or_else(|| GpuError("no surface attached".to_string()))?;
         let frame = match surface.get_current_texture() {
-            Ok(f) => f,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 if let Some(cfg) = &self.surface_config {
                     surface.configure(&self.device, cfg);
                 }
                 return Ok(());
             }
-            Err(e) => return Err(GpuError(format!("surface error: {e}"))),
+            other => return Err(GpuError(format!("surface error: {other:?}"))),
         };
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         self.encode_frame(&view, cmds, reveals, clear, width, height);
-        frame.present();
+        self.queue.present(frame);
         Ok(())
+    }
+
+    /// Render `cmds` directly into a caller-owned `wgpu::TextureView` (zero CPU readback),
+    /// ideal for embedding inside `egui_wgpu` / `eframe` on a shared `wgpu::Device`.
+    pub fn render_to_texture_view(
+        &mut self,
+        view: &wgpu::TextureView,
+        cmds: &[DrawCmd],
+        reveals: &[(usize, usize)],
+        clear: Color,
+        width: u32,
+        height: u32,
+    ) {
+        let (w, h) = self.clamp_dims(width, height);
+        self.encode_frame(view, cmds, reveals, clear, w, h);
     }
 
     /// Render `cmds` offscreen on the GPU and read back tightly packed RGBA8 pixels.
@@ -1962,12 +2142,14 @@ impl GpuRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv()
             .map_err(|e| GpuError(format!("readback channel: {e}")))?
             .map_err(|e| GpuError(format!("map_async: {e}")))?;
 
-        let data = slice.get_mapped_range();
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError(format!("map range: {e}")))?;
         let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
         for row in 0..h {
             let start = (row * padded_row) as usize;
@@ -1996,7 +2178,7 @@ impl GpuRenderer {
             .3
             .clone();
         self.encode_frame(&view, cmds, &[], clear, w, h);
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 }
 
@@ -2402,6 +2584,7 @@ mod tests {
             color: Color::rgb(255, 255, 255),
             align: Align::Start,
             direction: Direction::Rtl,
+            reveal_clusters: None,
         }];
         let clear = Color::rgb(0, 0, 0);
 
@@ -2467,6 +2650,7 @@ mod tests {
             color: Color::rgb(255, 255, 255),
             align: Align::Start,
             direction: Direction::Rtl,
+            reveal_clusters: None,
         }];
         let rmulti = gpu.render_to_rgba(&multi_cmd, clear, 400, 140).unwrap();
         let multi_pts = lit_coords(&rmulti);
@@ -2500,6 +2684,7 @@ mod tests {
             color: Color::rgb(255, 255, 255),
             align: Align::End,
             direction: Direction::Rtl,
+            reveal_clusters: None,
         }];
         gpu.render_offscreen_sync(&end_cmd, clear, 400, 140);
         assert_eq!(
@@ -2523,6 +2708,7 @@ mod tests {
             present_modes: vec![wgpu::PresentMode::Fifo],
             alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
             usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format_capabilities: vec![],
         };
         assert!(pick_surface_config(&empty_formats, None, 800, 600, 4096).is_err());
 
@@ -2531,6 +2717,7 @@ mod tests {
             present_modes: vec![wgpu::PresentMode::Fifo],
             alpha_modes: vec![],
             usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format_capabilities: vec![],
         };
         assert!(pick_surface_config(&empty_alpha, None, 800, 600, 4096).is_err());
 
@@ -2543,6 +2730,7 @@ mod tests {
             present_modes: vec![wgpu::PresentMode::Fifo],
             alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
             usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format_capabilities: vec![],
         };
         let cfg = pick_surface_config(&valid, None, 0, 99999, 2048).unwrap();
         assert_eq!(cfg.format, wgpu::TextureFormat::Bgra8Unorm);

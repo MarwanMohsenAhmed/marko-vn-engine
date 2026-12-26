@@ -5,11 +5,11 @@
 //! Windows, Linux, and macOS.
 
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
-use rodio::{Decoder, OutputStream, Sink, Source};
+use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 
 use crate::backend::AudioBackend;
 use crate::types::{clamp_volume, AudioChannel, AudioError};
@@ -34,9 +34,54 @@ impl FileAssetLoader {
     }
 }
 
+fn validate_contained_audio_path(root: &Path, track: &str) -> Result<PathBuf, AudioError> {
+    if track.is_empty() || track.contains('\0') {
+        return Err(AudioError::Backend {
+            message: format!("invalid audio asset path '{track}'"),
+        });
+    }
+    let rel = Path::new(track);
+    if rel.is_absolute() {
+        return Err(AudioError::Backend {
+            message: format!("audio asset path must be relative: '{track}'"),
+        });
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AudioError::Backend {
+                    message: format!("audio asset path escapes root directory: '{track}'"),
+                });
+            }
+        }
+    }
+    // Also reject backslash parent traversal on Unix hosts where `\` is not a separator.
+    if track.split(['/', '\\']).any(|seg| seg == "..")
+        || (track.len() >= 2
+            && track.as_bytes()[0].is_ascii_alphabetic()
+            && track.as_bytes()[1] == b':')
+    {
+        return Err(AudioError::Backend {
+            message: format!("audio asset path escapes root directory: '{track}'"),
+        });
+    }
+
+    let joined = root.join(rel);
+    if let (Ok(canon_root), Ok(canon_target)) = (root.canonicalize(), joined.canonicalize()) {
+        if !canon_target.starts_with(&canon_root) {
+            return Err(AudioError::Backend {
+                message: format!("resolved audio asset path escapes root directory: '{track}'"),
+            });
+        }
+        return Ok(canon_target);
+    }
+    Ok(joined)
+}
+
 impl AudioAssetLoader for FileAssetLoader {
     fn load_bytes(&self, track: &str) -> Result<Vec<u8>, AudioError> {
-        let path = self.root.join(track);
+        let path = validate_contained_audio_path(&self.root, track)?;
         std::fs::read(&path).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 AudioError::AssetNotFound {
@@ -117,8 +162,8 @@ impl RodioBackend {
         let worker = thread::Builder::new()
             .name("vn-audio-rodio".to_string())
             .spawn(move || {
-                let (_stream, handle) = match OutputStream::try_default() {
-                    Ok(pair) => pair,
+                let sink_handle = match DeviceSinkBuilder::open_default_sink() {
+                    Ok(handle) => handle,
                     Err(err) => {
                         let _ = init_tx.send(Err(AudioError::Backend {
                             message: format!("failed to open default audio output: {err}"),
@@ -127,17 +172,9 @@ impl RodioBackend {
                     }
                 };
 
-                let mut sinks: [Option<Sink>; 4] = [None, None, None, None];
+                let mut sinks: [Option<Player>; 4] = [None, None, None, None];
                 for slot in &mut sinks {
-                    match Sink::try_new(&handle) {
-                        Ok(sink) => *slot = Some(sink),
-                        Err(err) => {
-                            let _ = init_tx.send(Err(AudioError::Backend {
-                                message: format!("failed to create rodio sink: {err}"),
-                            }));
-                            return;
-                        }
-                    }
+                    *slot = Some(Player::connect_new(sink_handle.mixer()));
                 }
 
                 if init_tx.send(Ok(())).is_err() {
@@ -161,10 +198,7 @@ impl RodioBackend {
                                         reason: err.to_string(),
                                     }
                                 })?;
-                                let new_sink =
-                                    Sink::try_new(&handle).map_err(|err| AudioError::Backend {
-                                        message: format!("failed to allocate rodio sink: {err}"),
-                                    })?;
+                                let new_sink = Player::connect_new(sink_handle.mixer());
                                 new_sink.set_volume(clamp_volume(gain));
                                 if looping {
                                     new_sink.append(decoder.repeat_infinite());
@@ -208,7 +242,8 @@ impl RodioBackend {
                             let _ = reply.send(Ok(()));
                         }
                         WorkerMsg::IsFinished { channel, reply } => {
-                            let finished = sinks[channel.index()].as_ref().is_none_or(Sink::empty);
+                            let finished =
+                                sinks[channel.index()].as_ref().is_none_or(Player::empty);
                             let _ = reply.send(finished);
                         }
                         WorkerMsg::Shutdown => {
@@ -318,5 +353,38 @@ impl AudioBackend for RodioBackend {
             return false;
         }
         reply_rx.recv().unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_asset_loader_rejects_traversal_and_absolute_paths() {
+        let root = std::env::temp_dir().join("vn_audio_traversal_test");
+        let _ = std::fs::create_dir_all(&root);
+        let loader = FileAssetLoader::new(&root);
+
+        for bad in [
+            "",
+            "../secret.ogg",
+            "..\\secret.ogg",
+            "sub/../../secret.ogg",
+            "/etc/passwd",
+            "C:\\Windows\\System32\\cmd.exe",
+            "a\0b.ogg",
+        ] {
+            let err = loader
+                .load_bytes(bad)
+                .expect_err("traversal path must be rejected");
+            assert!(
+                matches!(err, AudioError::Backend { .. }),
+                "expected Backend error for {bad:?}, got {err:?}"
+            );
+        }
+
+        let valid = loader.load_bytes("missing.ogg");
+        assert!(matches!(valid, Err(AudioError::AssetNotFound { .. })));
     }
 }

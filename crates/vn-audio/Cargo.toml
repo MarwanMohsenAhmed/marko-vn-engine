@@ -12,7 +12,7 @@ android = []
 [dependencies]
 vn-core = { path = "../vn-core" }
 vn-story = { path = "../vn-story" }
-rodio = { version = "0.20", optional = true }
+rodio = { version = "0.23", optional = true }
 
 [dev-dependencies]
 vn-runtime = { path = "../vn-runtime" }

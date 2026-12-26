@@ -14,6 +14,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod richtext;
+
 /// Sanitize a non-negative `f32` value (non-finite or negative becomes `0.0`).
 #[inline]
 fn sanitize_non_neg(v: f32) -> f32 {
@@ -465,6 +467,17 @@ pub enum Widget {
         /// Whether the toggle can be activated.
         enabled: bool,
     },
+    /// Single-line editable text input (e.g. player name entry).
+    TextInput {
+        /// Current logical-order text value.
+        value: String,
+        /// Placeholder shown dimmed when `value` is empty.
+        placeholder: String,
+        /// Cursor position in Unicode scalar values.
+        cursor: usize,
+        /// Whether the input can receive focus and edits.
+        enabled: bool,
+    },
     /// Image by asset id (resolved by vn-media in the shell).
     Image {
         /// Asset id.
@@ -609,6 +622,30 @@ impl Node {
             ..Self::container(id, Layout::Stack, Vec::new())
         }
     }
+    /// Single-line text input node with fixed height.
+    pub fn text_input(
+        id: &str,
+        value: &str,
+        placeholder: &str,
+        cursor: usize,
+        enabled: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            widget: Widget::TextInput {
+                value: value.into(),
+                placeholder: placeholder.into(),
+                cursor,
+                enabled,
+            },
+            layout: Layout::Column,
+            size: Size::Fixed(48.0),
+            padding: 10.0,
+            gap: 0.0,
+            children: Vec::new(),
+        }
+    }
+
     /// Image node filling its rect.
     pub fn image(id: &str, asset: &str, cover: bool) -> Self {
         Self {
@@ -730,6 +767,7 @@ impl Node {
             Widget::Button { enabled: true, .. }
                 | Widget::Slider { enabled: true, .. }
                 | Widget::Toggle { enabled: true, .. }
+                | Widget::TextInput { enabled: true, .. }
         )
     }
 }
@@ -753,6 +791,63 @@ pub fn resolve<'a>(root: &'a Node, viewport: Rect, direction: Direction) -> Vec<
     let mut out = Vec::new();
     resolve_into(root, viewport, direction, 0, None, &mut out);
     out
+}
+
+/// Optional shell-supplied text measurement hook so layout height matches shaped output
+/// (e.g. `cosmic-text` / native shapers) instead of fixed estimates.
+pub trait TextMeasurer {
+    /// Returns `(width, height)` in logical pixels for `text` wrapped to `max_width`.
+    fn measure_text(
+        &self,
+        text: &str,
+        font_size: f32,
+        max_width: f32,
+        direction: Direction,
+    ) -> (f32, f32);
+}
+
+/// Lay out `root` inside `viewport` shrunk by `safe_area` with HiDPI `scale_factor`
+/// and optional [`TextMeasurer`] hook. Non-finite or non-positive `scale_factor`
+/// falls back safely to `1.0`.
+pub fn resolve_with_measurer<'a>(
+    root: &'a Node,
+    viewport: Rect,
+    safe_area: SafeAreaInsets,
+    direction: Direction,
+    scale_factor: f32,
+    measurer: Option<&dyn TextMeasurer>,
+) -> Vec<Placed<'a>> {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let scaled_view = Rect::new(
+        viewport.x / scale,
+        viewport.y / scale,
+        (viewport.w / scale).max(0.0),
+        (viewport.h / scale).max(0.0),
+    );
+    let mut placed = resolve_with_safe_area(root, scaled_view, safe_area, direction);
+    if let Some(m) = measurer {
+        for item in &mut placed {
+            if let Widget::Label { text, size, .. } = &item.node.widget {
+                let (_, h) = m.measure_text(text, *size, item.rect.w.max(1.0), direction);
+                if h.is_finite() && h > item.rect.h {
+                    item.rect.h = h;
+                }
+            }
+        }
+    }
+    if (scale - 1.0).abs() > f32::EPSILON {
+        for item in &mut placed {
+            item.rect.x *= scale;
+            item.rect.y *= scale;
+            item.rect.w *= scale;
+            item.rect.h *= scale;
+        }
+    }
+    placed
 }
 
 /// Lay out `root` inside `viewport` shrunk by `safe_area`, honoring `direction`.
@@ -1027,9 +1122,10 @@ pub enum DrawCmd {
         /// Cover-crop instead of letterbox-fit.
         cover: bool,
     },
-    /// Shaped text run; shell shapes logical-order text.
+    /// Shaped text run; shell shapes full logical-order text so contextual joining,
+    /// ligatures, and line breaks remain stable across typewriter reveals.
     Text {
-        /// Text.
+        /// Full logical-order UTF-8 text.
         text: String,
         /// Destination rect.
         rect: Rect,
@@ -1041,6 +1137,8 @@ pub enum DrawCmd {
         align: Align,
         /// Paragraph direction.
         direction: Direction,
+        /// Optional grapheme-cluster reveal cap for pre-shaped typewriter reveal.
+        reveal_clusters: Option<usize>,
     },
     /// Crisp monoline vector icon centered in `rect`.
     Icon {
@@ -1186,17 +1284,14 @@ pub fn draw_list(
                 color,
                 reveal_chars,
             } => {
-                let visible = match reveal_chars {
-                    Some(n) => slice_reveal_chars(text, *n).to_string(),
-                    None => text.clone(),
-                };
                 cmds.push(DrawCmd::Text {
-                    text: visible,
+                    text: text.clone(),
                     rect: item.rect,
                     size: *size,
                     color: color.unwrap_or(theme.text),
                     align: *align,
                     direction,
+                    reveal_clusters: *reveal_chars,
                 });
             }
             Widget::Button {
@@ -1386,6 +1481,7 @@ pub fn draw_list(
                         color: ink,
                         align: Align::Start,
                         direction,
+                        reveal_clusters: None,
                     });
                 } else {
                     cmds.push(DrawCmd::Text {
@@ -1395,6 +1491,7 @@ pub fn draw_list(
                         color: ink,
                         align: Align::Center,
                         direction,
+                        reveal_clusters: None,
                     });
                 }
             }
@@ -1593,8 +1690,44 @@ pub fn draw_list(
                         color: if *enabled { theme.text } else { theme.text_dim },
                         align: Align::Start,
                         direction,
+                        reveal_clusters: None,
                     });
                 }
+            }
+            Widget::TextInput {
+                value,
+                placeholder,
+                cursor: _,
+                enabled,
+            } => {
+                let r = item.rect;
+                let focused = state.focused.as_deref() == Some(item.node.id.as_str());
+                let border_col = if focused { theme.accent } else { theme.border };
+                cmds.push(DrawCmd::simple_rect(
+                    r,
+                    theme.panel,
+                    6.0,
+                    Some((border_col, theme.border_width)),
+                ));
+                let pad = 10.0;
+                let text_rect = Rect::new(r.x + pad, r.y, (r.w - pad * 2.0).max(1.0), r.h);
+                let (shown, color) = if value.is_empty() {
+                    (placeholder.as_str(), theme.text_dim)
+                } else {
+                    (
+                        value.as_str(),
+                        if *enabled { theme.text } else { theme.text_dim },
+                    )
+                };
+                cmds.push(DrawCmd::Text {
+                    text: shown.to_string(),
+                    rect: text_rect,
+                    size: theme.button_text_size,
+                    color,
+                    align: Align::Start,
+                    direction,
+                    reveal_clusters: None,
+                });
             }
             Widget::Image {
                 asset,
@@ -1793,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn label_reveal_chars_utf8_safe() {
+    fn label_reveal_clusters_preserved_without_preslicing() {
         let lbl = Node::label("ar", AR_TITLE, 24.0, Align::Start).with_reveal_chars(Some(4));
         let placed = resolve(&lbl, Rect::new(0.0, 0.0, 400.0, 60.0), Direction::Rtl);
         let cmds = draw_list(
@@ -1803,32 +1936,24 @@ mod tests {
             Direction::Rtl,
         );
         match &cmds[0] {
-            DrawCmd::Text { text, .. } => {
-                assert_eq!(text.chars().count(), 4);
-                assert_eq!(text, "\u{0645}\u{0642}\u{0647}\u{0649}");
+            DrawCmd::Text {
+                text,
+                reveal_clusters,
+                ..
+            } => {
+                assert_eq!(text, AR_TITLE);
+                assert_eq!(*reveal_clusters, Some(4));
             }
             other => panic!("expected Text cmd, got {other:?}"),
         }
 
-        let zero = Node::label("z", AR_TITLE, 24.0, Align::Start).with_reveal_chars(Some(0));
-        let placed_z = resolve(&zero, Rect::new(0.0, 0.0, 400.0, 60.0), Direction::Rtl);
-        let cmds_z = draw_list(
-            &placed_z,
-            &Theme::default(),
-            &UiState::default(),
-            Direction::Rtl,
+        // Utility helper remains UTF-8 safe for non-GPU callers.
+        assert_eq!(
+            slice_reveal_chars(AR_TITLE, 4),
+            "\u{0645}\u{0642}\u{0647}\u{0649}"
         );
-        assert!(matches!(&cmds_z[0], DrawCmd::Text { text, .. } if text.is_empty()));
-
-        let full = Node::label("f", AR_TITLE, 24.0, Align::Start).with_reveal_chars(Some(999));
-        let placed_f = resolve(&full, Rect::new(0.0, 0.0, 400.0, 60.0), Direction::Rtl);
-        let cmds_f = draw_list(
-            &placed_f,
-            &Theme::default(),
-            &UiState::default(),
-            Direction::Rtl,
-        );
-        assert!(matches!(&cmds_f[0], DrawCmd::Text { text, .. } if text == AR_TITLE));
+        assert!(slice_reveal_chars(AR_TITLE, 0).is_empty());
+        assert_eq!(slice_reveal_chars(AR_TITLE, 999), AR_TITLE);
     }
 
     #[test]
@@ -1875,5 +2000,54 @@ mod tests {
             })
             .collect();
         assert_eq!(icons, vec![Icon::Custom(42), Icon::Custom(99)]);
+    }
+
+    #[test]
+    fn text_measurer_scale_factor_and_text_input() {
+        struct FixedMeasurer;
+        impl TextMeasurer for FixedMeasurer {
+            fn measure_text(
+                &self,
+                _text: &str,
+                _font_size: f32,
+                _max_width: f32,
+                _direction: Direction,
+            ) -> (f32, f32) {
+                (120.0, 96.0)
+            }
+        }
+
+        let tree = Node::container(
+            "root",
+            Layout::Column,
+            vec![
+                Node::label("lbl", "wrapped", 20.0, Align::Start),
+                Node::text_input("name", "", "Enter name", 0, true),
+            ],
+        );
+        let placed = resolve_with_measurer(
+            &tree,
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+            SafeAreaInsets::default(),
+            Direction::Ltr,
+            2.0,
+            Some(&FixedMeasurer),
+        );
+        let lbl = placed.iter().find(|p| p.node.id == "lbl").unwrap();
+        assert_eq!(lbl.rect.h, 192.0);
+
+        let inp = placed.iter().find(|p| p.node.id == "name").unwrap();
+        assert!(inp.node.is_interactive());
+
+        let cmds = draw_list(
+            &placed,
+            &Theme::default(),
+            &UiState::default(),
+            Direction::Ltr,
+        );
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::Text { text, .. } if text == "Enter name"
+        )));
     }
 }

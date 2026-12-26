@@ -149,6 +149,11 @@ impl<'a> HostContext<'a> {
         self.state
     }
 
+    /// Simultaneous read access to [`SimCatalog`] and mutable access to [`GameState`].
+    pub fn sim_and_state_mut(&mut self) -> (&SimCatalog, &mut GameState) {
+        (self.sim, self.state)
+    }
+
     /// Read-only access to [`PersistentProfile`].
     #[must_use]
     pub fn profile(&self) -> &PersistentProfile {

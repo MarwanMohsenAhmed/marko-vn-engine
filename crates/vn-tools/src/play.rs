@@ -202,6 +202,21 @@ pub fn run_playthrough_with_options(
     run_playthrough_compiled(&compiled, script_path, options)
 }
 
+/// Builds a [`HostRegistry`] populated with all built-in `required_effects` bindings
+/// declared on `compiled`. Canonical `std.*` effects are auto-registered by
+/// [`vn_runtime::Engine::new`].
+#[must_use]
+pub fn build_builtin_host_registry(compiled: &CompiledProject) -> HostRegistry {
+    let mut host_registry = HostRegistry::new();
+    let interner = &compiled.interner;
+    for decl in &compiled.effect_declarations {
+        if let (Some(effect_id), Some(spec)) = (interner.get(&decl.id), &decl.builtin) {
+            register_builtin(&mut host_registry, effect_id, spec, interner);
+        }
+    }
+    host_registry
+}
+
 /// Executes a playthrough script JSON file against an already-compiled [`CompiledProject`].
 pub fn run_playthrough_compiled(
     compiled: &CompiledProject,

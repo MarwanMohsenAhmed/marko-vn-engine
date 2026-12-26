@@ -1,7 +1,6 @@
 //! Project v1 raw AST types with source spans and strict JSON loaders.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use vn_core::Value;
@@ -761,13 +760,13 @@ pub(crate) struct RawProject {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn read_and_parse_json(
+    vfs: &dyn crate::vfs::VirtualFs,
     root: &Path,
     rel_file: &str,
     required: bool,
     diags: &mut Diagnostics,
 ) -> Option<SpannedJson> {
-    let full = root.join(rel_file);
-    if !full.exists() {
+    if !vfs.exists(root, rel_file) {
         if required {
             diags.push(Diagnostic::error(
                 code::IO_READ_ERROR,
@@ -780,7 +779,7 @@ pub(crate) fn read_and_parse_json(
         }
         return None;
     }
-    let bytes = match fs::read(&full) {
+    let bytes = match vfs.read_bytes(root, rel_file) {
         Ok(b) => b,
         Err(e) => {
             diags.push(Diagnostic::error(
@@ -1078,54 +1077,63 @@ fn parse_arg_kind(s: &str) -> Option<ArgKind> {
 // Project loader
 // ---------------------------------------------------------------------------
 
-/// Loads and parses all project v1 JSON files from `project_root`, collecting all syntax and
-/// schema diagnostics without panicking.
-pub(crate) fn load_raw_project(project_root: &Path, diags: &mut Diagnostics) -> Option<RawProject> {
-    let manifest_json = read_and_parse_json(project_root, "project.json", true, diags)?;
+/// Loads and parses all project v1 JSON files from `project_root` through `vfs`, collecting all
+/// syntax and schema diagnostics without panicking.
+pub(crate) fn load_raw_project(
+    project_root: &Path,
+    vfs: &dyn crate::vfs::VirtualFs,
+    diags: &mut Diagnostics,
+) -> Option<RawProject> {
+    let manifest_json = read_and_parse_json(vfs, project_root, "project.json", true, diags)?;
     let mut manifest = parse_manifest(&manifest_json, diags)?;
 
-    if let Some(vj) = read_and_parse_json(project_root, "vars.json", false, diags) {
+    if let Some(vj) = read_and_parse_json(vfs, project_root, "vars.json", false, diags) {
         parse_vars_object("vars.json", "vars", &vj, &mut manifest.var_defaults, diags);
     }
 
     let (story, graph) = match &manifest.story_source {
         StorySource::StoryFile(f) => {
-            let s = read_and_parse_json(project_root, f, true, diags)
+            let s = read_and_parse_json(vfs, project_root, f, true, diags)
                 .and_then(|j| parse_story(f, &j, diags));
             (s, None)
         }
         StorySource::GraphFile(f) => {
-            let g = read_and_parse_json(project_root, f, true, diags)
+            let g = read_and_parse_json(vfs, project_root, f, true, diags)
                 .and_then(|j| parse_graph(f, &j, diags));
             (None, g)
         }
     };
 
-    let actors = read_and_parse_json(project_root, "catalogs/actors.json", false, diags)
+    let actors = read_and_parse_json(vfs, project_root, "catalogs/actors.json", false, diags)
         .map(|j| parse_actors("catalogs/actors.json", &j, diags))
         .unwrap_or_default();
 
-    let world = read_and_parse_json(project_root, "catalogs/world.json", false, diags)
+    let world = read_and_parse_json(vfs, project_root, "catalogs/world.json", false, diags)
         .map(|j| parse_world("catalogs/world.json", &j, diags))
         .unwrap_or_default();
 
-    let sim = read_and_parse_json(project_root, "catalogs/sim.json", false, diags)
+    let sim = read_and_parse_json(vfs, project_root, "catalogs/sim.json", false, diags)
         .map(|j| parse_sim("catalogs/sim.json", &j, diags))
         .unwrap_or_default();
 
-    let achievements =
-        read_and_parse_json(project_root, "catalogs/achievements.json", false, diags)
-            .map(|j| parse_achievements("catalogs/achievements.json", &j, diags))
-            .unwrap_or_default();
+    let achievements = read_and_parse_json(
+        vfs,
+        project_root,
+        "catalogs/achievements.json",
+        false,
+        diags,
+    )
+    .map(|j| parse_achievements("catalogs/achievements.json", &j, diags))
+    .unwrap_or_default();
 
-    let assets_json_exists = project_root.join("assets/assets.json").exists();
+    let assets_json_exists = vfs.exists(project_root, "assets/assets.json");
     let (assets, auto_assets_used) = if manifest.auto_assets || !assets_json_exists {
         (
             discover_assets(project_root, &manifest.asset_root, diags),
             true,
         )
     } else {
-        let list = read_and_parse_json(project_root, "assets/assets.json", false, diags)
+        let list = read_and_parse_json(vfs, project_root, "assets/assets.json", false, diags)
             .map(|j| parse_assets("assets/assets.json", &j, diags))
             .unwrap_or_default();
         (list, false)
@@ -1134,7 +1142,7 @@ pub(crate) fn load_raw_project(project_root: &Path, diags: &mut Diagnostics) -> 
     let mut locales = BTreeMap::new();
     for locale in &manifest.locales {
         let rel = format!("i18n/{locale}.json");
-        if let Some(j) = read_and_parse_json(project_root, &rel, true, diags) {
+        if let Some(j) = read_and_parse_json(vfs, project_root, &rel, true, diags) {
             if let Some(tbl) = parse_locale(&rel, locale, &j, diags) {
                 locales.insert(locale.clone(), tbl);
             }

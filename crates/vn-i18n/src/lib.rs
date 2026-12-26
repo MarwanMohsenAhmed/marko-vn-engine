@@ -1,7 +1,8 @@
 //! `vn-i18n` — localization sub-engine for the Marko VN Engine.
 //!
 //! Resolves *which* string to show: locale catalogs, configurable fallback chains,
-//! Arabic CLDR six-form plural selection, grammatical gender variants, placeholder
+//! CLDR plural selection (Arabic 6-form, French/Romance, Slavic, CJK/SE-Asian
+//! invariant, and default one/other), grammatical gender variants, placeholder
 //! extraction, and Unicode BiDi-isolated interpolation with `{{` / `}}` escaping.
 //!
 //! This crate has zero third-party dependencies and no UI or media coupling;
@@ -117,20 +118,25 @@ impl Gender {
     }
 }
 
-/// CLDR plural category. Arabic uses all six; English uses one/other.
+/// CLDR plural category.
+///
+/// Arabic uses all six forms; Slavic languages use one/few/many; French,
+/// Portuguese, Spanish, Italian, and Catalan distinguish one/many/other;
+/// CJK and SE-Asian invariant languages always use `Other`; English and most
+/// other languages use one/other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Plural {
-    /// Arabic: `n = 0`.
+    /// E.g. Arabic `n = 0`.
     Zero,
-    /// `n = 1`.
+    /// Singular form (exact rule depends on locale; e.g. French `0` and `1`).
     One,
-    /// Arabic: `n = 2`.
+    /// E.g. Arabic `n = 2`.
     Two,
-    /// Arabic: `n % 100 in 3..=10`.
+    /// E.g. Arabic `n % 100 in 3..=10`, Slavic `n % 10 in 2..=4` (excluding `12..=14`).
     Few,
-    /// Arabic: `n % 100 in 11..=99`.
+    /// E.g. Arabic `n % 100 in 11..=99`, French/Romance exact millions, Slavic others.
     Many,
-    /// Everything else.
+    /// General/fallback category (and the sole category for CJK/SE-Asian invariant locales).
     Other,
 }
 
@@ -147,7 +153,7 @@ impl Plural {
     }
 }
 
-/// CLDR plural category for `n` in `locale` (integer rules).
+/// CLDR plural category for `n` in `locale` (integer cardinal rules).
 #[must_use]
 pub fn plural_category(locale: &Locale, n: u64) -> Plural {
     match locale.language() {
@@ -161,6 +167,59 @@ pub fn plural_category(locale: &Locale, n: u64) -> Plural {
                 _ => Plural::Other,
             },
         },
+        // French and Brazilian Portuguese treat 0 and 1 as `One`; CLDR uses `Many`
+        // for exact millions (>= 1_000_000).
+        "fr" => match n {
+            0 | 1 => Plural::One,
+            _ if n.is_multiple_of(1_000_000) => Plural::Many,
+            _ => Plural::Other,
+        },
+        "pt" => {
+            let is_european = locale.code() == "pt-pt";
+            if (!is_european && n <= 1) || (is_european && n == 1) {
+                Plural::One
+            } else if n != 0 && n.is_multiple_of(1_000_000) {
+                Plural::Many
+            } else {
+                Plural::Other
+            }
+        }
+        // Romance languages with `one` for 1 and `many` for exact millions.
+        "es" | "it" | "ca" => {
+            if n == 1 {
+                Plural::One
+            } else if n != 0 && n.is_multiple_of(1_000_000) {
+                Plural::Many
+            } else {
+                Plural::Other
+            }
+        }
+        // CJK & SE-Asian languages with no grammatical plural inflection.
+        "zh" | "ja" | "ko" | "vi" | "th" | "id" | "ms" | "my" | "km" | "lo" => Plural::Other,
+        // East Slavic integer cardinal rules.
+        "ru" | "uk" | "be" => {
+            let m10 = n % 10;
+            let m100 = n % 100;
+            if m10 == 1 && m100 != 11 {
+                Plural::One
+            } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) {
+                Plural::Few
+            } else {
+                Plural::Many
+            }
+        }
+        // Polish integer cardinal rules.
+        "pl" => {
+            let m10 = n % 10;
+            let m100 = n % 100;
+            if n == 1 {
+                Plural::One
+            } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) {
+                Plural::Few
+            } else {
+                Plural::Many
+            }
+        }
         _ => {
             if n == 1 {
                 Plural::One
@@ -1001,5 +1060,66 @@ mod tests {
         assert!(extract_placeholders("Empty {}").is_err());
         assert!(extract_placeholders("DigitStart {123}").is_err());
         assert!(extract_placeholders("Nested {a{b}}").is_err());
+    }
+
+    #[test]
+    fn multilingual_cldr_plural_rules() {
+        // French: 0 and 1 are One, exact millions are Many, rest are Other.
+        let fr = Locale::new("fr-FR");
+        assert_eq!(plural_category(&fr, 0), Plural::One);
+        assert_eq!(plural_category(&fr, 1), Plural::One);
+        assert_eq!(plural_category(&fr, 2), Plural::Other);
+        assert_eq!(plural_category(&fr, 1_000_000), Plural::Many);
+        assert_eq!(plural_category(&fr, 1_000_001), Plural::Other);
+
+        // Portuguese: BR treats 0/1 as One; PT-PT treats only 1 as One.
+        assert_eq!(plural_category(&Locale::new("pt-BR"), 0), Plural::One);
+        assert_eq!(plural_category(&Locale::new("pt-PT"), 0), Plural::Other);
+        assert_eq!(plural_category(&Locale::new("pt-PT"), 1), Plural::One);
+        assert_eq!(
+            plural_category(&Locale::new("pt-PT"), 2_000_000),
+            Plural::Many
+        );
+
+        // Spanish / Italian: 1 is One, exact millions are Many.
+        for code in ["es", "it", "ca"] {
+            let loc = Locale::new(code);
+            assert_eq!(plural_category(&loc, 0), Plural::Other);
+            assert_eq!(plural_category(&loc, 1), Plural::One);
+            assert_eq!(plural_category(&loc, 2), Plural::Other);
+            assert_eq!(plural_category(&loc, 1_000_000), Plural::Many);
+        }
+
+        // CJK & SE-Asian invariant languages: always Other.
+        for code in [
+            "zh", "zh-Hans", "zh-Hant", "ja", "ko", "vi", "th", "id", "ms",
+        ] {
+            let loc = Locale::new(code);
+            for n in [0, 1, 2, 5, 11, 100] {
+                assert_eq!(plural_category(&loc, n), Plural::Other, "{code} n={n}");
+            }
+        }
+
+        // East Slavic (Russian/Ukrainian/Belarusian).
+        for code in ["ru", "uk", "be"] {
+            let loc = Locale::new(code);
+            assert_eq!(plural_category(&loc, 0), Plural::Many);
+            assert_eq!(plural_category(&loc, 1), Plural::One);
+            assert_eq!(plural_category(&loc, 2), Plural::Few);
+            assert_eq!(plural_category(&loc, 5), Plural::Many);
+            assert_eq!(plural_category(&loc, 11), Plural::Many);
+            assert_eq!(plural_category(&loc, 21), Plural::One);
+            assert_eq!(plural_category(&loc, 22), Plural::Few);
+            assert_eq!(plural_category(&loc, 25), Plural::Many);
+        }
+
+        // Polish.
+        let pl = Locale::new("pl");
+        assert_eq!(plural_category(&pl, 0), Plural::Many);
+        assert_eq!(plural_category(&pl, 1), Plural::One);
+        assert_eq!(plural_category(&pl, 2), Plural::Few);
+        assert_eq!(plural_category(&pl, 5), Plural::Many);
+        assert_eq!(plural_category(&pl, 12), Plural::Many);
+        assert_eq!(plural_category(&pl, 22), Plural::Few);
     }
 }

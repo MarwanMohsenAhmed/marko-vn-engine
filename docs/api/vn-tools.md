@@ -16,7 +16,6 @@
 | `diagnostic` | `crates/vn-tools/src/diagnostic.rs` | Structured, deterministically sorted diagnostics for content validation and compilation. |
 | `error` | `crates/vn-tools/src/error.rs` | Typed top-level errors for `vn-tools` with `std::error::Error::source()` chaining. |
 | `graph` | `crates/vn-tools/src/graph.rs` | Node graph validator and compiler lowering `RawGraph` into `RawStory`. |
-| `i18n` | `crates/vn-tools/src/i18n.rs` | Localization (`i18n`) table representation, placeholder parsing, and cross-locale validation. |
 | `json` | `crates/vn-tools/src/json.rs` | Strict, span-tracking, hostile-input-safe JSON parser and deterministic JSON writer. |
 | `play` | `crates/vn-tools/src/play.rs` | Headless deterministic playthrough runner executing JSON scripts against a real [`vn_runtime::Engine`]. |
 | `schema` | `crates/vn-tools/src/schema.rs` | Project v1 raw AST types with source spans and strict JSON loaders. |

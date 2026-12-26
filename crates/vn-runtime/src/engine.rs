@@ -483,6 +483,154 @@ impl Engine {
     }
 
     // -----------------------------------------------------------------------
+    // Editor / debugger hooks & rollback barrier (GAP-1)
+    // -----------------------------------------------------------------------
+
+    /// Clears both undo and redo rollback stacks, preventing subsequent `Undo`
+    /// commands from crossing committed RNG, shop, or loot boundaries (`GAP-1`).
+    pub fn rollback_barrier(&mut self) {
+        self.rollback.clear();
+    }
+
+    /// Directly overrides a variable in [`GameState`] for editor/debugger testing.
+    ///
+    /// Clears pending redo history so rollback stays consistent with the override.
+    pub fn set_var_override(&mut self, var: Id, value: Value) -> Result<(), RuntimeError> {
+        self.state
+            .set(var, value)
+            .map_err(|source| RuntimeError::InvalidArgument {
+                phase: StepPhase::Management,
+                effect: None,
+                reason: source.to_string(),
+            })?;
+        self.rollback.clear_redo();
+        Ok(())
+    }
+
+    /// Removes a variable override from [`GameState`] if present, returning its previous value.
+    pub fn clear_var_override(&mut self, var: Id) -> Option<Value> {
+        let removed = self.state.remove(var);
+        if removed.is_some() {
+            self.rollback.clear_redo();
+        }
+        removed
+    }
+
+    /// Jumps story execution directly to `node` inside the loaded [`Program`] (editor debug hook).
+    ///
+    /// Clears the subroutine call stack, active frame, and rollback history, then advances
+    /// atomically from `node` until the next resting frame. Restores prior state on error.
+    pub fn jump_to_node(&mut self, node: Id) -> Result<EngineOutput, RuntimeError> {
+        if !self.story.program().contains(node) {
+            return Err(RuntimeError::Story {
+                phase: StepPhase::StoryAdvance,
+                source: vn_story::StoryError::UnknownNode { node },
+            });
+        }
+        let pre_state = self.state.clone();
+        let pre_story = self.story.to_snapshot();
+        let pre_profile = self.profile.clone();
+        let pre_frame = self.current_frame.clone();
+        let pre_rendered_menu = self.story.rendered_menu_snapshot();
+        let pre_mode = self.mode;
+        let pre_backlog = self.backlog.clone();
+
+        let snap = StorySnapshot {
+            program: self.story.program().id().raw(),
+            program_hash: self.story.program().content_hash(),
+            call_stack: Vec::new(),
+            ended: false,
+        };
+        if let Err(source) = self
+            .state
+            .set_position(Some(self.story.program().id()), Some(node))
+        {
+            return Err(RuntimeError::InvalidArgument {
+                phase: StepPhase::StoryAdvance,
+                effect: None,
+                reason: source.to_string(),
+            });
+        }
+        if let Err(source) = self.story.restore_snapshot(&snap) {
+            self.restore_pre_step(
+                pre_state,
+                &pre_story,
+                pre_profile,
+                pre_frame,
+                pre_rendered_menu,
+                pre_mode,
+                pre_backlog,
+            );
+            return Err(RuntimeError::Story {
+                phase: StepPhase::StoryAdvance,
+                source,
+            });
+        }
+        self.current_frame = None;
+        self.mode = Mode::Story;
+        self.active_minigame = None;
+
+        if let Ok(Some(frame)) = self.story.reconstruct_frame(&self.state) {
+            self.current_frame = Some(frame);
+            self.rollback.clear();
+            return Ok(self.build_output(Vec::new(), vec![node], Vec::new(), None));
+        }
+
+        match self.exec_story_step(Input::Continue) {
+            Ok(output) => {
+                self.rollback.clear();
+                Ok(output)
+            }
+            Err(err) => {
+                self.restore_pre_step(
+                    pre_state,
+                    &pre_story,
+                    pre_profile,
+                    pre_frame,
+                    pre_rendered_menu,
+                    pre_mode,
+                    pre_backlog,
+                );
+                Err(err)
+            }
+        }
+    }
+
+    /// Hot-reloads `program` while preserving compatible [`GameState`] and call frames.
+    ///
+    /// Returns `Ok(true)` if the new program's [`Program::content_hash`] differed and was
+    /// swapped in, or `Ok(false)` if unchanged. On incompatibility, leaves the running
+    /// engine completely untouched and returns an error.
+    pub fn hot_reload_program(&mut self, program: Program) -> Result<bool, RuntimeError> {
+        let old_hash = self.story.program().content_hash();
+        let new_hash = program.content_hash();
+        if old_hash == new_hash {
+            return Ok(false);
+        }
+        let snapshot = self.story.to_snapshot();
+        let mut next_story = StoryMachine::from_snapshot_compatible_with_limits(
+            program,
+            &snapshot,
+            self.config.story_step_limit,
+            self.config.story_max_call_depth,
+        )
+        .map_err(|source| RuntimeError::Story {
+            phase: StepPhase::Load,
+            source,
+        })?;
+        let rebuilt_frame = next_story
+            .reconstruct_frame(&self.state)
+            .map_err(|source| RuntimeError::Story {
+                phase: StepPhase::Load,
+                source,
+            })?;
+        self.story = next_story;
+        self.current_frame = rebuilt_frame;
+        self.rollback.clear();
+        Ok(true)
+    }
+
+    // -----------------------------------------------------------------------
     // Main atomic step entry point
     // -----------------------------------------------------------------------
 

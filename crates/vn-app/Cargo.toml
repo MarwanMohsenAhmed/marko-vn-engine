@@ -1,0 +1,18 @@
+[package]
+name = "vn-app"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone reference game player shell for the Marko VN Engine (winit + vn-gpu + vn-ui + vn-runtime)"
+
+[dependencies]
+vn-audio = { path = "../vn-audio", features = ["desktop"] }
+vn-core = { path = "../vn-core" }
+vn-i18n = { path = "../vn-i18n" }
+vn-story = { path = "../vn-story" }
+vn-runtime = { path = "../vn-runtime" }
+vn-tools = { path = "../vn-tools" }
+vn-ui = { path = "../vn-ui" }
+vn-gpu = { path = "../vn-gpu" }
+vn-media = { path = "../vn-media" }
+vn-editor-core = { path = "../vn-editor-core" }
+winit = "0.30.13"

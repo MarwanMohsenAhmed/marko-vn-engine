@@ -3,7 +3,7 @@
 //! and atomic deterministic manifest packing (`pack_assets`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1086,7 +1086,7 @@ pub fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<(), ToolError> 
 
     #[cfg(unix)]
     {
-        if let Ok(dir) = File::open(parent) {
+        if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
     }

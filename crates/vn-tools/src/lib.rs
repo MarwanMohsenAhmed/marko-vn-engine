@@ -26,10 +26,14 @@ pub mod diagnostic;
 pub mod error;
 mod graph;
 pub mod json;
+pub mod mvn;
 pub mod play;
 pub mod schema;
 mod staging;
+pub mod ui_schema;
+pub mod vfs;
 pub mod voice;
+pub mod writer;
 
 pub use crate::assets::{
     decoded_rgba_ram_bytes, hash_asset_bytes, parse_image_dimensions, write_atomic_bytes,
@@ -37,18 +41,23 @@ pub use crate::assets::{
     ASSET_HASH_ALGORITHM,
 };
 pub use crate::compile::{
-    compile_project, pack_assets, pack_assets_archive, validate_project, BundleReport,
-    CompiledProject, PackOutput,
+    compile_project, compile_project_overlay, compile_project_with_fs, pack_assets,
+    pack_assets_archive, validate_project, validate_project_overlay, validate_project_with_fs,
+    BundleReport, CompiledProject, PackOutput,
 };
 pub use crate::diagnostic::{code, Diagnostic, Diagnostics, Severity};
 pub use crate::error::ToolError;
+pub use crate::mvn::{compile_mvn_to_story_json, MvnCompileOutput, MvnParseError};
 pub use crate::play::{
-    run_playthrough, run_playthrough_compiled, run_playthrough_update_hashes,
-    run_playthrough_with_options, PlayOptions, PlayTrace, TraceStep,
+    build_builtin_host_registry, run_playthrough, run_playthrough_compiled,
+    run_playthrough_update_hashes, run_playthrough_with_options, PlayOptions, PlayTrace, TraceStep,
 };
 pub use crate::schema::{BuiltinEffectSpec, HostEffectDecl, RawGrant, PROJECT_FORMAT_VERSION};
+pub use crate::ui_schema::validate_ui_dir;
+pub use crate::vfs::{DiskFs, OverlayFs, VirtualFs};
 pub use crate::voice::{
     export_voice_csv, export_voice_csv_compiled, VoiceExportReport, VoiceLineRow, VoiceLineSpec,
 };
+pub use crate::writer::{write_graph_layout_json, write_json_atomic, write_locale_json};
 pub use vn_bundle::{BundleWriteSummary, PakSummary, ProgramSource};
 pub use vn_i18n::{extract_placeholders, Catalog, Direction, Gender, Locale, Localizer, Plural};

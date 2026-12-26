@@ -270,7 +270,26 @@ pub struct PackOutput {
 /// warnings sorted deterministically.
 #[must_use]
 pub fn validate_project(project_dir: &Path) -> Diagnostics {
-    match compile_project(project_dir) {
+    validate_project_with_fs(project_dir, &crate::vfs::DiskFs)
+}
+
+/// Validates a project directory with in-memory `overrides` layered on top of disk files
+/// (enabling live editor diagnostics without thrashing disk writes).
+#[must_use]
+pub fn validate_project_overlay(
+    project_dir: &Path,
+    overrides: &BTreeMap<String, Vec<u8>>,
+) -> Diagnostics {
+    validate_project_with_fs(project_dir, &crate::vfs::OverlayFs::new(overrides))
+}
+
+/// Validates a project directory through a caller-supplied [`crate::vfs::VirtualFs`].
+#[must_use]
+pub fn validate_project_with_fs(
+    project_dir: &Path,
+    vfs: &dyn crate::vfs::VirtualFs,
+) -> Diagnostics {
+    match compile_project_with_fs(project_dir, vfs) {
         Ok(compiled) => compiled.warnings,
         Err(diags) => diags,
     }
@@ -281,13 +300,30 @@ pub fn validate_project(project_dir: &Path) -> Diagnostics {
 /// Errors fail compilation and return `Err(Diagnostics)` with all collected diagnostics sorted
 /// deterministically. Warnings do not fail compilation and are attached to `CompiledProject::warnings`.
 pub fn compile_project(project_dir: &Path) -> Result<CompiledProject, Diagnostics> {
+    compile_project_with_fs(project_dir, &crate::vfs::DiskFs)
+}
+
+/// Validates and compiles a project directory with in-memory `overrides` layered on top of disk.
+pub fn compile_project_overlay(
+    project_dir: &Path,
+    overrides: &BTreeMap<String, Vec<u8>>,
+) -> Result<CompiledProject, Diagnostics> {
+    compile_project_with_fs(project_dir, &crate::vfs::OverlayFs::new(overrides))
+}
+
+/// Validates and compiles a project directory through a caller-supplied [`crate::vfs::VirtualFs`].
+pub fn compile_project_with_fs(
+    project_dir: &Path,
+    vfs: &dyn crate::vfs::VirtualFs,
+) -> Result<CompiledProject, Diagnostics> {
     let mut diags = Diagnostics::new();
-    let Some(raw) = load_raw_project(project_dir, &mut diags) else {
+    let Some(raw) = load_raw_project(project_dir, vfs, &mut diags) else {
         diags.sort_deterministic();
         return Err(diags);
     };
 
     let compiled_opt = compile_loaded_project(project_dir, &raw, &mut diags);
+    crate::ui_schema::validate_ui_dir(project_dir, vfs, &mut diags);
     diags.sort_deterministic();
 
     if diags.has_errors() {

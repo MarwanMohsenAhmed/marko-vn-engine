@@ -1,0 +1,9 @@
+[package]
+name = "vn-script"
+version = "0.1.0"
+edition = "2021"
+description = "Sandboxed, deterministic, integer-only Rhai scripting nodes for the Marko VN Engine"
+
+[dependencies]
+vn-core = { path = "../vn-core" }
+rhai = { version = "1.27", default-features = false, features = ["std", "sync", "no_float", "only_i64", "no_module", "no_object"] }

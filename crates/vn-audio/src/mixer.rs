@@ -1,7 +1,9 @@
 //! Deterministic multi-channel [`AudioMixer`] with voice ducking, crossfades,
 //! pause/resume state preservation, and `vn-story` cue/frame integration.
 
-use vn_core::Interner;
+use std::collections::BTreeMap;
+
+use vn_core::{Id, Interner};
 use vn_story::{Cue, Frame, FrameKind};
 
 use crate::backend::AudioBackend;
@@ -638,6 +640,52 @@ impl<B: AudioBackend> AudioMixer<B> {
             }
         }
         Ok(applied)
+    }
+
+    /// Synchronizes looping/active channels (`Bgm`, `Ambience`, `Sfx`, `Voice`) to match
+    /// `active_audio` (e.g. `vn_state::StageState::audio()`):
+    /// - Stops any currently active channel absent from `active_audio`.
+    /// - Starts or switches any channel whose target track differs from the active track.
+    /// - Leaves matching channels playing without interrupting them.
+    pub fn sync_from_stage_audio(
+        &mut self,
+        active_audio: &BTreeMap<Id, Id>,
+        interner: &Interner,
+    ) -> Result<(), AudioError> {
+        let mut desired: [Option<String>; 4] = [None, None, None, None];
+        for (&ch_id, &cue_id) in active_audio {
+            let ch_name = interner.resolve(ch_id).ok_or(AudioError::UnresolvedId {
+                id: ch_id,
+                field: "channel",
+            })?;
+            let ch =
+                AudioChannel::from_name(ch_name).ok_or_else(|| AudioError::UnknownChannel {
+                    name: ch_name.to_string(),
+                })?;
+            let track = interner.resolve(cue_id).ok_or(AudioError::UnresolvedId {
+                id: cue_id,
+                field: "cue",
+            })?;
+            desired[ch.index()] = Some(track.to_string());
+        }
+
+        for ch in AudioChannel::ALL {
+            let idx = ch.index();
+            match (&self.channels[idx].track, &desired[idx]) {
+                (Some(_), None) => self.stop(ch, 0)?,
+                (Some(cur), Some(target)) if cur == target => {}
+                (_, Some(target)) => {
+                    let fade_ms = match ch {
+                        AudioChannel::Bgm => self.config.default_bgm_crossfade_ms,
+                        AudioChannel::Ambience => self.config.default_ambience_crossfade_ms,
+                        AudioChannel::Sfx | AudioChannel::Voice => 0,
+                    };
+                    self.play(ch, target, ch.default_loops(), fade_ms, 1.0)?;
+                }
+                (None, None) => {}
+            }
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

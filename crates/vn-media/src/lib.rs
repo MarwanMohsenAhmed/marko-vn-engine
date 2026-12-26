@@ -223,9 +223,31 @@ fn resolve_contained_path(root: &Path, relative: &Path) -> Result<PathBuf, Media
     Ok(joined)
 }
 
-/// Decode PNG/JPEG/WebP bytes to RGBA8.
+/// Maximum permitted image width in pixels during decoding (decompression-bomb guard).
+pub const MAX_IMAGE_WIDTH: u32 = 8_192;
+
+/// Maximum permitted image height in pixels during decoding (decompression-bomb guard).
+pub const MAX_IMAGE_HEIGHT: u32 = 8_192;
+
+/// Maximum permitted memory allocation in bytes during image decoding (256 MiB).
+pub const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Decode PNG/JPEG/WebP bytes to RGBA8 with strict dimension and allocation limits.
 pub fn decode_image(label: &str, bytes: &[u8]) -> Result<DecodedImage, MediaError> {
-    let image = image::load_from_memory(bytes).map_err(|e| MediaError::Decode {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_WIDTH);
+    limits.max_image_height = Some(MAX_IMAGE_HEIGHT);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| MediaError::Decode {
+            label: label.to_string(),
+            message: e.to_string(),
+        })?;
+    let mut reader = reader;
+    reader.limits(limits);
+    let image = reader.decode().map_err(|e| MediaError::Decode {
         label: label.to_string(),
         message: e.to_string(),
     })?;
@@ -951,5 +973,22 @@ mod tests {
             cache.get("p2").unwrap().pixel(1, 1),
             Some([44, 55, 66, 255])
         );
+    }
+
+    #[test]
+    fn decode_image_rejects_oversized_dimensions_without_allocating() {
+        // Minimal PNG signature + IHDR claiming 10000x10000 RGBA8 (exceeds MAX_IMAGE_WIDTH/HEIGHT).
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        let err = decode_image("bomb.png", &png).expect_err("oversized PNG must be rejected");
+        assert!(matches!(err, MediaError::Decode { .. }));
     }
 }

@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.sav binary
+*.png binary
+*.webp binary
+*.jpg binary
+*.jpeg binary
+*.ogg binary
+*.ttf binary
+*.otf binary
+*.vnbundle binary
+*.vnpak binary
