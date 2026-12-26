@@ -616,7 +616,7 @@ impl StoryMachine {
                     text,
                 } => {
                     set_position(state, self.program.id(), Some(node_id))?;
-                    mark_seen(profile, node_id)?;
+                    mark_seen(profile, self.program.id(), node_id)?;
                     visited.push(node_id);
                     *ended = false;
                     *rendered_menu = None;
@@ -650,7 +650,7 @@ impl StoryMachine {
                         .collect();
 
                     set_position(state, self.program.id(), Some(node_id))?;
-                    mark_seen(profile, node_id)?;
+                    mark_seen(profile, self.program.id(), node_id)?;
                     visited.push(node_id);
                     *ended = false;
                     *rendered_menu = Some((node_id, visible_indices));
@@ -893,9 +893,9 @@ fn set_position(state: &mut GameState, scene: Id, anchor: Option<Id>) -> Result<
         })
 }
 
-fn mark_seen(profile: &mut PersistentProfile, node: Id) -> Result<(), StoryError> {
+fn mark_seen(profile: &mut PersistentProfile, program: Id, node: Id) -> Result<(), StoryError> {
     profile
-        .mark_seen(node)
+        .mark_seen(program, node)
         .map(|_| ())
         .map_err(|source| StoryError::State {
             node: Some(node),
@@ -955,14 +955,14 @@ mod tests {
         assert_eq!(out.frame.node, Some(id(10)));
         assert_eq!(out.frame.screen, Some(id(77)));
         assert_eq!(out.visited, vec![id(10)]);
-        assert!(!profile.has_seen(id(10)));
+        assert!(!profile.has_seen(id(1), id(10)));
 
         let out2 = vm
             .advance(&mut state, &mut profile, Input::Continue)
             .unwrap();
         assert_eq!(out2.frame.kind, FrameKind::End);
         assert_eq!(out2.frame.node, Some(id(20)));
-        assert!(!profile.has_seen(id(20)));
+        assert!(!profile.has_seen(id(1), id(20)));
         assert_eq!(
             vm.advance(&mut state, &mut profile, Input::Continue)
                 .unwrap_err(),

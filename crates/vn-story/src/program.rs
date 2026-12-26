@@ -915,6 +915,10 @@ fn hash_expr(hasher: &mut StateHasher, expr: &Expr) {
                 hasher.write_u8(0);
                 hasher.write_value(val);
             }
+            NodeKind::SymbolLit(id) => {
+                hasher.write_u8(5);
+                hasher.write_u32(id.raw());
+            }
             NodeKind::Var(id) => {
                 hasher.write_u8(1);
                 hasher.write_u32(id.raw());
@@ -955,6 +959,7 @@ fn hash_expr(hasher: &mut StateHasher, expr: &Expr) {
                     BuiltinFn::Max => 1,
                     BuiltinFn::Clamp => 2,
                     BuiltinFn::Abs => 3,
+                    BuiltinFn::CountTrue => 4,
                 });
                 hasher.write_u64(args.len() as u64);
                 for &arg in args.iter().rev() {

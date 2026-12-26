@@ -1055,7 +1055,7 @@ fn step_atomicity_restores_state_story_profile_and_rollback_on_failure() {
     assert_eq!(engine.state_hash(), hash_before);
     assert_eq!(engine.state().get(flag), None);
     assert_eq!(engine.profile().seen_count(), seen_before);
-    assert!(!engine.profile().has_seen(n3));
+    assert!(!engine.profile().has_seen(prog_id, n3));
     assert_eq!(engine.undo_len(), undo_before);
 
     // 3b. Insufficient funds mid-cart leaves state bit-identical.

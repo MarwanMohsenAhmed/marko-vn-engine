@@ -171,7 +171,7 @@ fn demo_scene_full_flow_frames_cues_vars_and_anchors() {
     assert_eq!(state.scene(), Some(prog_id));
     assert_eq!(state.anchor(), Some(n_say_welcome));
     assert_eq!(state.get_int(coins), Ok(12));
-    assert!(profile.has_seen(n_say_welcome));
+    assert!(profile.has_seen(prog_id, n_say_welcome));
 
     // Step 2: Continue -> rests on Menu with all 3 options visible.
     let s2 = vm
@@ -198,7 +198,7 @@ fn demo_scene_full_flow_frames_cues_vars_and_anchors() {
         ]
     );
     assert_eq!(state.anchor(), Some(n_menu));
-    assert!(profile.has_seen(n_menu));
+    assert!(profile.has_seen(prog_id, n_menu));
 
     // Step 3: Choose(0) -> buys ticket (coins=7, has_ticket=true), jumps to ferry Say.
     let s3 = vm
@@ -330,7 +330,7 @@ fn visible_index_semantics_errors_and_wrong_inputs() {
             source: CoreError::UnknownVariable { id: flag },
         }
     );
-    assert!(!profile.has_seen(n_menu));
+    assert!(!profile.has_seen(id(1), n_menu));
 
     // Set flag = false -> middle option hidden; visible indices are 0 (600) and 1 (602).
     state.set(flag, Value::Bool(false)).unwrap();
@@ -350,7 +350,7 @@ fn visible_index_semantics_errors_and_wrong_inputs() {
             },
         ]
     );
-    assert!(profile.has_seen(n_menu));
+    assert!(profile.has_seen(id(1), n_menu));
 
     // Continue on Menu is an error.
     assert!(matches!(
@@ -403,7 +403,7 @@ fn visible_index_semantics_errors_and_wrong_inputs() {
             .unwrap_err(),
         StoryError::NoVisibleOptions { node: id(90) }
     );
-    assert!(!profile2.has_seen(id(90)));
+    assert!(!profile2.has_seen(id(2), id(90)));
 }
 
 #[test]
@@ -860,8 +860,8 @@ fn rollback_restores_variables_and_anchor_while_preserving_profile_seen_set() {
     vm.advance(&mut state, &mut profile, Input::Continue)
         .unwrap();
     assert_eq!(state.anchor(), Some(n_menu));
-    assert!(profile.has_seen(n_menu));
-    assert!(!profile.has_seen(n_bought));
+    assert!(profile.has_seen(id(1), n_menu));
+    assert!(!profile.has_seen(id(1), n_bought));
 
     // Checkpoint before choice.
     let pre_hash = state.state_hash();
@@ -872,15 +872,15 @@ fn rollback_restores_variables_and_anchor_while_preserving_profile_seen_set() {
         .unwrap();
     assert_eq!(state.anchor(), Some(n_bought));
     assert_eq!(state.get_int(coins), Ok(15));
-    assert!(profile.has_seen(n_bought));
+    assert!(profile.has_seen(id(1), n_bought));
 
     // Undo via Rollback: variables & anchor restored; profile seen-set NOT rolled back.
     assert!(rollback.undo(&mut state));
     assert_eq!(state.anchor(), Some(n_menu));
     assert_eq!(state.get_int(coins), Ok(20));
     assert_eq!(state.state_hash(), pre_hash);
-    assert!(profile.has_seen(n_menu));
-    assert!(profile.has_seen(n_bought));
+    assert!(profile.has_seen(id(1), n_menu));
+    assert!(profile.has_seen(id(1), n_bought));
 }
 
 #[test]

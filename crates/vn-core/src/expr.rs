@@ -114,14 +114,28 @@ pub enum BuiltinFn {
     Clamp,
     /// `abs(x)` — absolute value of a numeric value (checked for `i64::MIN`).
     Abs,
+    /// `count_true(a, b, ...)` — counts how many boolean arguments are `true` (returns `Int`).
+    CountTrue,
 }
 
 impl BuiltinFn {
-    /// Returns the exact argument count required by this built-in function.
+    /// Returns the exact argument count for fixed-arity built-ins, or `None` for
+    /// variadic built-ins such as [`BuiltinFn::CountTrue`].
     #[must_use]
-    pub const fn arity(self) -> usize {
+    pub const fn arity(self) -> Option<usize> {
         match self {
-            Self::Abs => 1,
+            Self::Abs => Some(1),
+            Self::Min | Self::Max => Some(2),
+            Self::Clamp => Some(3),
+            Self::CountTrue => None,
+        }
+    }
+
+    /// Returns the minimum number of arguments required by this built-in function.
+    #[must_use]
+    pub const fn min_arity(self) -> usize {
+        match self {
+            Self::Abs | Self::CountTrue => 1,
             Self::Min | Self::Max => 2,
             Self::Clamp => 3,
         }
@@ -135,6 +149,7 @@ impl BuiltinFn {
             Self::Max => "max",
             Self::Clamp => "clamp",
             Self::Abs => "abs",
+            Self::CountTrue => "count_true",
         }
     }
 }
@@ -144,6 +159,8 @@ impl BuiltinFn {
 pub enum NodeKind {
     /// Constant literal value.
     Literal(Value),
+    /// Interned symbol literal (`@name`), evaluating to [`Value::Id`].
+    SymbolLit(Id),
     /// Variable reference resolved at parse time to an interned [`Id`].
     Var(Id),
     /// Unary operation.
@@ -260,6 +277,22 @@ impl Expr {
         ordered
     }
 
+    /// Returns every distinct symbol literal [`Id`] (`@name`) referenced by this
+    /// expression, in deterministic order of first appearance.
+    #[must_use]
+    pub fn referenced_symbols(&self) -> Vec<Id> {
+        let mut seen = HashSet::new();
+        let mut ordered = Vec::new();
+        for node in &self.nodes {
+            if let NodeKind::SymbolLit(id) = node.kind {
+                if seen.insert(id) {
+                    ordered.push(id);
+                }
+            }
+        }
+        ordered
+    }
+
     /// Evaluates the expression against `vars` using an explicit iterative stack
     /// (never recurses on the native call stack).
     pub fn eval<V: VarLookup>(&self, vars: &V) -> Result<Value> {
@@ -281,9 +314,18 @@ impl Expr {
                 Frame::Eval(node_id) => {
                     let node = &self.nodes[node_id.0];
                     match &node.kind {
-                        NodeKind::Literal(val) => values.push(val.clone()),
+                        NodeKind::Literal(val) => {
+                            if let Value::Id(id) = val {
+                                Value::id(*id)?;
+                            }
+                            values.push(val.clone());
+                        }
+                        NodeKind::SymbolLit(id) => values.push(Value::id(*id)?),
                         NodeKind::Var(id) => {
                             let val = vars.get(*id).ok_or(Error::UnknownVariable { id: *id })?;
+                            if let Value::Id(val_id) = val {
+                                Value::id(*val_id)?;
+                            }
                             values.push(val.clone());
                         }
                         NodeKind::Unary { op, operand } => {
@@ -572,6 +614,20 @@ fn eval_call(func: BuiltinFn, args: &[Value]) -> Result<Value> {
                 promote_to_float(winner)
             }
         }
+        BuiltinFn::CountTrue => {
+            let mut count: i64 = 0;
+            for arg in args {
+                let b = arg.as_bool().ok_or(Error::TypeMismatch {
+                    expected: "Bool",
+                    found: arg.type_name(),
+                    context: "count_true()",
+                })?;
+                if b {
+                    count += 1;
+                }
+            }
+            Ok(Value::Int(count))
+        }
     }
 }
 
@@ -586,6 +642,7 @@ enum TokenKind<'a> {
     Bool(bool),
     Null,
     Str(String),
+    Symbol(&'a str),
     Ident(&'a str),
     Or,
     And,
@@ -615,6 +672,7 @@ impl TokenKind<'_> {
             Self::Bool(_) => "boolean literal",
             Self::Null => "'null'",
             Self::Str(_) => "string literal",
+            Self::Symbol(_) => "symbol literal",
             Self::Ident(_) => "identifier",
             Self::Or => "'||'",
             Self::And => "'&&'",
@@ -835,6 +893,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'"' => self.lex_string()?,
+                b'@' => self.lex_symbol()?,
                 b'0'..=b'9' => self.lex_number()?,
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident(),
                 _ => {
@@ -982,6 +1041,29 @@ impl<'a> Lexer<'a> {
                 span,
             })
         }
+    }
+
+    fn lex_symbol(&mut self) -> Result<Token<'a>> {
+        let start = self.pos;
+        self.pos += 1; // consume '@'
+        let ident_start = self.pos;
+        if !matches!(self.peek(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')) {
+            return Err(Error::Parse {
+                span: Span::new(start, self.pos),
+                message: "expected identifier after '@' in symbol literal".to_string(),
+            });
+        }
+        while matches!(
+            self.peek(),
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_')
+        ) {
+            self.pos += 1;
+        }
+        let slice = &self.source[ident_start..self.pos];
+        Ok(Token {
+            kind: TokenKind::Symbol(slice),
+            span: Span::new(start, self.pos),
+        })
     }
 
     fn lex_ident(&mut self) -> Token<'a> {
@@ -1249,6 +1331,10 @@ impl<'a> Parser<'a, '_> {
             }
             TokenKind::Float(f) => self.push_node(NodeKind::Literal(Value::Float(f)), tok.span),
             TokenKind::Str(s) => self.push_node(NodeKind::Literal(Value::Str(s)), tok.span),
+            TokenKind::Symbol(name) => {
+                let id = self.interner.try_intern(name)?;
+                self.push_node(NodeKind::SymbolLit(id), tok.span)
+            }
             TokenKind::LParen => {
                 self.enter_depth(tok.span)?;
                 let inner = self.parse_or();
@@ -1287,11 +1373,12 @@ impl<'a> Parser<'a, '_> {
             "max" => BuiltinFn::Max,
             "clamp" => BuiltinFn::Clamp,
             "abs" => BuiltinFn::Abs,
+            "count_true" => BuiltinFn::CountTrue,
             _ => {
                 return Err(Error::Parse {
                     span: name_span,
                     message: format!(
-                        "unknown function '{name}'; only min, max, clamp, abs are allowed"
+                        "unknown function '{name}'; only min, max, clamp, abs, count_true are allowed"
                     ),
                 });
             }
@@ -1328,13 +1415,25 @@ impl<'a> Parser<'a, '_> {
         let close_span = result?;
 
         let call_span = Span::new(name_span.start, close_span.end);
-        if args.len() != func.arity() {
+        if let Some(expected) = func.arity() {
+            if args.len() != expected {
+                return Err(Error::Parse {
+                    span: call_span,
+                    message: format!(
+                        "function '{}' expects {} argument(s), found {}",
+                        func.name(),
+                        expected,
+                        args.len()
+                    ),
+                });
+            }
+        } else if args.len() < func.min_arity() {
             return Err(Error::Parse {
                 span: call_span,
                 message: format!(
-                    "function '{}' expects {} argument(s), found {}",
+                    "function '{}' expects at least {} argument(s), found {}",
                     func.name(),
-                    func.arity(),
+                    func.min_arity(),
                     args.len()
                 ),
             });
@@ -1523,5 +1622,127 @@ mod tests {
             Ok(Value::Bool(false))
         );
         assert_eq!(eval_str("true || (1 / 0 == 0)", &[]), Ok(Value::Bool(true)));
+    }
+
+    #[test]
+    fn count_true_and_symbol_literals() {
+        assert_eq!(eval_str("count_true(true)", &[]), Ok(Value::Int(1)));
+        assert_eq!(eval_str("count_true(false)", &[]), Ok(Value::Int(0)));
+        assert_eq!(
+            eval_str("count_true(true, false, 1 < 2, 3 == 4, !false)", &[]),
+            Ok(Value::Int(3))
+        );
+        assert!(matches!(
+            eval_str("count_true()", &[]),
+            Err(Error::Parse { .. })
+        ));
+        assert!(matches!(
+            eval_str("count_true(true, 1)", &[]),
+            Err(Error::TypeMismatch {
+                expected: "Bool",
+                found: "Int",
+                ..
+            })
+        ));
+
+        let mut interner = Interner::new();
+        let loc_var = interner.intern("location");
+        let market_id = interner.intern("market");
+        let harbor_id = interner.intern("harbor");
+
+        let expr =
+            Expr::parse("location == @market && location != @harbor", &mut interner).unwrap();
+        assert_eq!(expr.referenced_vars(), vec![loc_var]);
+        assert_eq!(expr.referenced_symbols(), vec![market_id, harbor_id]);
+
+        let mut vars = HashMap::new();
+        vars.insert(loc_var, Value::id(market_id).unwrap());
+        assert_eq!(expr.eval_bool(&vars), Ok(true));
+
+        // Comparing Id variable against Int literal is TypeMismatch.
+        let bad_cmp = Expr::parse("location == 1", &mut interner).unwrap();
+        assert!(matches!(
+            bad_cmp.eval(&vars),
+            Err(Error::TypeMismatch {
+                expected: "Id",
+                found: "Int",
+                ..
+            })
+        ));
+
+        // Comparing @market against Int literal is TypeMismatch.
+        let bad_sym_cmp = Expr::parse("@market == 1", &mut interner).unwrap();
+        assert!(matches!(
+            bad_sym_cmp.eval(&vars),
+            Err(Error::TypeMismatch {
+                expected: "Id",
+                found: "Int",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn eval_rejects_invalid_id_in_literal_and_var_branches() {
+        let empty: HashMap<Id, Value> = HashMap::new();
+
+        // Crafted AST with NodeKind::Literal(Value::Id(Id::INVALID)) standalone.
+        let lit_invalid = Expr {
+            nodes: vec![Node {
+                kind: NodeKind::Literal(Value::Id(Id::INVALID)),
+                span: Span::point(0),
+            }],
+            root: NodeId(0),
+        };
+        assert!(matches!(
+            lit_invalid.eval(&empty),
+            Err(Error::InvalidArgument { .. })
+        ));
+
+        // Crafted AST comparing Literal(Value::Id(Id::INVALID)) == Null.
+        let lit_invalid_eq_null = Expr {
+            nodes: vec![
+                Node {
+                    kind: NodeKind::Literal(Value::Id(Id::INVALID)),
+                    span: Span::point(0),
+                },
+                Node {
+                    kind: NodeKind::Literal(Value::Null),
+                    span: Span::point(0),
+                },
+                Node {
+                    kind: NodeKind::Binary {
+                        op: BinOp::Eq,
+                        left: NodeId(0),
+                        right: NodeId(1),
+                    },
+                    span: Span::point(0),
+                },
+            ],
+            root: NodeId(2),
+        };
+        assert!(matches!(
+            lit_invalid_eq_null.eval(&empty),
+            Err(Error::InvalidArgument { .. })
+        ));
+
+        // NodeKind::Var resolving to Value::Id(Id::INVALID).
+        let mut interner = Interner::new();
+        let var_id = interner.intern("bad_loc");
+        let mut vars = HashMap::new();
+        vars.insert(var_id, Value::Id(Id::INVALID));
+
+        for src in [
+            "bad_loc",
+            "bad_loc == null",
+            "null == bad_loc",
+            "bad_loc == @market",
+        ] {
+            let expr = Expr::parse(src, &mut interner).unwrap();
+            assert!(
+                matches!(expr.eval(&vars), Err(Error::InvalidArgument { .. })),
+                "expected InvalidArgument for {src:?}"
+            );
+        }
     }
 }

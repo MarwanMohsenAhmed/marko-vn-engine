@@ -1,10 +1,11 @@
 //! Unified per-run deterministic simulation state ([`GameState`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use vn_core::{Clock, Error, Id, Result, Rng, StateHasher, Value, VarLookup};
 
 use crate::snapshot::GameStateSnapshot;
+use crate::stage::StageState;
 
 /// Domain separation tag for [`GameState::state_hash`].
 const GAME_STATE_HASH_DOMAIN: &[u8] = b"vn-state:GameState:v1";
@@ -27,6 +28,8 @@ pub struct GameState {
     rng: Rng,
     scene: Option<Id>,
     anchor: Option<Id>,
+    stage: StageState,
+    clues: BTreeSet<Id>,
 }
 
 impl GameState {
@@ -42,19 +45,23 @@ impl GameState {
             rng: Rng::from_seed(seed),
             scene: None,
             anchor: None,
+            stage: StageState::new(),
+            clues: BTreeSet::new(),
         }
     }
 
     /// Constructs a `GameState` from explicit components, validating all [`Id`] invariants.
     ///
-    /// Returns [`Error::InvalidArgument`] if `scene`, `anchor`, or any key in `variables`
-    /// is [`Id::INVALID`].
+    /// Returns [`Error::InvalidArgument`] if `scene`, `anchor`, any key or [`Value::Id`] in
+    /// `variables`, any ID in `stage`, or any ID in `clues` is [`Id::INVALID`].
     pub fn from_parts(
         variables: BTreeMap<Id, Value>,
         clock: Clock,
         rng: Rng,
         scene: Option<Id>,
         anchor: Option<Id>,
+        stage: StageState,
+        clues: BTreeSet<Id>,
     ) -> Result<Self> {
         validate_optional_id(scene, "scene")?;
         validate_optional_id(anchor, "anchor")?;
@@ -63,12 +70,23 @@ impl GameState {
                 message: "variable id cannot be Id::INVALID (0)".to_string(),
             });
         }
+        for value in variables.values() {
+            validate_value(value, "variable value")?;
+        }
+        stage.validate()?;
+        if clues.contains(&Id::INVALID) {
+            return Err(Error::InvalidArgument {
+                message: "clue id cannot be Id::INVALID (0)".to_string(),
+            });
+        }
         Ok(Self {
             variables,
             clock,
             rng,
             scene,
             anchor,
+            stage,
+            clues,
         })
     }
 
@@ -149,6 +167,48 @@ impl GameState {
         Ok(())
     }
 
+    /// Returns a shared reference to the deterministic presentation [`StageState`].
+    #[must_use]
+    pub const fn stage(&self) -> &StageState {
+        &self.stage
+    }
+
+    /// Returns a mutable reference to the deterministic presentation [`StageState`].
+    pub fn stage_mut(&mut self) -> &mut StageState {
+        &mut self.stage
+    }
+
+    /// Adds `clue` to the run's discovered clue set.
+    ///
+    /// Returns `Ok(true)` if newly added, `Ok(false)` if already present, or
+    /// [`Error::InvalidArgument`] if `clue` is [`Id::INVALID`].
+    pub fn add_clue(&mut self, clue: Id) -> Result<bool> {
+        validate_id(clue, "clue")?;
+        Ok(self.clues.insert(clue))
+    }
+
+    /// Removes `clue` from the discovered clue set, returning `true` if it was present.
+    pub fn remove_clue(&mut self, clue: Id) -> bool {
+        self.clues.remove(&clue)
+    }
+
+    /// Returns `true` if `clue` is in the discovered clue set.
+    #[must_use]
+    pub fn has_clue(&self, clue: Id) -> bool {
+        self.clues.contains(&clue)
+    }
+
+    /// Returns the number of discovered clues in this run.
+    #[must_use]
+    pub fn clue_count(&self) -> usize {
+        self.clues.len()
+    }
+
+    /// Iterates over all discovered clue [`Id`]s in deterministic ascending order.
+    pub fn clues(&self) -> impl ExactSizeIterator<Item = Id> + '_ {
+        self.clues.iter().copied()
+    }
+
     /// Looks up the value bound to `id`, returning `None` if absent.
     #[must_use]
     pub fn get(&self, id: Id) -> Option<&Value> {
@@ -157,9 +217,11 @@ impl GameState {
 
     /// Inserts or replaces the value bound to `id`, returning the previous value if any.
     ///
-    /// Returns [`Error::InvalidArgument`] if `id` is [`Id::INVALID`].
+    /// Returns [`Error::InvalidArgument`] if `id` is [`Id::INVALID`] or `value` is
+    /// `Value::Id(Id::INVALID)`.
     pub fn set(&mut self, id: Id, value: Value) -> Result<Option<Value>> {
         validate_id(id, "variable")?;
+        validate_value(&value, "variable value")?;
         Ok(self.variables.insert(id, value))
     }
 
@@ -243,6 +305,28 @@ impl GameState {
         })
     }
 
+    /// Returns the [`Id`] stored at `id`.
+    ///
+    /// Returns [`Error::UnknownVariable`] if `id` is missing, or
+    /// [`Error::TypeMismatch`] if the stored value is not [`Value::Id`].
+    pub fn get_id(&self, id: Id) -> Result<Id> {
+        let val = self.get(id).ok_or(Error::UnknownVariable { id })?;
+        val.as_id().ok_or(Error::TypeMismatch {
+            expected: "Id",
+            found: val.type_name(),
+            context: "GameState::get_id",
+        })
+    }
+
+    /// Stores a validated [`Id`] value at variable `id`, returning the previous value if any.
+    ///
+    /// Returns [`Error::InvalidArgument`] if either `id` or `value` is [`Id::INVALID`].
+    pub fn set_id(&mut self, id: Id, value: Id) -> Result<Option<Value>> {
+        validate_id(id, "variable")?;
+        let wrapped = Value::id(value)?;
+        Ok(self.variables.insert(id, wrapped))
+    }
+
     /// Adds `delta` to the integer variable at `id` using checked arithmetic,
     /// storing and returning the updated value.
     ///
@@ -289,6 +373,11 @@ impl GameState {
             hasher.write_u32(id.raw());
             hasher.write_value(value);
         }
+        self.stage.write_hash(&mut hasher);
+        hasher.write_u64(self.clues.len() as u64);
+        for &clue in &self.clues {
+            hasher.write_u32(clue.raw());
+        }
         hasher.finish()
     }
 }
@@ -311,6 +400,13 @@ pub(crate) fn validate_id(id: Id, field: &'static str) -> Result<()> {
 pub(crate) fn validate_optional_id(id: Option<Id>, field: &'static str) -> Result<()> {
     if let Some(inner) = id {
         validate_id(inner, field)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_value(value: &Value, field: &'static str) -> Result<()> {
+    if let Value::Id(id) = value {
+        validate_id(*id, field)?;
     }
     Ok(())
 }
@@ -462,9 +558,33 @@ mod tests {
         let mut bad_vars = BTreeMap::new();
         bad_vars.insert(Id::INVALID, Value::Int(1));
         assert!(matches!(
-            GameState::from_parts(bad_vars, Clock::new(), Rng::from_seed(1), None, None),
+            GameState::from_parts(
+                bad_vars,
+                Clock::new(),
+                Rng::from_seed(1),
+                None,
+                None,
+                StageState::new(),
+                BTreeSet::new(),
+            ),
             Err(Error::InvalidArgument { .. })
         ));
+
+        let mut bad_val_vars = BTreeMap::new();
+        bad_val_vars.insert(id(1), Value::Id(Id::INVALID));
+        assert!(matches!(
+            GameState::from_parts(
+                bad_val_vars,
+                Clock::new(),
+                Rng::from_seed(1),
+                None,
+                None,
+                StageState::new(),
+                BTreeSet::new(),
+            ),
+            Err(Error::InvalidArgument { .. })
+        ));
+
         assert!(matches!(
             GameState::from_parts(
                 BTreeMap::new(),
@@ -472,9 +592,78 @@ mod tests {
                 Rng::from_seed(1),
                 Some(Id::INVALID),
                 None,
+                StageState::new(),
+                BTreeSet::new(),
             ),
             Err(Error::InvalidArgument { .. })
         ));
+
+        let mut bad_clues = BTreeSet::new();
+        bad_clues.insert(Id::INVALID);
+        assert!(matches!(
+            GameState::from_parts(
+                BTreeMap::new(),
+                Clock::new(),
+                Rng::from_seed(1),
+                None,
+                None,
+                StageState::new(),
+                bad_clues,
+            ),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn get_id_set_id_and_clues_validation() {
+        let mut state = GameState::new(9);
+        let loc = id(10);
+        let market = id(20);
+        let clue_a = id(30);
+
+        assert!(matches!(
+            state.set_id(Id::INVALID, market),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            state.set_id(loc, Id::INVALID),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            state.set(loc, Value::Id(Id::INVALID)),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            state.add_clue(Id::INVALID),
+            Err(Error::InvalidArgument { .. })
+        ));
+
+        state.set_id(loc, market).unwrap();
+        assert_eq!(state.get_id(loc), Ok(market));
+        assert!(matches!(
+            state.get_int(loc),
+            Err(Error::TypeMismatch {
+                expected: "Int",
+                found: "Id",
+                ..
+            })
+        ));
+        state.set(id(11), Value::Int(20)).unwrap();
+        assert!(matches!(
+            state.get_id(id(11)),
+            Err(Error::TypeMismatch {
+                expected: "Id",
+                found: "Int",
+                ..
+            })
+        ));
+
+        assert_eq!(state.add_clue(clue_a), Ok(true));
+        assert_eq!(state.add_clue(clue_a), Ok(false));
+        assert!(state.has_clue(clue_a));
+        assert_eq!(state.clue_count(), 1);
+        assert!(state.remove_clue(clue_a));
+        assert!(!state.has_clue(clue_a));
     }
 
     #[test]

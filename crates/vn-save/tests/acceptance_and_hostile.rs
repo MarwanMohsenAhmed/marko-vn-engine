@@ -314,8 +314,8 @@ fn roundtrip_run_and_profile_across_different_and_matching_interners() {
         loaded_prof.data.completed_playthroughs(),
         profile.completed_playthroughs()
     );
-    let orig_seen: Vec<Id> = profile.seen_anchors().collect();
-    let rest_seen: Vec<Id> = loaded_prof.data.seen_anchors().collect();
+    let orig_seen: Vec<(Id, Id)> = profile.seen_anchors().collect();
+    let rest_seen: Vec<(Id, Id)> = loaded_prof.data.seen_anchors().collect();
     assert_eq!(rest_seen, orig_seen);
     let orig_ach: Vec<Id> = profile.achievements().collect();
     let rest_ach: Vec<Id> = loaded_prof.data.achievements().collect();
@@ -394,16 +394,16 @@ fn serialization_is_byte_deterministic_and_insertion_order_independent() {
 
     // Profile insertion-order independence.
     let mut p1 = PersistentProfile::new();
-    p1.mark_seen(id(30)).unwrap();
-    p1.mark_seen(id(10)).unwrap();
+    p1.mark_seen(id(1), id(30)).unwrap();
+    p1.mark_seen(id(1), id(10)).unwrap();
     p1.unlock_achievement(id(9)).unwrap();
     p1.unlock_achievement(id(2)).unwrap();
     p1.set(b, Value::Bool(false)).unwrap();
     p1.set(a, Value::Int(5)).unwrap();
 
     let mut p2 = PersistentProfile::new();
-    p2.mark_seen(id(10)).unwrap();
-    p2.mark_seen(id(30)).unwrap();
+    p2.mark_seen(id(1), id(10)).unwrap();
+    p2.mark_seen(id(1), id(30)).unwrap();
     p2.unlock_achievement(id(2)).unwrap();
     p2.unlock_achievement(id(9)).unwrap();
     p2.set(a, Value::Int(5)).unwrap();
@@ -1263,7 +1263,7 @@ fn profile_store_lifecycle_and_backup_newer_than_primary() {
     let best = interner.intern("best_score");
 
     let mut p1 = PersistentProfile::new();
-    p1.mark_seen(id(101)).unwrap();
+    p1.mark_seen(id(1), id(101)).unwrap();
     p1.set(best, Value::Int(100)).unwrap();
 
     let g1 = store.next_profile_generation().unwrap();

@@ -14,7 +14,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use vn_core::{FiniteF64, Id, Interner, Value};
-use vn_state::{GameState, GameStateSnapshot, PersistentProfile, PersistentProfileSnapshot};
+use vn_state::{
+    GameState, GameStateSnapshot, PersistentProfile, PersistentProfileSnapshot, StageStateSnapshot,
+};
 use vn_story::StorySnapshot;
 
 use crate::envelope::{
@@ -164,7 +166,7 @@ pub fn serialize_profile(
     w.write_u64_str(generation);
 
     w.write_key("seen", true);
-    write_u32_array(&mut w, &snap.seen_anchors);
+    write_u32_pair_array(&mut w, &snap.seen_anchors);
 
     w.write_key("achievements", true);
     write_u32_array(&mut w, &snap.achievements);
@@ -307,6 +309,8 @@ pub fn deserialize_run_with_migrations(
         rng_state,
         scene,
         anchor,
+        stage: StageStateSnapshot::default(),
+        clues: Vec::new(),
     };
     let _ = GameState::from_snapshot(&preflight_snap)
         .map_err(|source| SaveError::StateValidation { source })?;
@@ -326,6 +330,8 @@ pub fn deserialize_run_with_migrations(
         rng_state,
         scene,
         anchor,
+        stage: StageStateSnapshot::default(),
+        clues: Vec::new(),
     };
     let state = GameState::from_snapshot(&final_snap)
         .map_err(|source| SaveError::StateValidation { source })?;
@@ -407,7 +413,7 @@ pub fn deserialize_profile_with_migrations(
         }));
     }
 
-    let seen_anchors = take_u32_vec(&mut obj, "seen")?;
+    let seen_anchors = take_seen_pairs(&mut obj, "seen")?;
     let achievements = take_u32_vec(&mut obj, "achievements")?;
     let names_map = take_names_table(&mut obj)?;
     let named_vars = take_named_vars(&mut obj, &names_map)?;
@@ -576,6 +582,21 @@ fn write_vars_array(w: &mut JsonWriter, vars: &[(u32, Value)]) {
     w.push_char(']');
 }
 
+fn write_u32_pair_array(w: &mut JsonWriter, items: &[(u32, u32)]) {
+    w.push_char('[');
+    for (idx, &(a, b)) in items.iter().enumerate() {
+        if idx > 0 {
+            w.push_char(',');
+        }
+        w.push_char('[');
+        w.write_u32(a);
+        w.push_char(',');
+        w.write_u32(b);
+        w.push_char(']');
+    }
+    w.push_char(']');
+}
+
 fn write_typed_value(w: &mut JsonWriter, value: &Value) {
     match value {
         Value::Null => {
@@ -599,6 +620,11 @@ fn write_typed_value(w: &mut JsonWriter, value: &Value) {
         Value::Str(s) => {
             w.push_raw(r#"{"t":"str","v":"#);
             w.write_str(s);
+            w.push_char('}');
+        }
+        Value::Id(id) => {
+            w.push_raw(r#"{"t":"id","v":"#);
+            w.write_u32(id.raw());
             w.push_char('}');
         }
     }
@@ -750,6 +776,49 @@ fn take_rng_state(obj: &mut BTreeMap<String, JsonValue>) -> Result<[u64; 4]> {
         parse_u64_str_value(&items[2], "rng_state")?,
         parse_u64_str_value(&items[3], "rng_state")?,
     ])
+}
+
+fn take_seen_pairs(
+    obj: &mut BTreeMap<String, JsonValue>,
+    field: &'static str,
+) -> Result<Vec<(u32, u32)>> {
+    let val = take_field(obj, field)?;
+    let JsonValue::Array(items) = val else {
+        return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+            field,
+            expected: "array",
+            found: val.type_name(),
+        }));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            JsonValue::Array(pair) => {
+                if pair.len() != 2 {
+                    return Err(SaveError::Schema(SchemaErrorKind::InvalidValue {
+                        field,
+                        reason: "seen anchor entry must be a [program, anchor] pair",
+                    }));
+                }
+                let prog = parse_u32_value(&pair[0], field)?;
+                let anchor = parse_u32_value(&pair[1], field)?;
+                out.push((prog, anchor));
+            }
+            // Legacy v1 flat anchor list compatibility: default program scope to 1.
+            JsonValue::Int(_) => {
+                let anchor = parse_u32_value(&item, field)?;
+                out.push((1, anchor));
+            }
+            other => {
+                return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+                    field,
+                    expected: "[program, anchor] pair or u32",
+                    found: other.type_name(),
+                }));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn take_names_table(obj: &mut BTreeMap<String, JsonValue>) -> Result<BTreeMap<u32, String>> {
@@ -917,6 +986,17 @@ fn decode_typed_value(json: JsonValue) -> Result<Value> {
                 }));
             }
         },
+        "id" => {
+            let v = take_field(&mut obj, "v")?;
+            let raw = parse_u32_value(&v, "vars.value.v")?;
+            let id = vn_core::Id::from_raw(raw).ok_or(SaveError::Schema(
+                SchemaErrorKind::InvalidValue {
+                    field: "vars.value.v",
+                    reason: "id value cannot be 0 (Id::INVALID)",
+                },
+            ))?;
+            Value::Id(id)
+        }
         _ => {
             return Err(SaveError::Schema(SchemaErrorKind::InvalidValue {
                 field: "vars.value.t",

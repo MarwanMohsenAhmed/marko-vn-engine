@@ -18,11 +18,15 @@
 pub mod profile;
 pub mod rollback;
 pub mod snapshot;
+pub mod stage;
 pub mod state;
 
 pub use crate::profile::PersistentProfile;
 pub use crate::rollback::{
     Rollback, DEFAULT_ROLLBACK_CAPACITY, MAX_ROLLBACK_CAPACITY, MIN_ROLLBACK_CAPACITY,
 };
-pub use crate::snapshot::{GameStateSnapshot, PersistentProfileSnapshot};
+pub use crate::snapshot::{
+    GameStateSnapshot, PersistentProfileSnapshot, StageActorSnapshot, StageStateSnapshot,
+};
+pub use crate::stage::{StageActor, StageState};
 pub use crate::state::GameState;

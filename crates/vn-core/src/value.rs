@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::error::{Error, Result};
+use crate::id::Id;
 
 /// A finite IEEE 754 `f64` with `-0.0` canonicalized to `+0.0`.
 ///
@@ -87,12 +88,24 @@ pub enum Value {
     Float(FiniteF64),
     /// UTF-8 string.
     Str(String),
+    /// Interned non-zero identifier handle.
+    Id(Id),
 }
 
 impl Value {
     /// Constructs a [`Value::Float`], rejecting `NaN` and `±infinity` and normalizing `-0.0`.
     pub fn float(value: f64) -> Result<Self> {
         FiniteF64::new(value).map(Self::Float)
+    }
+
+    /// Constructs a [`Value::Id`], rejecting [`Id::INVALID`] (`0`).
+    pub fn id(value: Id) -> Result<Self> {
+        if !value.is_valid() {
+            return Err(Error::InvalidArgument {
+                message: "Value::Id cannot wrap Id::INVALID (0)".to_string(),
+            });
+        }
+        Ok(Self::Id(value))
     }
 
     /// Returns a static human-readable type name for error diagnostics.
@@ -104,6 +117,7 @@ impl Value {
             Self::Int(_) => "Int",
             Self::Float(_) => "Float",
             Self::Str(_) => "Str",
+            Self::Id(_) => "Id",
         }
     }
 
@@ -143,8 +157,19 @@ impl Value {
         }
     }
 
+    /// Returns the identifier if this value is [`Value::Id`].
+    #[must_use]
+    pub const fn as_id(&self) -> Option<Id> {
+        match self {
+            Self::Id(id) => Some(*id),
+            _ => None,
+        }
+    }
+
     /// Expression-language equality (`==`).
     ///
+    /// - Rejects [`Value::Id`] wrapping [`Id::INVALID`] on either operand with
+    ///   [`Error::InvalidArgument`] (checked before the `Null` branch).
     /// - `Null == Null` is `true`; `Null == <non-null>` is `false`.
     /// - `Bool == Bool` and `Str == Str` compare by value.
     /// - `Int` and `Float` compare with **exact** mathematical equality
@@ -153,11 +178,19 @@ impl Value {
     /// - Comparing incompatible non-null types (e.g., `Bool == Int`, `Str == Int`)
     ///   returns [`Error::TypeMismatch`].
     pub fn expr_eq(&self, other: &Self) -> Result<bool> {
+        if matches!(self, Self::Id(id) if !id.is_valid())
+            || matches!(other, Self::Id(id) if !id.is_valid())
+        {
+            return Err(Error::InvalidArgument {
+                message: "Value::Id cannot wrap Id::INVALID (0)".to_string(),
+            });
+        }
         match (self, other) {
             (Self::Null, Self::Null) => Ok(true),
             (Self::Null, _) | (_, Self::Null) => Ok(false),
             (Self::Bool(a), Self::Bool(b)) => Ok(a == b),
             (Self::Str(a), Self::Str(b)) => Ok(a == b),
+            (Self::Id(a), Self::Id(b)) => Ok(a == b),
             (Self::Int(a), Self::Int(b)) => Ok(a == b),
             (Self::Float(a), Self::Float(b)) => Ok(a == b),
             (Self::Int(i), Self::Float(f)) => Ok(cmp_i64_finite_f64(*i, *f) == Ordering::Equal),
@@ -217,6 +250,7 @@ impl fmt::Display for Value {
             Self::Int(i) => write!(f, "{i}"),
             Self::Float(v) => write!(f, "{v}"),
             Self::Str(s) => write!(f, "{s:?}"),
+            Self::Id(id) => write!(f, "{id}"),
         }
     }
 }
@@ -304,6 +338,10 @@ impl StateHasher {
             Value::Str(s) => {
                 self.write_u8(4);
                 self.write_str(s);
+            }
+            Value::Id(id) => {
+                self.write_u8(5);
+                self.write_u32(id.raw());
             }
         }
     }
@@ -444,5 +482,80 @@ mod tests {
             Value::Str("marko".to_string()).state_hash(),
             0x3ee9_f240_febd_e9f3
         );
+    }
+
+    #[test]
+    fn value_id_rejects_invalid_and_distinguishes_from_int() {
+        assert!(matches!(
+            Value::id(Id::INVALID),
+            Err(Error::InvalidArgument { .. })
+        ));
+
+        let id1 = Id::from_raw(1).unwrap();
+        let id2 = Id::from_raw(2).unwrap();
+        let v1 = Value::id(id1).unwrap();
+        let v2 = Value::id(id2).unwrap();
+        let int1 = Value::Int(1);
+
+        assert_eq!(v1.type_name(), "Id");
+        assert_eq!(v1.as_id(), Some(id1));
+        assert_eq!(int1.as_id(), None);
+        assert_eq!(v1.to_string(), "Id(1)");
+
+        // Strict Rust equality and distinct hash tag.
+        assert_ne!(v1, int1);
+        assert_ne!(v1.state_hash(), int1.state_hash());
+        assert_ne!(v1.state_hash(), v2.state_hash());
+
+        // Expression equality: Id == Id works, Id == Null is false, Id vs Int is TypeMismatch.
+        assert_eq!(v1.expr_eq(&v1), Ok(true));
+        assert_eq!(v1.expr_eq(&v2), Ok(false));
+        assert_eq!(v1.expr_eq(&Value::Null), Ok(false));
+        assert_eq!(Value::Null.expr_eq(&v1), Ok(false));
+        assert!(matches!(
+            v1.expr_eq(&int1),
+            Err(Error::TypeMismatch {
+                expected: "Id",
+                found: "Int",
+                ..
+            })
+        ));
+        assert!(matches!(
+            int1.expr_eq(&v1),
+            Err(Error::TypeMismatch {
+                expected: "Int",
+                found: "Id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            v1.expr_cmp(&v2),
+            Err(Error::TypeMismatch {
+                expected: "Int or Float",
+                found: "Id",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn expr_eq_rejects_invalid_id_before_null_branch() {
+        let invalid = Value::Id(Id::INVALID);
+        let valid = Value::id(Id::from_raw(1).unwrap()).unwrap();
+
+        for (lhs, rhs) in [
+            (&invalid, &Value::Null),
+            (&Value::Null, &invalid),
+            (&invalid, &invalid),
+            (&invalid, &valid),
+            (&valid, &invalid),
+            (&invalid, &Value::Int(0)),
+            (&Value::Int(0), &invalid),
+        ] {
+            assert!(
+                matches!(lhs.expr_eq(rhs), Err(Error::InvalidArgument { .. })),
+                "expected InvalidArgument for {lhs:?} == {rhs:?}"
+            );
+        }
     }
 }

@@ -242,6 +242,11 @@ fn hostile_literals_strings_and_syntax_errors_carry_spans() {
         "(1 + 2",
         "1 + 2)",
         "1 + @",
+        "@",
+        "@123",
+        "@ market",
+        "@@market",
+        "count_true()",
     ];
 
     for src in parse_error_cases {
@@ -279,4 +284,145 @@ fn hostile_runtime_errors_never_panic() {
     // Clock overflow fails cleanly.
     let mut clock = Clock::from_total_minutes(u64::MAX);
     assert_eq!(clock.advance(1), Err(Error::IntegerOverflow));
+}
+
+#[test]
+fn hostile_phase1_value_id_and_symbol_and_count_true() {
+    // 1. Value::id rejects Id::INVALID.
+    assert!(matches!(
+        Value::id(Id::INVALID),
+        Err(Error::InvalidArgument { .. })
+    ));
+
+    // 2. Value::Id vs Value::Int: strict PartialEq false, expr_eq TypeMismatch, distinct hash.
+    let id1 = Id::from_raw(1).unwrap();
+    let v_id = Value::id(id1).unwrap();
+    let v_int = Value::Int(1);
+    assert_eq!(v_id.type_name(), "Id");
+    assert_ne!(v_id, v_int);
+    assert_ne!(v_id.state_hash(), v_int.state_hash());
+    assert!(matches!(
+        v_id.expr_eq(&v_int),
+        Err(Error::TypeMismatch {
+            expected: "Id",
+            found: "Int",
+            ..
+        })
+    ));
+    assert!(matches!(
+        v_int.expr_eq(&v_id),
+        Err(Error::TypeMismatch {
+            expected: "Int",
+            found: "Id",
+            ..
+        })
+    ));
+
+    // 3. SymbolLit determinism across rebuilt interners and CountTrue strict typing.
+    let mut i1 = Interner::new();
+    let e1 = Expr::parse(
+        "count_true(loc == @market, loc != @harbor, flag_a) >= 2",
+        &mut i1,
+    )
+    .unwrap();
+    let saved: Vec<String> = i1.entries().map(str::to_string).collect();
+    let mut i2 = Interner::from_entries(&saved).unwrap();
+    let e2 = Expr::parse(
+        "count_true(loc == @market, loc != @harbor, flag_a) >= 2",
+        &mut i2,
+    )
+    .unwrap();
+    assert_eq!(e1, e2);
+
+    let mut vars = HashMap::new();
+    vars.insert(
+        i1.get("loc").unwrap(),
+        Value::id(i1.get("market").unwrap()).unwrap(),
+    );
+    vars.insert(i1.get("flag_a").unwrap(), Value::Bool(false));
+    assert_eq!(e1.eval_bool(&vars), Ok(true));
+
+    // Non-bool argument in count_true rejects cleanly with TypeMismatch.
+    let bad_ct = Expr::parse("count_true(true, @market)", &mut i1).unwrap();
+    assert!(matches!(
+        bad_ct.eval(&vars),
+        Err(Error::TypeMismatch {
+            expected: "Bool",
+            found: "Id",
+            ..
+        })
+    ));
+
+    // CountTrue respects AST node limits.
+    let many_args = format!("count_true({})", vec!["true"; 1100].join(","));
+    assert!(matches!(
+        Expr::parse(&many_args, &mut i1),
+        Err(Error::LimitExceeded {
+            kind: LimitKind::AstNodes,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn hostile_invalid_id_rejected_by_expr_eq_and_eval_var() {
+    let invalid = Value::Id(Id::INVALID);
+    let valid = Value::id(Id::from_raw(1).unwrap()).unwrap();
+
+    // Value::expr_eq must reject Value::Id(Id::INVALID) even against Null (both sides).
+    assert!(matches!(
+        invalid.expr_eq(&Value::Null),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        Value::Null.expr_eq(&invalid),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        invalid.expr_eq(&invalid),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        invalid.expr_eq(&valid),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        valid.expr_eq(&invalid),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        invalid.expr_eq(&Value::Int(1)),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        Value::Int(1).expr_eq(&invalid),
+        Err(Error::InvalidArgument { .. })
+    ));
+
+    // Expr::eval must reject a VarLookup returning Value::Id(Id::INVALID).
+    let mut interner = Interner::new();
+    let loc_var = interner.intern("loc");
+    let mut vars = HashMap::new();
+    vars.insert(loc_var, Value::Id(Id::INVALID));
+
+    for src in [
+        "loc",
+        "loc == null",
+        "null == loc",
+        "loc != null",
+        "loc == @market",
+        "loc != @market",
+    ] {
+        let expr = Expr::parse(src, &mut interner).unwrap();
+        assert!(
+            matches!(expr.eval(&vars), Err(Error::InvalidArgument { .. })),
+            "expected InvalidArgument when evaluating {src:?} with Value::Id(Id::INVALID)"
+        );
+    }
+
+    let cond = Expr::parse("loc == null", &mut interner).unwrap();
+    assert!(matches!(
+        cond.eval_bool(&vars),
+        Err(Error::InvalidArgument { .. })
+    ));
 }

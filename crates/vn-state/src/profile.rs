@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use vn_core::{Error, Id, Result, StateHasher, Value, VarLookup};
 
 use crate::snapshot::PersistentProfileSnapshot;
-use crate::state::validate_id;
+use crate::state::{validate_id, validate_value};
 
 /// Domain separation tag for [`PersistentProfile::profile_hash`].
 const PROFILE_HASH_DOMAIN: &[u8] = b"vn-state:PersistentProfile:v1";
@@ -23,7 +23,7 @@ const PROFILE_HASH_DOMAIN: &[u8] = b"vn-state:PersistentProfile:v1";
 /// platform telemetry; deterministic in-game time belongs in [`vn_core::Clock`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PersistentProfile {
-    seen_anchors: BTreeSet<Id>,
+    seen_anchors: BTreeSet<(Id, Id)>,
     achievements: BTreeSet<Id>,
     variables: BTreeMap<Id, Value>,
     completed_playthroughs: u32,
@@ -41,15 +41,14 @@ impl PersistentProfile {
     /// Returns [`Error::InvalidArgument`] if `seen_anchors`, `achievements`, or
     /// `variables` contains [`Id::INVALID`].
     pub fn from_parts(
-        seen_anchors: BTreeSet<Id>,
+        seen_anchors: BTreeSet<(Id, Id)>,
         achievements: BTreeSet<Id>,
         variables: BTreeMap<Id, Value>,
         completed_playthroughs: u32,
     ) -> Result<Self> {
-        if seen_anchors.contains(&Id::INVALID) {
-            return Err(Error::InvalidArgument {
-                message: "seen anchor id cannot be Id::INVALID (0)".to_string(),
-            });
+        for &(program, anchor) in &seen_anchors {
+            validate_id(program, "seen anchor program")?;
+            validate_id(anchor, "seen anchor")?;
         }
         if achievements.contains(&Id::INVALID) {
             return Err(Error::InvalidArgument {
@@ -60,6 +59,9 @@ impl PersistentProfile {
             return Err(Error::InvalidArgument {
                 message: "persistent variable id cannot be Id::INVALID (0)".to_string(),
             });
+        }
+        for value in variables.values() {
+            validate_value(value, "persistent variable value")?;
         }
         Ok(Self {
             seen_anchors,
@@ -82,30 +84,39 @@ impl PersistentProfile {
         PersistentProfileSnapshot::from_profile(self)
     }
 
-    /// Marks `anchor` as seen (monotonic; never undone by rollback).
+    /// Marks `(program, anchor)` as seen (monotonic; never undone by rollback).
     ///
-    /// Returns `Ok(true)` if `anchor` was newly added, `Ok(false)` if already seen,
-    /// or [`Error::InvalidArgument`] if `anchor` is [`Id::INVALID`].
-    pub fn mark_seen(&mut self, anchor: Id) -> Result<bool> {
+    /// Returns `Ok(true)` if newly added, `Ok(false)` if already seen,
+    /// or [`Error::InvalidArgument`] if `program` or `anchor` is [`Id::INVALID`].
+    pub fn mark_seen(&mut self, program: Id, anchor: Id) -> Result<bool> {
+        validate_id(program, "seen anchor program")?;
         validate_id(anchor, "seen anchor")?;
-        Ok(self.seen_anchors.insert(anchor))
+        Ok(self.seen_anchors.insert((program, anchor)))
     }
 
-    /// Returns `true` if `anchor` has been seen in any playthrough.
+    /// Returns `true` if `(program, anchor)` has been seen in any playthrough.
     #[must_use]
-    pub fn has_seen(&self, anchor: Id) -> bool {
-        self.seen_anchors.contains(&anchor)
+    pub fn has_seen(&self, program: Id, anchor: Id) -> bool {
+        self.seen_anchors.contains(&(program, anchor))
     }
 
-    /// Returns the number of distinct seen anchors.
+    /// Returns the number of distinct seen `(program, anchor)` pairs.
     #[must_use]
     pub fn seen_count(&self) -> usize {
         self.seen_anchors.len()
     }
 
-    /// Iterates over all seen anchor [`Id`]s in deterministic ascending order.
-    pub fn seen_anchors(&self) -> impl ExactSizeIterator<Item = Id> + '_ {
+    /// Iterates over all seen `(program, anchor)` [`Id`] pairs in deterministic ascending order.
+    pub fn seen_anchors(&self) -> impl ExactSizeIterator<Item = (Id, Id)> + '_ {
         self.seen_anchors.iter().copied()
+    }
+
+    /// Iterates over all seen anchor [`Id`]s for `program` in deterministic ascending order.
+    pub fn seen_anchors_for_program(&self, program: Id) -> impl Iterator<Item = Id> + '_ {
+        self.seen_anchors
+            .iter()
+            .filter(move |&&(p, _)| p == program)
+            .map(|&(_, anchor)| anchor)
     }
 
     /// Unlocks `achievement` (monotonic; never undone by rollback).
@@ -145,6 +156,7 @@ impl PersistentProfile {
     /// Returns [`Error::InvalidArgument`] if `id` is [`Id::INVALID`].
     pub fn set(&mut self, id: Id, value: Value) -> Result<Option<Value>> {
         validate_id(id, "persistent variable")?;
+        validate_value(&value, "persistent variable value")?;
         Ok(self.variables.insert(id, value))
     }
 
@@ -210,6 +222,23 @@ impl PersistentProfile {
         })
     }
 
+    /// Returns the [`Id`] stored at persistent variable `id`.
+    pub fn get_id(&self, id: Id) -> Result<Id> {
+        let val = self.get(id).ok_or(Error::UnknownVariable { id })?;
+        val.as_id().ok_or(Error::TypeMismatch {
+            expected: "Id",
+            found: val.type_name(),
+            context: "PersistentProfile::get_id",
+        })
+    }
+
+    /// Stores a validated [`Id`] value at persistent variable `id`.
+    pub fn set_id(&mut self, id: Id, value: Id) -> Result<Option<Value>> {
+        validate_id(id, "persistent variable")?;
+        let wrapped = Value::id(value)?;
+        Ok(self.variables.insert(id, wrapped))
+    }
+
     /// Adds `delta` to the integer persistent variable at `id` using checked arithmetic.
     pub fn add_int(&mut self, id: Id, delta: i64) -> Result<i64> {
         let slot = self
@@ -254,7 +283,8 @@ impl PersistentProfile {
         hasher.write_u32(self.completed_playthroughs);
 
         hasher.write_u64(self.seen_anchors.len() as u64);
-        for &anchor in &self.seen_anchors {
+        for &(program, anchor) in &self.seen_anchors {
+            hasher.write_u32(program.raw());
             hasher.write_u32(anchor.raw());
         }
 
@@ -296,7 +326,11 @@ mod tests {
         assert_eq!(profile.completed_playthroughs(), 0);
 
         assert!(matches!(
-            profile.mark_seen(Id::INVALID),
+            profile.mark_seen(Id::INVALID, id(5)),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            profile.mark_seen(id(1), Id::INVALID),
             Err(Error::InvalidArgument { .. })
         ));
         assert!(matches!(
@@ -307,14 +341,29 @@ mod tests {
             profile.set(Id::INVALID, Value::Bool(true)),
             Err(Error::InvalidArgument { .. })
         ));
+        assert!(matches!(
+            profile.set(id(1), Value::Id(Id::INVALID)),
+            Err(Error::InvalidArgument { .. })
+        ));
 
-        assert_eq!(profile.mark_seen(id(5)), Ok(true));
-        assert_eq!(profile.mark_seen(id(5)), Ok(false));
-        assert_eq!(profile.mark_seen(id(2)), Ok(true));
-        assert!(profile.has_seen(id(2)));
-        assert!(!profile.has_seen(id(9)));
-        let seen: Vec<u32> = profile.seen_anchors().map(Id::raw).collect();
-        assert_eq!(seen, vec![2, 5]);
+        assert_eq!(profile.mark_seen(id(1), id(5)), Ok(true));
+        assert_eq!(profile.mark_seen(id(1), id(5)), Ok(false));
+        assert_eq!(profile.mark_seen(id(1), id(2)), Ok(true));
+        assert_eq!(profile.mark_seen(id(2), id(5)), Ok(true));
+        assert!(profile.has_seen(id(1), id(2)));
+        assert!(profile.has_seen(id(2), id(5)));
+        assert!(!profile.has_seen(id(2), id(2)));
+        assert!(!profile.has_seen(id(1), id(9)));
+        let seen: Vec<(u32, u32)> = profile
+            .seen_anchors()
+            .map(|(p, a)| (p.raw(), a.raw()))
+            .collect();
+        assert_eq!(seen, vec![(1, 2), (1, 5), (2, 5)]);
+        let p1_seen: Vec<u32> = profile
+            .seen_anchors_for_program(id(1))
+            .map(Id::raw)
+            .collect();
+        assert_eq!(p1_seen, vec![2, 5]);
 
         assert_eq!(profile.unlock_achievement(id(10)), Ok(true));
         assert_eq!(profile.unlock_achievement(id(10)), Ok(false));
@@ -347,11 +396,15 @@ mod tests {
     #[test]
     fn profile_hash_distinguishes_sets_with_identical_ids() {
         let mut p1 = PersistentProfile::new();
-        p1.mark_seen(id(1)).unwrap();
+        p1.mark_seen(id(1), id(2)).unwrap();
 
         let mut p2 = PersistentProfile::new();
-        p2.unlock_achievement(id(1)).unwrap();
+        p2.mark_seen(id(2), id(1)).unwrap();
+
+        let mut p3 = PersistentProfile::new();
+        p3.unlock_achievement(id(1)).unwrap();
 
         assert_ne!(p1.profile_hash(), p2.profile_hash());
+        assert_ne!(p1.profile_hash(), p3.profile_hash());
     }
 }
