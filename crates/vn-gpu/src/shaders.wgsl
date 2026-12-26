@@ -160,7 +160,7 @@ fn fs_rect(in: RectOut) -> @location(0) vec4<f32> {
 }
 
 // ---------------------------------------------------------------------------
-// Pipeline 2: Textured quads (backgrounds, sprites, cached shaped text)
+// Pipeline 2: Instanced textured quads (RGBA images + R8 shaped text masks)
 // ---------------------------------------------------------------------------
 
 @group(1) @binding(0)
@@ -168,35 +168,43 @@ var quad_tex: texture_2d<f32>;
 @group(1) @binding(1)
 var quad_samp: sampler;
 
-struct QuadPush {
-    rect: vec4<f32>,   // x, y, w, h
-    uv: vec4<f32>,     // u0, v0, u1, v1
-    tint: vec4<f32>,   // sRGB RGBA multiplier
+struct QuadIn {
+    @builtin(vertex_index) vid: u32,
+    @location(0) rect: vec4<f32>,   // x, y, w, h
+    @location(1) uv: vec4<f32>,     // u0, v0, u1, v1
+    @location(2) tint: vec4<f32>,   // sRGB RGBA multiplier
+    @location(3) mode: u32,         // 0 = RGBA texture, 1 = R8 alpha mask
 };
-
-@group(2) @binding(0)
-var<uniform> quad_u: QuadPush;
 
 struct QuadOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) tint: vec4<f32>,
+    @location(2) @interpolate(flat) mode: u32,
 };
 
 @vertex
-fn vs_quad(@builtin(vertex_index) vid: u32) -> QuadOut {
-    let corner = unit_quad(vid);
-    let x = quad_u.rect.x + corner.x * quad_u.rect.z;
-    let y = quad_u.rect.y + corner.y * quad_u.rect.w;
+fn vs_quad(in: QuadIn) -> QuadOut {
+    let corner = unit_quad(in.vid);
+    let x = in.rect.x + corner.x * in.rect.z;
+    let y = in.rect.y + corner.y * in.rect.w;
     var out: QuadOut;
     out.pos = to_clip(vec2<f32>(x, y));
-    out.uv = mix(quad_u.uv.xy, quad_u.uv.zw, corner);
+    out.uv = mix(in.uv.xy, in.uv.zw, corner);
+    out.tint = in.tint;
+    out.mode = in.mode;
     return out;
 }
 
 @fragment
 fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
     let tex = textureSample(quad_tex, quad_samp, in.uv);
-    let col = tex * quad_u.tint;
+    var col: vec4<f32>;
+    if (in.mode == 1u) {
+        col = vec4<f32>(in.tint.rgb, in.tint.a * tex.r);
+    } else {
+        col = tex * in.tint;
+    }
     if (col.a <= 0.001) {
         discard;
     }
