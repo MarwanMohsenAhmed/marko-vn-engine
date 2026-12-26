@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use vn_core::{Error as CoreError, Id, Value};
 use vn_state::GameState;
 
-use crate::catalog::{CurrencyDef, ItemDef, LootReward, ShopDef, ShopEntry, SimCatalog, Stock};
+use crate::catalog::{
+    CurrencyDef, ItemDef, LootReward, RecipeCurrencyCost, RecipeDef, RecipeItem, ShopDef,
+    ShopEntry, SimCatalog, Stock,
+};
 use crate::error::{SimError, SimField};
 
 /// Result of initializing economy variables into [`GameState`].
@@ -208,6 +211,23 @@ pub struct RestockOutcome {
     pub entries_restocked: usize,
 }
 
+/// Receipt returned by a successful atomic [`SimCatalog::craft`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CraftOutcome {
+    /// Recipe identifier.
+    pub recipe: Id,
+    /// Item inputs consumed, in canonical ascending item ID order.
+    pub inputs_consumed: Vec<RecipeItem>,
+    /// Currency costs deducted, in canonical ascending currency ID order.
+    pub currency_spent: Vec<RecipeCurrencyCost>,
+    /// Item outputs produced, in canonical ascending item ID order.
+    pub outputs_produced: Vec<RecipeItem>,
+    /// Logical minutes spent crafting.
+    pub time_spent: u32,
+    /// Total elapsed [`vn_core::Clock`] minutes upon completion.
+    pub finished_at_minute: u64,
+}
+
 /// Collect-all diagnostic report produced by [`SimCatalog::validate_state`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StateValidationReport {
@@ -259,6 +279,12 @@ struct PendingWrite {
     field: SimField,
     var: Id,
     value: Value,
+}
+
+struct CraftPlan {
+    pending: Vec<PendingWrite>,
+    time_cost: u32,
+    outcome: CraftOutcome,
 }
 
 impl SimCatalog {
@@ -1062,6 +1088,166 @@ impl SimCatalog {
         })
     }
 
+    /// Returns `Ok(true)` if `recipe` can currently be crafted against `state`, or
+    /// `Ok(false)` if any gameplay precondition fails (locked condition, insufficient inputs,
+    /// insufficient currency, output stack cap exceeded, or clock overflow).
+    ///
+    /// Structural errors (invalid/unknown recipe ID), condition evaluation errors, and
+    /// uninitialized/corrupt state variables propagate as `Err(SimError)`.
+    pub fn can_craft(&self, state: &GameState, recipe: Id) -> Result<bool, SimError> {
+        match self.plan_craft(state, recipe) {
+            Ok(_) => Ok(true),
+            Err(
+                SimError::RecipeLocked { .. }
+                | SimError::InsufficientItems { .. }
+                | SimError::InsufficientFunds { .. }
+                | SimError::InventoryFull { .. }
+                | SimError::ClockOverflow { .. },
+            ) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Atomically crafts `recipe`, consuming inputs and currency, advancing the clock by
+    /// `time_cost`, and producing outputs.
+    ///
+    /// Performs complete all-or-nothing pre-flight validation (condition, clock overflow,
+    /// currency funds, item inputs, and output `max_stack` caps) before any mutation.
+    /// On any error, `state` (including variables and clock) is left bit-identical.
+    pub fn craft(&self, state: &mut GameState, recipe: Id) -> Result<CraftOutcome, SimError> {
+        let plan = self.plan_craft(state, recipe)?;
+
+        if plan.time_cost > 0 {
+            let current_minute = state.clock().total_minutes();
+            let add_minutes = u64::from(plan.time_cost);
+            state
+                .clock_mut()
+                .advance(add_minutes)
+                .map_err(|_| SimError::ClockOverflow {
+                    current_minute,
+                    add_minutes,
+                })?;
+        }
+
+        for w in plan.pending {
+            write_var(state, w.field, w.var, w.value)?;
+        }
+
+        Ok(plan.outcome)
+    }
+
+    fn plan_craft(&self, state: &GameState, recipe: Id) -> Result<CraftPlan, SimError> {
+        let recipe_def = self.require_recipe(recipe)?;
+
+        // 1. Evaluate optional unlock condition.
+        if let Some(expr) = &recipe_def.condition {
+            let unlocked = expr
+                .eval_bool(state)
+                .map_err(|source| SimError::RecipeConditionError { recipe, source })?;
+            if !unlocked {
+                return Err(SimError::RecipeLocked { recipe });
+            }
+        }
+
+        // 2. Check clock advance overflow.
+        let current_minute = state.clock().total_minutes();
+        let add_minutes = u64::from(recipe_def.time_cost);
+        let finished_at_minute =
+            current_minute
+                .checked_add(add_minutes)
+                .ok_or(SimError::ClockOverflow {
+                    current_minute,
+                    add_minutes,
+                })?;
+
+        let mut pending: Vec<PendingWrite> = Vec::with_capacity(
+            recipe_def.currency_costs.len() + recipe_def.inputs.len() + recipe_def.outputs.len(),
+        );
+
+        // 3. Pre-flight all currency costs.
+        for cost in &recipe_def.currency_costs {
+            let curr_def = self
+                .currency(cost.currency)
+                .expect("validated recipe currency exists in catalog");
+            let before = read_balance(state, curr_def)?;
+            let after = i128::from(before) - i128::from(cost.amount);
+            if after < 0 {
+                return Err(SimError::InsufficientFunds {
+                    currency: cost.currency,
+                    available: i128::from(before),
+                    requested: i128::from(cost.amount),
+                });
+            }
+            pending.push(PendingWrite {
+                field: SimField::CurrencyBalance(cost.currency),
+                var: curr_def.balance_var,
+                value: Value::Int(after as i64),
+            });
+        }
+
+        // 4. Pre-flight all item inputs, tracking post-input counts in case an item is also an output.
+        let mut planned_counts: BTreeMap<Id, u32> = BTreeMap::new();
+        for input in &recipe_def.inputs {
+            let item_def = self
+                .item(input.item)
+                .expect("validated recipe input item exists in catalog");
+            let current = read_item_count(state, item_def)?;
+            if current < input.qty {
+                return Err(SimError::InsufficientItems {
+                    item: input.item,
+                    available: current,
+                    requested: input.qty,
+                });
+            }
+            planned_counts.insert(input.item, current - input.qty);
+        }
+
+        // 5. Pre-flight all item outputs against max_stack (using post-input counts for overlap).
+        for output in &recipe_def.outputs {
+            let item_def = self
+                .item(output.item)
+                .expect("validated recipe output item exists in catalog");
+            let base_count = match planned_counts.get(&output.item) {
+                Some(&after_input) => after_input,
+                None => read_item_count(state, item_def)?,
+            };
+            let attempted = u64::from(base_count) + u64::from(output.qty);
+            if attempted > u64::from(item_def.max_stack) {
+                return Err(SimError::InventoryFull {
+                    item: output.item,
+                    current: base_count,
+                    max_stack: item_def.max_stack,
+                    requested: u64::from(output.qty),
+                });
+            }
+            planned_counts.insert(output.item, attempted as u32);
+        }
+
+        for (&item, &final_count) in &planned_counts {
+            let item_def = self
+                .item(item)
+                .expect("validated recipe item exists in catalog");
+            pending.push(PendingWrite {
+                field: SimField::ItemCount(item),
+                var: item_def.count_var,
+                value: Value::Int(i64::from(final_count)),
+            });
+        }
+
+        Ok(CraftPlan {
+            pending,
+            time_cost: recipe_def.time_cost,
+            outcome: CraftOutcome {
+                recipe,
+                inputs_consumed: recipe_def.inputs.clone(),
+                currency_spent: recipe_def.currency_costs.clone(),
+                outputs_produced: recipe_def.outputs.clone(),
+                time_spent: recipe_def.time_cost,
+                finished_at_minute,
+            },
+        })
+    }
+
     /// Atomically resets all `Stock::Limited` entries in `shop` to their `default_stock`.
     ///
     /// `Stock::Unlimited` entries are untouched. Pre-flight validates that every limited stock
@@ -1220,6 +1406,14 @@ impl SimCatalog {
         }
         self.loot_table(table)
             .ok_or(SimError::UnknownLootTable { table })
+    }
+
+    fn require_recipe(&self, recipe: Id) -> Result<&RecipeDef, SimError> {
+        if !recipe.is_valid() {
+            return Err(SimError::InvalidId { field: "recipe" });
+        }
+        self.recipe(recipe)
+            .ok_or(SimError::UnknownRecipe { recipe })
     }
 }
 

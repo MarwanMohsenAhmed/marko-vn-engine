@@ -21,13 +21,14 @@ pub mod error;
 pub mod ops;
 
 pub use crate::catalog::{
-    CurrencyDef, ItemDef, LootEntry, LootReward, LootTableDef, ShopDef, ShopEntry, SimCatalog,
-    SimCatalogBuilder, Stock, MAX_CURRENCIES, MAX_ENTRIES_PER_LOOT_TABLE, MAX_ENTRIES_PER_SHOP,
-    MAX_ITEMS, MAX_LOOT_TABLES, MAX_SHOPS,
+    CurrencyDef, ItemDef, LootEntry, LootReward, LootTableDef, RecipeCurrencyCost, RecipeDef,
+    RecipeItem, ShopDef, ShopEntry, SimCatalog, SimCatalogBuilder, Stock, MAX_CURRENCIES,
+    MAX_ENTRIES_PER_LOOT_TABLE, MAX_ENTRIES_PER_SHOP, MAX_ITEMS, MAX_LOOT_TABLES, MAX_RECIPES,
+    MAX_RECIPE_CURRENCY_COSTS, MAX_RECIPE_INPUTS, MAX_RECIPE_OUTPUTS, MAX_SHOPS,
 };
 pub use crate::error::{CatalogError, SimError, SimField, SimLimitKind, VarOwner};
 pub use crate::ops::{
-    BalanceOutcome, CountOutcome, CurrencyGrantReceipt, EvaluatedShopEntry, Grant, GrantOutcome,
-    InitOutcome, ItemGrantReceipt, LootAward, LootOutcome, RestockOutcome, StateValidationReport,
-    TradeKind, TradeLine, TradeLineReceipt, TransactionOutcome,
+    BalanceOutcome, CountOutcome, CraftOutcome, CurrencyGrantReceipt, EvaluatedShopEntry, Grant,
+    GrantOutcome, InitOutcome, ItemGrantReceipt, LootAward, LootOutcome, RestockOutcome,
+    StateValidationReport, TradeKind, TradeLine, TradeLineReceipt, TransactionOutcome,
 };

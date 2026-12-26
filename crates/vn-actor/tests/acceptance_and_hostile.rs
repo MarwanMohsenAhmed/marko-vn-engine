@@ -929,16 +929,14 @@ fn hostile_state_battery_returns_typed_errors_without_panicking() {
     state
         .set(id(110), Value::Str("not_an_id".to_string()))
         .unwrap(); // outfit wrong type
-    state.set(id(111), Value::Int(9999)).unwrap(); // unknown stored pose
+    state.set(id(111), Value::Id(id(9999))).unwrap(); // unknown stored pose
     state.set(id(112), Value::Bool(true)).unwrap(); // location wrong type
     state.set(id(113), Value::Int(500)).unwrap(); // stat out of range [0, 100]
 
-    // Inject invalid stored IDs on actor 2.
-    state.set(id(210), Value::Int(0)).unwrap(); // 0 is invalid Id
-    state.set(id(211), Value::Int(-7)).unwrap(); // negative invalid Id
-    state
-        .set(id(212), Value::Int(i64::from(u32::MAX) + 1))
-        .unwrap(); // > u32::MAX invalid Id
+    // Inject raw Value::Int into actor 2's ID-typed fields (must be rejected as TypeMismatch).
+    state.set(id(210), Value::Int(220)).unwrap(); // raw Int in outfit_var
+    state.set(id(211), Value::Int(230)).unwrap(); // raw Int in pose_var
+    state.set(id(212), Value::Int(240)).unwrap(); // raw Int in location_var
     state.set(id(213), Value::Int(50)).unwrap();
     state.set(id(214), Value::Int(0)).unwrap();
 
@@ -948,7 +946,7 @@ fn hostile_state_battery_returns_typed_errors_without_panicking() {
         outfit_err,
         ActorError::StateError {
             source: CoreError::TypeMismatch {
-                expected: "Int",
+                expected: "Id",
                 found: "Str",
                 ..
             },
@@ -972,7 +970,7 @@ fn hostile_state_battery_returns_typed_errors_without_panicking() {
         loc_err,
         ActorError::StateError {
             source: CoreError::TypeMismatch {
-                expected: "Int or Null",
+                expected: "Id or Null",
                 found: "Bool",
                 ..
             },
@@ -995,25 +993,46 @@ fn hostile_state_battery_returns_typed_errors_without_panicking() {
     );
     assert_eq!(state.state_hash(), hash_before);
 
-    // Invalid stored IDs on actor 2.
+    // Raw Value::Int rejected on actor 2's outfit, pose, and location.
     assert!(matches!(
         catalog.get_outfit(&state, id(201)),
-        Err(ActorError::InvalidStoredId { raw_value: 0, .. })
+        Err(ActorError::StateError {
+            source: CoreError::TypeMismatch {
+                expected: "Id",
+                found: "Int",
+                ..
+            },
+            ..
+        })
     ));
     assert!(matches!(
         catalog.get_pose(&state, id(201)),
-        Err(ActorError::InvalidStoredId { raw_value: -7, .. })
+        Err(ActorError::StateError {
+            source: CoreError::TypeMismatch {
+                expected: "Id",
+                found: "Int",
+                ..
+            },
+            ..
+        })
     ));
     assert!(matches!(
         catalog.get_location(&state, id(201)),
-        Err(ActorError::InvalidStoredId { .. })
+        Err(ActorError::StateError {
+            source: CoreError::TypeMismatch {
+                expected: "Id or Null",
+                found: "Int",
+                ..
+            },
+            ..
+        })
     ));
 
     // Collect-all validate_state captures partial init + all corrupt fields across both actors.
     let report = catalog.validate_state(&state);
     assert!(!report.is_valid());
     // Actor 1: PartiallyInitialized + outfit TypeMismatch + pose UnknownStoredPose + location TypeMismatch + stat StatOutOfRange = 5
-    // Actor 2: outfit InvalidStoredId + pose InvalidStoredId + location InvalidStoredId = 3
+    // Actor 2: outfit TypeMismatch(Int) + pose TypeMismatch(Int) + location TypeMismatch(Int) = 3
     assert_eq!(report.len(), 8);
     assert!(matches!(
         report.issues()[0],
@@ -1114,12 +1133,12 @@ fn save_rollback_and_expr_integration_proof() {
     let hash_after = state.state_hash();
     assert_ne!(hash_init, hash_after);
 
-    // Evaluate a story Expr directly against GameState with zero adapter.
-    let cond_src = format!(
-        "sara_affection >= 50 && sara_outfit == {} && sara_location == null",
-        formal.raw()
-    );
-    let expr = Expr::parse(&cond_src, &mut interner).unwrap();
+    // Evaluate a story Expr directly against GameState with zero adapter (using @symbol).
+    let expr = Expr::parse(
+        "sara_affection >= 50 && sara_outfit == @outfit_formal && sara_location == null",
+        &mut interner,
+    )
+    .unwrap();
     assert_eq!(expr.eval(&state), Ok(Value::Bool(true)));
 
     // Snapshot export -> import preserves actor state identically.
@@ -1146,4 +1165,50 @@ fn save_rollback_and_expr_integration_proof() {
     assert_eq!(state.state_hash(), hash_after);
     assert_eq!(catalog.get_stat(&state, actor_id, stat_affection), Ok(55));
     assert_eq!(expr.eval(&state), Ok(Value::Bool(true)));
+}
+
+#[test]
+fn hostile_value_int_rejected_for_outfit_pose_and_location() {
+    let catalog = ActorCatalog::new([make_actor(100)]).unwrap();
+    let mut state = GameState::new(77);
+    catalog.initialize_all(&mut state).unwrap();
+
+    // Confirm Value::Id storage after initialize and after mutations.
+    assert_eq!(state.get(id(110)), Some(&Value::Id(id(120))));
+    assert_eq!(state.get(id(111)), Some(&Value::Id(id(130))));
+    assert_eq!(state.get(id(112)), Some(&Value::Id(id(140))));
+
+    catalog.set_outfit(&mut state, id(101), id(121)).unwrap();
+    catalog.set_pose(&mut state, id(101), id(131)).unwrap();
+    catalog
+        .set_location(&mut state, id(101), Some(id(141)))
+        .unwrap();
+    assert_eq!(state.get(id(110)), Some(&Value::Id(id(121))));
+    assert_eq!(state.get(id(111)), Some(&Value::Id(id(131))));
+    assert_eq!(state.get(id(112)), Some(&Value::Id(id(141))));
+    assert!(catalog.validate_state(&state).is_valid());
+
+    // Overwrite each ID variable with a raw Value::Int carrying the exact numeric ID.
+    for (var, raw_int, field) in [
+        (id(110), 121_i64, ActorField::Outfit),
+        (id(111), 131_i64, ActorField::Pose),
+        (id(112), 141_i64, ActorField::Location),
+    ] {
+        let mut bad = state.clone();
+        bad.set(var, Value::Int(raw_int)).unwrap();
+        let hash_before = bad.state_hash();
+
+        let report = catalog.validate_state(&bad);
+        assert_eq!(report.len(), 1);
+        assert!(matches!(
+            &report.issues()[0],
+            ActorError::StateError {
+                field: f,
+                source: CoreError::TypeMismatch { found: "Int", .. },
+                ..
+            } if *f == field
+        ));
+        assert!(catalog.initialize_actor(&mut bad, id(101)).is_err());
+        assert_eq!(bad.state_hash(), hash_before);
+    }
 }

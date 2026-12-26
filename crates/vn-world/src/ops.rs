@@ -116,8 +116,8 @@ impl WorldCatalog {
     /// **only** for missing variables.
     ///
     /// Defaults written for missing variables:
-    /// - `location_var` (if configured): `Value::Int(default_location.raw())`
-    /// - Each quest's `stage_var`: `Value::Int(entry_stage.raw())`
+    /// - `location_var` (if configured): `Value::Id(default_location)`
+    /// - Each quest's `stage_var`: `Value::Id(entry_stage)`
     /// - Each `once` trigger's `fired_var`: `Value::Bool(false)`
     /// - Each cooldown trigger's `last_fired_var`: `Value::Null` ("never fired", allowing
     ///   the trigger to fire immediately at minute `0`)
@@ -136,7 +136,7 @@ impl WorldCatalog {
                 pending.push(PendingWrite {
                     field: WorldField::PlayerLocation,
                     var: loc_var,
-                    value: Value::Int(i64::from(def_loc.raw())),
+                    value: Value::Id(def_loc),
                 });
             }
         }
@@ -148,7 +148,7 @@ impl WorldCatalog {
                 pending.push(PendingWrite {
                     field: WorldField::QuestStage(quest.id),
                     var: quest.stage_var,
-                    value: Value::Int(i64::from(quest.entry_stage.raw())),
+                    value: Value::Id(quest.entry_stage),
                 });
             }
         }
@@ -213,12 +213,7 @@ impl WorldCatalog {
             .ok_or(WorldError::LocationsNotConfigured)?;
         let _ = self.require_location(to, "to")?;
         let previous = self.read_player_location(state, loc_var)?;
-        write_var(
-            state,
-            WorldField::PlayerLocation,
-            loc_var,
-            Value::Int(i64::from(to.raw())),
-        )?;
+        write_var(state, WorldField::PlayerLocation, loc_var, Value::Id(to))?;
         Ok(ChangeOutcome {
             previous,
             current: to,
@@ -309,12 +304,7 @@ impl WorldCatalog {
                 current_minute,
                 add_minutes,
             })?;
-        write_var(
-            state,
-            WorldField::PlayerLocation,
-            loc_var,
-            Value::Int(i64::from(to.raw())),
-        )?;
+        write_var(state, WorldField::PlayerLocation, loc_var, Value::Id(to))?;
 
         Ok(TravelOutcome {
             from,
@@ -432,7 +422,7 @@ impl WorldCatalog {
             state,
             WorldField::QuestStage(quest),
             def.stage_var,
-            Value::Int(i64::from(to_stage.raw())),
+            Value::Id(to_stage),
         )?;
         Ok(ChangeOutcome {
             previous: current_stage,
@@ -511,6 +501,60 @@ impl WorldCatalog {
         Ok(fired)
     }
 
+    /// Marks `clue` as discovered in `state` (idempotent).
+    ///
+    /// Returns `Ok(true)` if the clue was newly discovered, `Ok(false)` if it was already
+    /// discovered (leaving `state` unchanged), [`WorldError::InvalidId`] for [`Id::INVALID`],
+    /// or [`WorldError::UnknownClue`] if `clue` is not defined in this catalog.
+    pub fn discover_clue(&self, state: &mut GameState, clue: Id) -> Result<bool, WorldError> {
+        if !clue.is_valid() {
+            return Err(WorldError::InvalidId { field: "clue" });
+        }
+        if self.clue(clue).is_none() {
+            return Err(WorldError::UnknownClue { clue });
+        }
+        state
+            .add_clue(clue)
+            .map_err(|source| WorldError::StateError {
+                field: WorldField::PlayerLocation,
+                var: clue,
+                source,
+            })
+    }
+
+    /// Returns `true` if `clue` has been discovered in `state`.
+    ///
+    /// Rejects [`Id::INVALID`] and unknown clue IDs not defined in this catalog.
+    pub fn has_clue(&self, state: &GameState, clue: Id) -> Result<bool, WorldError> {
+        if !clue.is_valid() {
+            return Err(WorldError::InvalidId { field: "clue" });
+        }
+        if self.clue(clue).is_none() {
+            return Err(WorldError::UnknownClue { clue });
+        }
+        Ok(state.has_clue(clue))
+    }
+
+    /// Counts how many discovered clues in `state` carry `tag`.
+    ///
+    /// Rejects [`Id::INVALID`] for `tag`, and returns [`WorldError::UnknownStoredClue`]
+    /// if `state` contains a clue ID not defined in this catalog.
+    pub fn clue_count_by_tag(&self, state: &GameState, tag: Id) -> Result<usize, WorldError> {
+        if !tag.is_valid() {
+            return Err(WorldError::InvalidId { field: "tag" });
+        }
+        let mut count = 0usize;
+        for clue_id in state.clues() {
+            let def = self
+                .clue(clue_id)
+                .ok_or(WorldError::UnknownStoredClue { clue: clue_id })?;
+            if def.has_tag(tag) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     /// Validates all world-owned variables in `state`, collecting every issue in deterministic
     /// order (player location, then quests in ascending ID order, then triggers in ascending ID order).
     ///
@@ -566,6 +610,12 @@ impl WorldCatalog {
             }
         }
 
+        for clue_id in state.clues() {
+            if self.clue(clue_id).is_none() {
+                present_issues.push(WorldError::UnknownStoredClue { clue: clue_id });
+            }
+        }
+
         let mut issues = Vec::new();
         let present_count = expected_count.saturating_sub(missing.len());
         if present_count > 0 && !missing.is_empty() {
@@ -600,8 +650,7 @@ impl WorldCatalog {
     }
 
     fn read_player_location(&self, state: &GameState, loc_var: Id) -> Result<Id, WorldError> {
-        let raw = read_int_var(state, WorldField::PlayerLocation, loc_var)?;
-        let id = decode_stored_id(WorldField::PlayerLocation, loc_var, raw)?;
+        let id = read_id_var(state, WorldField::PlayerLocation, loc_var)?;
         if self.location(id).is_none() {
             return Err(WorldError::UnknownStoredLocation {
                 var: loc_var,
@@ -647,22 +696,20 @@ fn write_var(
         .map_err(|source| WorldError::StateError { field, var, source })
 }
 
-fn decode_stored_id(field: WorldField, var: Id, raw_value: i64) -> Result<Id, WorldError> {
-    let raw_u32 = u32::try_from(raw_value).map_err(|_| WorldError::InvalidStoredId {
-        field,
-        var,
-        raw_value,
-    })?;
-    Id::from_raw(raw_u32).ok_or(WorldError::InvalidStoredId {
-        field,
-        var,
-        raw_value,
-    })
-}
-
-fn read_int_var(state: &GameState, field: WorldField, var: Id) -> Result<i64, WorldError> {
-    match state.get_int(var) {
-        Ok(v) => Ok(v),
+fn read_id_var(state: &GameState, field: WorldField, var: Id) -> Result<Id, WorldError> {
+    match state.get_id(var) {
+        Ok(id) => {
+            if !id.is_valid() {
+                return Err(WorldError::StateError {
+                    field,
+                    var,
+                    source: CoreError::InvalidArgument {
+                        message: "Value::Id cannot wrap Id::INVALID (0)".to_string(),
+                    },
+                });
+            }
+            Ok(id)
+        }
         Err(CoreError::UnknownVariable { .. }) => Err(WorldError::NotInitialized { field, var }),
         Err(source) => Err(WorldError::StateError { field, var, source }),
     }
@@ -670,8 +717,7 @@ fn read_int_var(state: &GameState, field: WorldField, var: Id) -> Result<i64, Wo
 
 fn read_quest_stage(state: &GameState, quest: &QuestDef) -> Result<Id, WorldError> {
     let field = WorldField::QuestStage(quest.id);
-    let raw = read_int_var(state, field, quest.stage_var)?;
-    let stage = decode_stored_id(field, quest.stage_var, raw)?;
+    let stage = read_id_var(state, field, quest.stage_var)?;
     if quest.find_stage(stage).is_none() {
         return Err(WorldError::UnknownStoredQuestStage {
             quest: quest.id,
@@ -749,6 +795,7 @@ mod tests {
         assert_send_sync::<crate::QuestDef>();
         assert_send_sync::<crate::QuestStage>();
         assert_send_sync::<crate::TriggerDef>();
+        assert_send_sync::<crate::ClueDef>();
         assert_send_sync::<crate::CatalogError>();
         assert_send_sync::<WorldError>();
         assert_send_sync::<InitOutcome>();

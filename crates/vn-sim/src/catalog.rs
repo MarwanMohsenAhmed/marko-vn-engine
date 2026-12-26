@@ -27,6 +27,18 @@ pub const MAX_LOOT_TABLES: usize = 512;
 /// Maximum number of entries permitted in a single [`LootTableDef`].
 pub const MAX_ENTRIES_PER_LOOT_TABLE: usize = 64;
 
+/// Maximum number of crafting recipes permitted in a single [`SimCatalog`].
+pub const MAX_RECIPES: usize = 512;
+
+/// Maximum number of item inputs permitted on a single [`RecipeDef`].
+pub const MAX_RECIPE_INPUTS: usize = 32;
+
+/// Maximum number of currency costs permitted on a single [`RecipeDef`].
+pub const MAX_RECIPE_CURRENCY_COSTS: usize = 16;
+
+/// Maximum number of item outputs permitted on a single [`RecipeDef`].
+pub const MAX_RECIPE_OUTPUTS: usize = 32;
+
 /// An immutable currency definition backed by a `GameState` integer variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CurrencyDef {
@@ -178,6 +190,41 @@ pub struct LootTableDef {
     pub entries: Vec<LootEntry>,
 }
 
+/// An item quantity entry used as a crafting recipe input or output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RecipeItem {
+    /// Target item identifier (must exist in the catalog).
+    pub item: Id,
+    /// Quantity required (for inputs) or produced (for outputs); must be `>= 1`.
+    pub qty: u32,
+}
+
+/// A currency cost entry for a crafting recipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RecipeCurrencyCost {
+    /// Target currency identifier (must exist in the catalog).
+    pub currency: Id,
+    /// Positive currency amount deducted when crafting (`>= 1`).
+    pub amount: i64,
+}
+
+/// An immutable crafting recipe definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipeDef {
+    /// Unique recipe identifier.
+    pub id: Id,
+    /// Consumed item inputs (canonicalized in ascending `item` ID order; no duplicate items, `qty >= 1`).
+    pub inputs: Vec<RecipeItem>,
+    /// Consumed currency costs (canonicalized in ascending `currency` ID order; no duplicate currencies, `amount >= 1`).
+    pub currency_costs: Vec<RecipeCurrencyCost>,
+    /// Produced item outputs (non-empty; canonicalized in ascending `item` ID order; no duplicate items, `qty >= 1`).
+    pub outputs: Vec<RecipeItem>,
+    /// Logical clock minutes spent crafting (`0` is allowed for instant recipes).
+    pub time_cost: u32,
+    /// Optional boolean unlock condition evaluated against [`vn_state::GameState`].
+    pub condition: Option<Expr>,
+}
+
 /// Fluent builder for constructing a validated [`SimCatalog`].
 #[derive(Debug, Clone, Default)]
 pub struct SimCatalogBuilder {
@@ -185,6 +232,7 @@ pub struct SimCatalogBuilder {
     items: Vec<ItemDef>,
     shops: Vec<ShopDef>,
     loot_tables: Vec<LootTableDef>,
+    recipes: Vec<RecipeDef>,
 }
 
 impl SimCatalogBuilder {
@@ -246,10 +294,29 @@ impl SimCatalogBuilder {
         self
     }
 
+    /// Appends a recipe definition in a fluent builder chain.
+    #[must_use]
+    pub fn with_recipe(mut self, recipe: RecipeDef) -> Self {
+        self.recipes.push(recipe);
+        self
+    }
+
+    /// Appends a recipe definition by mutable reference.
+    pub fn push_recipe(&mut self, recipe: RecipeDef) -> &mut Self {
+        self.recipes.push(recipe);
+        self
+    }
+
     /// Validates all definitions, enforces capacity caps and variable uniqueness,
     /// canonicalizes internal collections, and constructs an immutable [`SimCatalog`].
     pub fn build(self) -> Result<SimCatalog, CatalogError> {
-        SimCatalog::from_parts(self.currencies, self.items, self.shops, self.loot_tables)
+        SimCatalog::from_parts(
+            self.currencies,
+            self.items,
+            self.shops,
+            self.loot_tables,
+            self.recipes,
+        )
     }
 }
 
@@ -263,6 +330,7 @@ pub struct SimCatalog {
     shops: BTreeMap<Id, ShopDef>,
     loot_tables: BTreeMap<Id, LootTableDef>,
     loot_total_weights: BTreeMap<Id, i64>,
+    recipes: BTreeMap<Id, RecipeDef>,
     owned_vars: Vec<Id>,
     condition_vars: Vec<Id>,
     referenced_vars: Vec<Id>,
@@ -279,7 +347,7 @@ impl SimCatalog {
     /// Constructs an empty valid catalog.
     #[must_use]
     pub fn empty() -> Self {
-        Self::from_parts(Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        Self::from_parts(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
             .expect("empty SimCatalog is always valid")
     }
 
@@ -288,6 +356,7 @@ impl SimCatalog {
         raw_items: Vec<ItemDef>,
         raw_shops: Vec<ShopDef>,
         raw_loot_tables: Vec<LootTableDef>,
+        raw_recipes: Vec<RecipeDef>,
     ) -> Result<Self, CatalogError> {
         // 1. Top-level capacity caps.
         if raw_currencies.len() > MAX_CURRENCIES {
@@ -320,6 +389,14 @@ impl SimCatalog {
                 owner: None,
                 limit: MAX_LOOT_TABLES,
                 actual: raw_loot_tables.len(),
+            });
+        }
+        if raw_recipes.len() > MAX_RECIPES {
+            return Err(CatalogError::LimitExceeded {
+                kind: SimLimitKind::Recipes,
+                owner: None,
+                limit: MAX_RECIPES,
+                actual: raw_recipes.len(),
             });
         }
 
@@ -596,13 +673,145 @@ impl SimCatalog {
             loot_tables.insert(table_id, table);
         }
 
+        // 6. Validate recipes.
+        let mut recipes: BTreeMap<Id, RecipeDef> = BTreeMap::new();
+        for mut recipe in raw_recipes {
+            require_valid_id(recipe.id, "recipe.id", None)?;
+            if recipes.contains_key(&recipe.id) {
+                return Err(CatalogError::DuplicateRecipeId { recipe: recipe.id });
+            }
+            let recipe_id = recipe.id;
+            if recipe.outputs.is_empty() {
+                return Err(CatalogError::EmptyRecipeOutputs { recipe: recipe_id });
+            }
+            if recipe.inputs.len() > MAX_RECIPE_INPUTS {
+                return Err(CatalogError::LimitExceeded {
+                    kind: SimLimitKind::InputsPerRecipe,
+                    owner: Some(recipe_id),
+                    limit: MAX_RECIPE_INPUTS,
+                    actual: recipe.inputs.len(),
+                });
+            }
+            if recipe.currency_costs.len() > MAX_RECIPE_CURRENCY_COSTS {
+                return Err(CatalogError::LimitExceeded {
+                    kind: SimLimitKind::CurrencyCostsPerRecipe,
+                    owner: Some(recipe_id),
+                    limit: MAX_RECIPE_CURRENCY_COSTS,
+                    actual: recipe.currency_costs.len(),
+                });
+            }
+            if recipe.outputs.len() > MAX_RECIPE_OUTPUTS {
+                return Err(CatalogError::LimitExceeded {
+                    kind: SimLimitKind::OutputsPerRecipe,
+                    owner: Some(recipe_id),
+                    limit: MAX_RECIPE_OUTPUTS,
+                    actual: recipe.outputs.len(),
+                });
+            }
+
+            let mut seen_inputs: BTreeSet<Id> = BTreeSet::new();
+            for input in &recipe.inputs {
+                require_valid_id(input.item, "recipe.input.item", Some(recipe_id))?;
+                if !items.contains_key(&input.item) {
+                    return Err(CatalogError::UnknownRecipeItem {
+                        recipe: recipe_id,
+                        item: input.item,
+                    });
+                }
+                if !seen_inputs.insert(input.item) {
+                    return Err(CatalogError::DuplicateRecipeInput {
+                        recipe: recipe_id,
+                        item: input.item,
+                    });
+                }
+                if input.qty == 0 {
+                    return Err(CatalogError::ZeroRecipeQuantity {
+                        recipe: recipe_id,
+                        target: input.item,
+                    });
+                }
+            }
+
+            let mut seen_currencies: BTreeSet<Id> = BTreeSet::new();
+            for cost in &recipe.currency_costs {
+                require_valid_id(
+                    cost.currency,
+                    "recipe.currency_cost.currency",
+                    Some(recipe_id),
+                )?;
+                if !currencies.contains_key(&cost.currency) {
+                    return Err(CatalogError::UnknownRecipeCurrency {
+                        recipe: recipe_id,
+                        currency: cost.currency,
+                    });
+                }
+                if !seen_currencies.insert(cost.currency) {
+                    return Err(CatalogError::DuplicateRecipeCurrencyCost {
+                        recipe: recipe_id,
+                        currency: cost.currency,
+                    });
+                }
+                if cost.amount <= 0 {
+                    return Err(CatalogError::InvalidRecipeCurrencyCost {
+                        recipe: recipe_id,
+                        currency: cost.currency,
+                        amount: cost.amount,
+                    });
+                }
+            }
+
+            let mut seen_outputs: BTreeSet<Id> = BTreeSet::new();
+            for output in &recipe.outputs {
+                require_valid_id(output.item, "recipe.output.item", Some(recipe_id))?;
+                let Some(item_def) = items.get(&output.item) else {
+                    return Err(CatalogError::UnknownRecipeItem {
+                        recipe: recipe_id,
+                        item: output.item,
+                    });
+                };
+                if !seen_outputs.insert(output.item) {
+                    return Err(CatalogError::DuplicateRecipeOutput {
+                        recipe: recipe_id,
+                        item: output.item,
+                    });
+                }
+                if output.qty == 0 {
+                    return Err(CatalogError::ZeroRecipeQuantity {
+                        recipe: recipe_id,
+                        target: output.item,
+                    });
+                }
+                if output.qty > item_def.max_stack {
+                    return Err(CatalogError::RecipeOutputExceedsMaxStack {
+                        recipe: recipe_id,
+                        item: output.item,
+                        qty: output.qty,
+                        max_stack: item_def.max_stack,
+                    });
+                }
+            }
+
+            if let Some(cond) = &recipe.condition {
+                for var_id in cond.referenced_vars() {
+                    require_valid_id(var_id, "recipe.condition.var", Some(recipe_id))?;
+                    cond_var_set.insert(var_id);
+                }
+            }
+
+            recipe.inputs.sort_by_key(|i| i.item);
+            recipe.currency_costs.sort_by_key(|c| c.currency);
+            recipe.outputs.sort_by_key(|o| o.item);
+            recipes.insert(recipe_id, recipe);
+        }
+
         let owned_vars: Vec<Id> = var_owners.keys().copied().collect();
         let condition_vars: Vec<Id> = cond_var_set.iter().copied().collect();
         let mut all_vars: BTreeSet<Id> = var_owners.keys().copied().collect();
         all_vars.extend(cond_var_set);
         let referenced_vars: Vec<Id> = all_vars.into_iter().collect();
 
-        let content_hash = compute_content_hash(&currencies, &items, &shops, &loot_tables);
+        let content_hash =
+            compute_content_hash(&currencies, &items, &shops, &loot_tables, &recipes);
 
         Ok(Self {
             currencies,
@@ -610,6 +819,7 @@ impl SimCatalog {
             shops,
             loot_tables,
             loot_total_weights,
+            recipes,
             owned_vars,
             condition_vars,
             referenced_vars,
@@ -693,6 +903,23 @@ impl SimCatalog {
         self.loot_tables.values()
     }
 
+    /// Returns the number of recipes in the catalog.
+    #[must_use]
+    pub fn recipe_count(&self) -> usize {
+        self.recipes.len()
+    }
+
+    /// Looks up a validated [`RecipeDef`] by its [`Id`].
+    #[must_use]
+    pub fn recipe(&self, id: Id) -> Option<&RecipeDef> {
+        self.recipes.get(&id)
+    }
+
+    /// Iterates over all validated [`RecipeDef`]s in ascending [`Id`] order.
+    pub fn recipes(&self) -> impl ExactSizeIterator<Item = &RecipeDef> {
+        self.recipes.values()
+    }
+
     /// Returns the precomputed total weight for a validated loot table, if present.
     pub(crate) fn loot_total_weight(&self, table: Id) -> Option<i64> {
         self.loot_total_weights.get(&table).copied()
@@ -748,6 +975,7 @@ fn compute_content_hash(
     items: &BTreeMap<Id, ItemDef>,
     shops: &BTreeMap<Id, ShopDef>,
     loot_tables: &BTreeMap<Id, LootTableDef>,
+    recipes: &BTreeMap<Id, RecipeDef>,
 ) -> u64 {
     let mut h = StateHasher::new();
     h.write_bytes(SIM_CATALOG_HASH_DOMAIN);
@@ -829,6 +1057,28 @@ fn compute_content_hash(
             }
             h.write_u32(entry.weight);
         }
+    }
+
+    h.write_u64(recipes.len() as u64);
+    for recipe in recipes.values() {
+        h.write_u32(recipe.id.raw());
+        h.write_u64(recipe.inputs.len() as u64);
+        for input in &recipe.inputs {
+            h.write_u32(input.item.raw());
+            h.write_u32(input.qty);
+        }
+        h.write_u64(recipe.currency_costs.len() as u64);
+        for cost in &recipe.currency_costs {
+            h.write_u32(cost.currency.raw());
+            h.write_i64(cost.amount);
+        }
+        h.write_u64(recipe.outputs.len() as u64);
+        for output in &recipe.outputs {
+            h.write_u32(output.item.raw());
+            h.write_u32(output.qty);
+        }
+        h.write_u32(recipe.time_cost);
+        write_opt_expr(&mut h, recipe.condition.as_ref());
     }
 
     h.finish()

@@ -8,7 +8,7 @@
 use std::fmt;
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 
-use vn_core::{Clock, MINUTES_PER_DAY};
+use vn_core::{Clock, Error as CoreError, Result as CoreResult, MINUTES_PER_DAY};
 
 /// Number of weekdays in a repeating logical week.
 pub const DAYS_PER_WEEK: u8 = 7;
@@ -32,6 +32,57 @@ pub const fn day_index(clock: &Clock) -> u64 {
 #[must_use]
 pub const fn weekday(clock: &Clock) -> u8 {
     (day_index(clock) % (DAYS_PER_WEEK as u64)) as u8
+}
+
+/// Pure helper that advances `clock` forward to the next occurrence of `target_minute_of_day` (`0..=1439`).
+///
+/// - If `target_minute_of_day == clock.minute_of_day()`, returns `Ok(*clock)` (0-minute no-op, idempotent).
+/// - If `target_minute_of_day > clock.minute_of_day()`, advances within the same day.
+/// - If `target_minute_of_day < clock.minute_of_day()`, advances to `target_minute_of_day` on the next day.
+/// - Returns [`vn_core::Error::InvalidArgument`] if `target_minute_of_day >= 1440`, or
+///   [`vn_core::Error::IntegerOverflow`] if advancing overflows `u64`.
+pub fn advance_to_time(clock: &Clock, target_minute_of_day: u16) -> CoreResult<Clock> {
+    if target_minute_of_day >= MINUTES_PER_DAY as u16 {
+        return Err(CoreError::InvalidArgument {
+            message: format!(
+                "target_minute_of_day must be in 0..={MAX_MINUTE_OF_DAY}, got {target_minute_of_day}"
+            ),
+        });
+    }
+    let now = clock.minute_of_day();
+    let delta = if target_minute_of_day >= now {
+        u64::from(target_minute_of_day - now)
+    } else {
+        MINUTES_PER_DAY - u64::from(now) + u64::from(target_minute_of_day)
+    };
+    let mut next = *clock;
+    next.advance(delta)?;
+    Ok(next)
+}
+
+/// Pure helper that advances `clock` to the next day (`day_index(clock) + 1`) at `target_minute_of_day` (`0..=1439`).
+///
+/// Always strictly advances to the following day regardless of the current minute-of-day.
+/// Returns [`vn_core::Error::InvalidArgument`] if `target_minute_of_day >= 1440`, or
+/// [`vn_core::Error::IntegerOverflow`] if the resulting total minutes overflow `u64`.
+pub fn advance_day(clock: &Clock, target_minute_of_day: u16) -> CoreResult<Clock> {
+    if target_minute_of_day >= MINUTES_PER_DAY as u16 {
+        return Err(CoreError::InvalidArgument {
+            message: format!(
+                "target_minute_of_day must be in 0..={MAX_MINUTE_OF_DAY}, got {target_minute_of_day}"
+            ),
+        });
+    }
+    let next_day_index = day_index(clock)
+        .checked_add(1)
+        .ok_or(CoreError::IntegerOverflow)?;
+    let next_day_start = next_day_index
+        .checked_mul(MINUTES_PER_DAY)
+        .ok_or(CoreError::IntegerOverflow)?;
+    let total = next_day_start
+        .checked_add(u64::from(target_minute_of_day))
+        .ok_or(CoreError::IntegerOverflow)?;
+    Ok(Clock::from_total_minutes(total))
 }
 
 /// Seven-bit weekday bitmask (`bit 0` = weekday 0, ..., `bit 6` = weekday 6).
@@ -179,5 +230,52 @@ mod tests {
         assert!(!mask.contains(1));
         assert!(mask.contains(6));
         assert_eq!(mask.to_string(), "DayMask(0b1000001)");
+    }
+
+    #[test]
+    fn advance_to_time_and_advance_day_behavior() {
+        // Same-day forward advance
+        let c = Clock::from_day_time(1, 8, 30).unwrap();
+        let evening = advance_to_time(&c, 18 * 60 + 15).unwrap();
+        assert_eq!(evening.day(), 1);
+        assert_eq!(evening.hour(), 18);
+        assert_eq!(evening.minute(), 15);
+
+        // Exact match is idempotent (0-minute delta)
+        assert_eq!(advance_to_time(&evening, 18 * 60 + 15), Ok(evening));
+
+        // Earlier target wraps to next day
+        let next_morning = advance_to_time(&evening, 8 * 60).unwrap();
+        assert_eq!(next_morning.day(), 2);
+        assert_eq!(next_morning.hour(), 8);
+        assert_eq!(next_morning.minute(), 0);
+
+        // advance_day always advances strictly to next day even when target == current
+        let day3_same_time = advance_day(&next_morning, 8 * 60).unwrap();
+        assert_eq!(day3_same_time.day(), 3);
+        assert_eq!(day3_same_time.hour(), 8);
+        assert_eq!(day3_same_time.minute(), 0);
+
+        let day4_midnight = advance_day(&day3_same_time, 0).unwrap();
+        assert_eq!(day4_midnight.day(), 4);
+        assert_eq!(day4_midnight.minute_of_day(), 0);
+
+        // Reject invalid minute_of_day >= 1440
+        assert!(matches!(
+            advance_to_time(&c, 1440),
+            Err(CoreError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            advance_day(&c, 1440),
+            Err(CoreError::InvalidArgument { .. })
+        ));
+
+        // Reject u64 overflow without panic
+        let near_max = Clock::from_total_minutes(u64::MAX - 5);
+        assert_eq!(
+            advance_to_time(&near_max, 0),
+            Err(CoreError::IntegerOverflow)
+        );
+        assert_eq!(advance_day(&near_max, 0), Err(CoreError::IntegerOverflow));
     }
 }

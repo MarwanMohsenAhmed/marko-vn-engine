@@ -25,14 +25,15 @@ pub mod ops;
 pub mod time;
 
 pub use crate::catalog::{
-    ExitDef, LocationDef, QuestDef, QuestStage, ScheduleEntry, TriggerDef, WorldCatalog,
-    WorldCatalogBuilder, MAX_EXITS_PER_LOCATION, MAX_LOCATIONS, MAX_QUESTS, MAX_SCHEDULE_ENTRIES,
-    MAX_STAGES_PER_QUEST, MAX_TRIGGERS,
+    ClueDef, ExitDef, LocationDef, QuestDef, QuestStage, ScheduleEntry, TriggerDef, WorldCatalog,
+    WorldCatalogBuilder, MAX_CLUES, MAX_EXITS_PER_LOCATION, MAX_LOCATIONS, MAX_QUESTS,
+    MAX_SCHEDULE_ENTRIES, MAX_STAGES_PER_QUEST, MAX_TAGS_PER_CLUE, MAX_TRIGGERS,
 };
 pub use crate::error::{CatalogError, VarOwner, WorldError, WorldField, WorldLimitKind};
 pub use crate::ops::{
     ChangeOutcome, EvaluatedExit, FiredTrigger, InitOutcome, StateValidationReport, TravelOutcome,
 };
 pub use crate::time::{
-    day_index, minute_of_day, weekday, DayMask, DAYS_PER_WEEK, MAX_MINUTE_OF_DAY,
+    advance_day, advance_to_time, day_index, minute_of_day, weekday, DayMask, DAYS_PER_WEEK,
+    MAX_MINUTE_OF_DAY,
 };

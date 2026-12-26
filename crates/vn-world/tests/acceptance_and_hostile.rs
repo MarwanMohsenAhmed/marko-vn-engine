@@ -5,11 +5,11 @@ use std::error::Error as StdError;
 use vn_core::{Clock, Error as CoreError, Expr, Id, Interner, Value, MINUTES_PER_DAY};
 use vn_state::{GameState, Rollback};
 use vn_world::{
-    day_index, minute_of_day, weekday, CatalogError, ChangeOutcome, DayMask, EvaluatedExit,
-    ExitDef, FiredTrigger, LocationDef, QuestDef, QuestStage, ScheduleEntry, TravelOutcome,
-    TriggerDef, VarOwner, WorldCatalog, WorldError, WorldField, WorldLimitKind,
-    MAX_EXITS_PER_LOCATION, MAX_LOCATIONS, MAX_QUESTS, MAX_SCHEDULE_ENTRIES, MAX_STAGES_PER_QUEST,
-    MAX_TRIGGERS,
+    advance_day, advance_to_time, day_index, minute_of_day, weekday, CatalogError, ChangeOutcome,
+    ClueDef, DayMask, EvaluatedExit, ExitDef, FiredTrigger, LocationDef, QuestDef, QuestStage,
+    ScheduleEntry, TravelOutcome, TriggerDef, VarOwner, WorldCatalog, WorldError, WorldField,
+    WorldLimitKind, MAX_CLUES, MAX_EXITS_PER_LOCATION, MAX_LOCATIONS, MAX_QUESTS,
+    MAX_SCHEDULE_ENTRIES, MAX_STAGES_PER_QUEST, MAX_TAGS_PER_CLUE, MAX_TRIGGERS,
 };
 
 fn id(raw: u32) -> Id {
@@ -923,8 +923,8 @@ fn initialize_is_idempotent_non_overwriting_and_atomic() {
 
     // Non-overwrite: pre-populate location=2 and quest=2, leave trigger vars missing.
     let mut partial = GameState::new(7);
-    partial.set(loc_var, Value::Int(2)).unwrap();
-    partial.set(quest_var, Value::Int(2)).unwrap();
+    partial.set(loc_var, Value::Id(id(2))).unwrap();
+    partial.set(quest_var, Value::Id(id(2))).unwrap();
     let filled = world.initialize(&mut partial).unwrap();
     assert_eq!(filled.variables_written, 2);
     assert_eq!(world.current_location(&partial).unwrap(), id(2));
@@ -1382,7 +1382,7 @@ fn triggers_once_cooldown_order_no_cascade_and_atomic_error() {
 #[test]
 fn content_hash_is_order_and_span_independent_and_pinned() {
     // Pinned golden hash for empty catalog.
-    assert_eq!(WorldCatalog::empty().content_hash(), 0x3306_46e1_eceb_5466);
+    assert_eq!(WorldCatalog::empty().content_hash(), 0x99be_73a3_0c3b_80ff);
 
     let mut interner = Interner::new();
     let flag = interner.intern("flag");
@@ -1566,21 +1566,25 @@ fn hostile_state_returns_typed_errors_without_panics() {
         })
     ));
 
-    // Invalid raw IDs (0, -1, u32::MAX + 1) in location_var and quest_var.
-    for raw in [0i64, -1, i64::MIN, i64::from(u32::MAX) + 1, i64::MAX] {
+    // Any Value::Int (including valid numeric IDs) is rejected as TypeMismatch in location_var and quest_var.
+    for raw in [0i64, -1, 1, 2, i64::MIN, i64::from(u32::MAX) + 1, i64::MAX] {
         s.set(loc_var, Value::Int(raw)).unwrap();
-        assert_eq!(
+        assert!(matches!(
             world.current_location(&s),
-            Err(WorldError::InvalidStoredId {
+            Err(WorldError::StateError {
                 field: WorldField::PlayerLocation,
-                var: loc_var,
-                raw_value: raw,
-            })
-        );
+                var,
+                source: CoreError::TypeMismatch {
+                    expected: "Id",
+                    found: "Int",
+                    ..
+                },
+            }) if var == loc_var
+        ));
     }
 
     // Unknown valid ID in location_var and quest_var.
-    s.set(loc_var, Value::Int(999)).unwrap();
+    s.set(loc_var, Value::Id(id(999))).unwrap();
     assert_eq!(
         world.current_location(&s),
         Err(WorldError::UnknownStoredLocation {
@@ -1588,7 +1592,7 @@ fn hostile_state_returns_typed_errors_without_panics() {
             location: id(999)
         })
     );
-    s.set(quest_var, Value::Int(888)).unwrap();
+    s.set(quest_var, Value::Id(id(888))).unwrap();
     assert_eq!(
         world.quest_stage(&s, id(50)),
         Err(WorldError::UnknownStoredQuestStage {
@@ -1782,4 +1786,391 @@ fn trigger_clock_timestamp_overflow_and_once_short_circuit() {
     assert_eq!(once_only.evaluate_triggers(&mut s2).unwrap().len(), 1);
     s2.remove(flag);
     assert_eq!(once_only.evaluate_triggers(&mut s2).unwrap().len(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Phase 2: Value::Id storage, ClueDef catalog + ops, pure time helpers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hostile_value_int_rejected_for_location_and_quest_stage() {
+    let loc_var = id(300);
+    let quest_var = id(301);
+    let world = WorldCatalog::builder()
+        .location_var(loc_var)
+        .default_location(id(1))
+        .with_location(loc(
+            1,
+            vec![ExitDef {
+                to: id(2),
+                minutes: 10,
+                condition: None,
+            }],
+        ))
+        .with_location(loc(2, vec![]))
+        .with_quest(QuestDef {
+            id: id(50),
+            title_key: id(500),
+            stage_var: quest_var,
+            entry_stage: id(10),
+            stages: vec![stage(10, &[20]), stage(20, &[])],
+        })
+        .build()
+        .unwrap();
+
+    let mut state = GameState::new(1);
+    world.initialize(&mut state).unwrap();
+    assert_eq!(state.get(loc_var), Some(&Value::Id(id(1))));
+    assert_eq!(state.get(quest_var), Some(&Value::Id(id(10))));
+
+    world.travel(&mut state, id(2)).unwrap();
+    world.advance_quest(&mut state, id(50), id(20)).unwrap();
+    assert_eq!(state.get(loc_var), Some(&Value::Id(id(2))));
+    assert_eq!(state.get(quest_var), Some(&Value::Id(id(20))));
+    assert!(world.validate_state(&state).is_valid());
+
+    // Overwrite location_var with Value::Int(2) -> rejected by current_location, travel, validate_state.
+    let mut bad_loc = state.clone();
+    bad_loc.set(loc_var, Value::Int(2)).unwrap();
+    let report = world.validate_state(&bad_loc);
+    assert_eq!(report.len(), 1);
+    assert!(matches!(
+        &report.issues()[0],
+        WorldError::StateError {
+            field: WorldField::PlayerLocation,
+            source: CoreError::TypeMismatch {
+                expected: "Id",
+                found: "Int",
+                ..
+            },
+            ..
+        }
+    ));
+
+    // Overwrite quest stage_var with Value::Int(20) -> rejected by quest_stage, advance_quest, validate_state.
+    let mut bad_quest = state.clone();
+    bad_quest.set(quest_var, Value::Int(20)).unwrap();
+    assert!(matches!(
+        world.quest_stage(&bad_quest, id(50)),
+        Err(WorldError::StateError {
+            field: WorldField::QuestStage(q),
+            source: CoreError::TypeMismatch {
+                expected: "Id",
+                found: "Int",
+                ..
+            },
+            ..
+        }) if q == id(50)
+    ));
+    let q_report = world.validate_state(&bad_quest);
+    assert_eq!(q_report.len(), 1);
+    assert!(matches!(
+        &q_report.issues()[0],
+        WorldError::StateError {
+            field: WorldField::QuestStage(_),
+            source: CoreError::TypeMismatch {
+                expected: "Id",
+                found: "Int",
+                ..
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn clue_catalog_hash_insertion_invariant_and_validation() {
+    let clue_a = ClueDef {
+        id: id(10),
+        title_key: id(100),
+        body_key: id(101),
+        tags: vec![id(3), id(1), id(2)],
+    };
+    let clue_b = ClueDef {
+        id: id(20),
+        title_key: id(200),
+        body_key: id(201),
+        tags: vec![id(2)],
+    };
+
+    let cat_ab = WorldCatalog::builder()
+        .with_clue(clue_a.clone())
+        .with_clue(clue_b.clone())
+        .build()
+        .unwrap();
+
+    let clue_a_reordered = ClueDef {
+        id: id(10),
+        title_key: id(100),
+        body_key: id(101),
+        tags: vec![id(2), id(3), id(1)],
+    };
+    let cat_ba = WorldCatalog::builder()
+        .with_clue(clue_b.clone())
+        .with_clue(clue_a_reordered)
+        .build()
+        .unwrap();
+
+    assert_eq!(cat_ab.content_hash(), cat_ba.content_hash());
+    assert_eq!(cat_ab.clue_count(), 2);
+    assert_eq!(cat_ab.clue(id(10)).unwrap().tags, vec![id(1), id(2), id(3)]);
+
+    // Different clue body_key changes content_hash.
+    let mut clue_b_mod = clue_b.clone();
+    clue_b_mod.body_key = id(299);
+    let cat_mod = WorldCatalog::builder()
+        .with_clue(clue_a.clone())
+        .with_clue(clue_b_mod)
+        .build()
+        .unwrap();
+    assert_ne!(cat_ab.content_hash(), cat_mod.content_hash());
+
+    // Hostile: duplicate clue ID rejected.
+    assert_eq!(
+        WorldCatalog::builder()
+            .with_clue(clue_a.clone())
+            .with_clue(clue_a.clone())
+            .build()
+            .unwrap_err(),
+        CatalogError::DuplicateClueId { clue: id(10) }
+    );
+
+    // Hostile: duplicate tag within clue rejected.
+    assert_eq!(
+        WorldCatalog::builder()
+            .with_clue(ClueDef {
+                id: id(30),
+                title_key: id(300),
+                body_key: id(301),
+                tags: vec![id(5), id(5)],
+            })
+            .build()
+            .unwrap_err(),
+        CatalogError::DuplicateClueTag {
+            clue: id(30),
+            tag: id(5),
+        }
+    );
+
+    // Hostile: Id::INVALID rejected in id, title_key, body_key, tags.
+    assert!(matches!(
+        WorldCatalog::builder()
+            .with_clue(ClueDef {
+                id: Id::INVALID,
+                title_key: id(1),
+                body_key: id(2),
+                tags: vec![],
+            })
+            .build(),
+        Err(CatalogError::InvalidId {
+            field: "clue.id",
+            ..
+        })
+    ));
+    assert!(matches!(
+        WorldCatalog::builder()
+            .with_clue(ClueDef {
+                id: id(1),
+                title_key: Id::INVALID,
+                body_key: id(2),
+                tags: vec![],
+            })
+            .build(),
+        Err(CatalogError::InvalidId {
+            field: "clue.title_key",
+            ..
+        })
+    ));
+    assert!(matches!(
+        WorldCatalog::builder()
+            .with_clue(ClueDef {
+                id: id(1),
+                title_key: id(2),
+                body_key: Id::INVALID,
+                tags: vec![],
+            })
+            .build(),
+        Err(CatalogError::InvalidId {
+            field: "clue.body_key",
+            ..
+        })
+    ));
+    assert!(matches!(
+        WorldCatalog::builder()
+            .with_clue(ClueDef {
+                id: id(1),
+                title_key: id(2),
+                body_key: id(3),
+                tags: vec![Id::INVALID],
+            })
+            .build(),
+        Err(CatalogError::InvalidId {
+            field: "clue.tags",
+            ..
+        })
+    ));
+
+    // Hostile: MAX_TAGS_PER_CLUE and MAX_CLUES caps enforced.
+    let too_many_tags: Vec<Id> = (1..=(MAX_TAGS_PER_CLUE as u32 + 1)).map(id).collect();
+    assert!(matches!(
+        WorldCatalog::builder()
+            .with_clue(ClueDef {
+                id: id(1),
+                title_key: id(2),
+                body_key: id(3),
+                tags: too_many_tags,
+            })
+            .build(),
+        Err(CatalogError::LimitExceeded {
+            kind: WorldLimitKind::TagsPerClue,
+            ..
+        })
+    ));
+
+    let mut b = WorldCatalog::builder();
+    for i in 1..=(MAX_CLUES as u32 + 1) {
+        b.push_clue(ClueDef {
+            id: id(i),
+            title_key: id(1000 + i),
+            body_key: id(2000 + i),
+            tags: vec![],
+        });
+    }
+    assert!(matches!(
+        b.build(),
+        Err(CatalogError::LimitExceeded {
+            kind: WorldLimitKind::Clues,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn clue_ops_idempotent_tag_counting_and_hostile_unknowns() {
+    let tag_cafe = id(100);
+    let tag_night = id(101);
+    let tag_unused = id(102);
+
+    let world = WorldCatalog::builder()
+        .with_clue(ClueDef {
+            id: id(1),
+            title_key: id(10),
+            body_key: id(11),
+            tags: vec![tag_cafe, tag_night],
+        })
+        .with_clue(ClueDef {
+            id: id(2),
+            title_key: id(20),
+            body_key: id(21),
+            tags: vec![tag_cafe],
+        })
+        .with_clue(ClueDef {
+            id: id(3),
+            title_key: id(30),
+            body_key: id(31),
+            tags: vec![tag_night],
+        })
+        .build()
+        .unwrap();
+
+    let mut state = GameState::new(42);
+    assert_eq!(world.has_clue(&state, id(1)), Ok(false));
+    assert_eq!(world.clue_count_by_tag(&state, tag_cafe), Ok(0));
+
+    // First discovery returns true and changes state_hash.
+    let hash_0 = state.state_hash();
+    assert_eq!(world.discover_clue(&mut state, id(1)), Ok(true));
+    let hash_1 = state.state_hash();
+    assert_ne!(hash_0, hash_1);
+    assert_eq!(world.has_clue(&state, id(1)), Ok(true));
+
+    // Rediscovering same clue is idempotent: returns false and leaves state_hash identical.
+    assert_eq!(world.discover_clue(&mut state, id(1)), Ok(false));
+    assert_eq!(state.state_hash(), hash_1);
+
+    // Discover clue 2 and verify tag counts.
+    assert_eq!(world.discover_clue(&mut state, id(2)), Ok(true));
+    assert_eq!(world.clue_count_by_tag(&state, tag_cafe), Ok(2));
+    assert_eq!(world.clue_count_by_tag(&state, tag_night), Ok(1));
+    assert_eq!(world.clue_count_by_tag(&state, tag_unused), Ok(0));
+
+    // Hostile: unknown clue and Id::INVALID rejected without mutating state.
+    let hash_before = state.state_hash();
+    assert_eq!(
+        world.discover_clue(&mut state, id(999)),
+        Err(WorldError::UnknownClue { clue: id(999) })
+    );
+    assert_eq!(
+        world.discover_clue(&mut state, Id::INVALID),
+        Err(WorldError::InvalidId { field: "clue" })
+    );
+    assert_eq!(
+        world.has_clue(&state, id(999)),
+        Err(WorldError::UnknownClue { clue: id(999) })
+    );
+    assert_eq!(
+        world.has_clue(&state, Id::INVALID),
+        Err(WorldError::InvalidId { field: "clue" })
+    );
+    assert_eq!(
+        world.clue_count_by_tag(&state, Id::INVALID),
+        Err(WorldError::InvalidId { field: "tag" })
+    );
+    assert_eq!(state.state_hash(), hash_before);
+
+    // Hostile: unknown stored clue in GameState flagged by clue_count_by_tag and validate_state.
+    state.add_clue(id(777)).unwrap();
+    assert_eq!(
+        world.clue_count_by_tag(&state, tag_cafe),
+        Err(WorldError::UnknownStoredClue { clue: id(777) })
+    );
+    let report = world.validate_state(&state);
+    assert_eq!(report.len(), 1);
+    assert_eq!(
+        report.issues()[0],
+        WorldError::UnknownStoredClue { clue: id(777) }
+    );
+}
+
+#[test]
+fn pure_time_helpers_advance_to_time_and_advance_day() {
+    let c = Clock::from_day_time(2, 14, 30).unwrap();
+    // Forward same day
+    let c2 = advance_to_time(&c, 22 * 60).unwrap();
+    assert_eq!(c2.day(), 2);
+    assert_eq!(c2.hour(), 22);
+    assert_eq!(c2.minute(), 0);
+    // Original clock untouched (pure helper)
+    assert_eq!(c.hour(), 14);
+
+    // Wrap to next day
+    let c3 = advance_to_time(&c2, 6 * 60 + 15).unwrap();
+    assert_eq!(c3.day(), 3);
+    assert_eq!(c3.hour(), 6);
+    assert_eq!(c3.minute(), 15);
+
+    // Idempotent when already at target
+    assert_eq!(advance_to_time(&c3, 6 * 60 + 15), Ok(c3));
+
+    // advance_day always goes to next day
+    let c4 = advance_day(&c3, 6 * 60 + 15).unwrap();
+    assert_eq!(c4.day(), 4);
+    assert_eq!(c4.hour(), 6);
+    assert_eq!(c4.minute(), 15);
+
+    // Invalid target >= 1440 and u64::MAX overflow rejected
+    assert!(matches!(
+        advance_to_time(&c, 1440),
+        Err(CoreError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        advance_day(&c, 1500),
+        Err(CoreError::InvalidArgument { .. })
+    ));
+    let max_clock = Clock::from_total_minutes(u64::MAX);
+    assert_eq!(
+        advance_to_time(&max_clock, 0),
+        Err(CoreError::IntegerOverflow)
+    );
+    assert_eq!(advance_day(&max_clock, 0), Err(CoreError::IntegerOverflow));
 }

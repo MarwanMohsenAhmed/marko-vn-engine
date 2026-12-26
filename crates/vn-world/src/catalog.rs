@@ -30,6 +30,12 @@ pub const MAX_STAGES_PER_QUEST: usize = 64;
 /// Maximum number of condition triggers permitted in a single [`WorldCatalog`].
 pub const MAX_TRIGGERS: usize = 1_024;
 
+/// Maximum number of clues permitted in a single [`WorldCatalog`].
+pub const MAX_CLUES: usize = 512;
+
+/// Maximum number of tags permitted on a single [`ClueDef`].
+pub const MAX_TAGS_PER_CLUE: usize = 32;
+
 /// A directed travel edge from one location to another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitDef {
@@ -138,7 +144,7 @@ impl QuestStage {
     }
 }
 
-/// An immutable quest definition backed by a `GameState` integer stage variable.
+/// An immutable quest definition backed by a `GameState` [`vn_core::Value::Id`] stage variable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QuestDef {
     /// Unique quest identifier.
@@ -183,6 +189,27 @@ pub struct TriggerDef {
     pub command: Id,
 }
 
+/// An immutable clue/evidence definition registered in [`WorldCatalog`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClueDef {
+    /// Unique clue identifier.
+    pub id: Id,
+    /// Opaque localization key for the clue's title.
+    pub title_key: Id,
+    /// Opaque localization key for the clue's body/description.
+    pub body_key: Id,
+    /// Categorization tag identifiers (canonicalized in ascending [`Id`] order inside [`WorldCatalog`]).
+    pub tags: Vec<Id>,
+}
+
+impl ClueDef {
+    /// Returns `true` if `tag` is attached to this clue (binary search on canonicalized tags).
+    #[must_use]
+    pub fn has_tag(&self, tag: Id) -> bool {
+        self.tags.binary_search(&tag).is_ok()
+    }
+}
+
 /// Fluent builder for constructing a validated [`WorldCatalog`].
 #[derive(Debug, Clone, Default)]
 pub struct WorldCatalogBuilder {
@@ -192,6 +219,7 @@ pub struct WorldCatalogBuilder {
     schedules: Vec<ScheduleEntry>,
     quests: Vec<QuestDef>,
     triggers: Vec<TriggerDef>,
+    clues: Vec<ClueDef>,
 }
 
 impl WorldCatalogBuilder {
@@ -267,15 +295,29 @@ impl WorldCatalogBuilder {
         self
     }
 
+    /// Appends a clue definition in a fluent builder chain.
+    #[must_use]
+    pub fn with_clue(mut self, clue: ClueDef) -> Self {
+        self.clues.push(clue);
+        self
+    }
+
+    /// Appends a clue definition by mutable reference.
+    pub fn push_clue(&mut self, clue: ClueDef) -> &mut Self {
+        self.clues.push(clue);
+        self
+    }
+
     /// Validates all definitions and builds an immutable [`WorldCatalog`].
     pub fn build(self) -> Result<WorldCatalog, CatalogError> {
-        WorldCatalog::from_parts(
+        WorldCatalog::from_parts_with_clues(
             self.location_var,
             self.default_location,
             self.locations,
             self.schedules,
             self.quests,
             self.triggers,
+            self.clues,
         )
     }
 }
@@ -299,6 +341,7 @@ pub struct WorldCatalog {
     schedules_by_actor: BTreeMap<Id, Vec<ScheduleEntry>>,
     quests: BTreeMap<Id, QuestDef>,
     triggers: BTreeMap<Id, TriggerDef>,
+    clues: BTreeMap<Id, ClueDef>,
     owned_vars: Vec<Id>,
     condition_vars: Vec<Id>,
     referenced_vars: Vec<Id>,
@@ -313,8 +356,10 @@ impl WorldCatalog {
         let schedules = Vec::new();
         let quests = BTreeMap::new();
         let triggers = BTreeMap::new();
-        let content_hash =
-            compute_content_hash(None, None, &locations, &schedules, &quests, &triggers);
+        let clues = BTreeMap::new();
+        let content_hash = compute_content_hash(
+            None, None, &locations, &schedules, &quests, &triggers, &clues,
+        );
         Self {
             location_var: None,
             default_location: None,
@@ -323,6 +368,7 @@ impl WorldCatalog {
             schedules_by_actor: BTreeMap::new(),
             quests,
             triggers,
+            clues,
             owned_vars: Vec::new(),
             condition_vars: Vec::new(),
             referenced_vars: Vec::new(),
@@ -336,7 +382,7 @@ impl WorldCatalog {
         WorldCatalogBuilder::new()
     }
 
-    /// Validates and canonicalizes raw world definitions into an immutable [`WorldCatalog`].
+    /// Validates and canonicalizes raw world definitions (without clues) into an immutable [`WorldCatalog`].
     pub fn from_parts(
         location_var: Option<Id>,
         default_location: Option<Id>,
@@ -344,6 +390,27 @@ impl WorldCatalog {
         raw_schedules: Vec<ScheduleEntry>,
         raw_quests: Vec<QuestDef>,
         raw_triggers: Vec<TriggerDef>,
+    ) -> Result<Self, CatalogError> {
+        Self::from_parts_with_clues(
+            location_var,
+            default_location,
+            raw_locations,
+            raw_schedules,
+            raw_quests,
+            raw_triggers,
+            Vec::new(),
+        )
+    }
+
+    /// Validates and canonicalizes raw world definitions (including clues) into an immutable [`WorldCatalog`].
+    pub fn from_parts_with_clues(
+        location_var: Option<Id>,
+        default_location: Option<Id>,
+        raw_locations: Vec<LocationDef>,
+        raw_schedules: Vec<ScheduleEntry>,
+        raw_quests: Vec<QuestDef>,
+        raw_triggers: Vec<TriggerDef>,
+        raw_clues: Vec<ClueDef>,
     ) -> Result<Self, CatalogError> {
         // 1. Check top-level collection caps before allocation/indexing.
         if raw_locations.len() > MAX_LOCATIONS {
@@ -376,6 +443,14 @@ impl WorldCatalog {
                 owner: None,
                 limit: MAX_TRIGGERS,
                 actual: raw_triggers.len(),
+            });
+        }
+        if raw_clues.len() > MAX_CLUES {
+            return Err(CatalogError::LimitExceeded {
+                kind: WorldLimitKind::Clues,
+                owner: None,
+                limit: MAX_CLUES,
+                actual: raw_clues.len(),
             });
         }
 
@@ -663,6 +738,35 @@ impl WorldCatalog {
             triggers.insert(trig_id, trigger);
         }
 
+        // 8. Validate clues (IDs, tag caps, duplicate IDs/tags, canonical tag ordering).
+        let mut clues: BTreeMap<Id, ClueDef> = BTreeMap::new();
+        for mut clue in raw_clues {
+            require_valid_id(clue.id, "clue.id", None)?;
+            if clues.contains_key(&clue.id) {
+                return Err(CatalogError::DuplicateClueId { clue: clue.id });
+            }
+            let clue_id = clue.id;
+            require_valid_id(clue.title_key, "clue.title_key", Some(clue_id))?;
+            require_valid_id(clue.body_key, "clue.body_key", Some(clue_id))?;
+            if clue.tags.len() > MAX_TAGS_PER_CLUE {
+                return Err(CatalogError::LimitExceeded {
+                    kind: WorldLimitKind::TagsPerClue,
+                    owner: Some(clue_id),
+                    limit: MAX_TAGS_PER_CLUE,
+                    actual: clue.tags.len(),
+                });
+            }
+            let mut seen_tags = BTreeSet::new();
+            for &tag in &clue.tags {
+                require_valid_id(tag, "clue.tags", Some(clue_id))?;
+                if !seen_tags.insert(tag) {
+                    return Err(CatalogError::DuplicateClueTag { clue: clue_id, tag });
+                }
+            }
+            clue.tags.sort();
+            clues.insert(clue_id, clue);
+        }
+
         let owned_vars: Vec<Id> = var_owners.keys().copied().collect();
         let condition_vars: Vec<Id> = cond_var_set.iter().copied().collect();
         let mut all_vars: BTreeSet<Id> = var_owners.keys().copied().collect();
@@ -676,6 +780,7 @@ impl WorldCatalog {
             &schedules,
             &quests,
             &triggers,
+            &clues,
         );
 
         Ok(Self {
@@ -686,6 +791,7 @@ impl WorldCatalog {
             schedules_by_actor,
             quests,
             triggers,
+            clues,
             owned_vars,
             condition_vars,
             referenced_vars,
@@ -782,6 +888,23 @@ impl WorldCatalog {
     /// Iterates over all validated [`TriggerDef`]s in deterministic ascending [`Id`] order.
     pub fn triggers(&self) -> impl ExactSizeIterator<Item = &TriggerDef> {
         self.triggers.values()
+    }
+
+    /// Returns the number of clues in the catalog.
+    #[must_use]
+    pub fn clue_count(&self) -> usize {
+        self.clues.len()
+    }
+
+    /// Looks up a validated [`ClueDef`] by its [`Id`].
+    #[must_use]
+    pub fn clue(&self, id: Id) -> Option<&ClueDef> {
+        self.clues.get(&id)
+    }
+
+    /// Iterates over all validated [`ClueDef`]s in deterministic ascending [`Id`] order.
+    pub fn clues(&self) -> impl ExactSizeIterator<Item = &ClueDef> {
+        self.clues.values()
     }
 
     /// Returns every `GameState` variable [`Id`] owned/written by this catalog
@@ -915,6 +1038,7 @@ fn compute_content_hash(
     schedules: &[ScheduleEntry],
     quests: &BTreeMap<Id, QuestDef>,
     triggers: &BTreeMap<Id, TriggerDef>,
+    clues: &BTreeMap<Id, ClueDef>,
 ) -> u64 {
     let mut h = StateHasher::new();
     h.write_bytes(WORLD_CATALOG_HASH_DOMAIN);
@@ -971,6 +1095,17 @@ fn compute_content_hash(
         h.write_u32(trig.cooldown_minutes);
         write_opt_id(&mut h, trig.last_fired_var);
         h.write_u32(trig.command.raw());
+    }
+
+    h.write_u64(clues.len() as u64);
+    for clue in clues.values() {
+        h.write_u32(clue.id.raw());
+        h.write_u32(clue.title_key.raw());
+        h.write_u32(clue.body_key.raw());
+        h.write_u64(clue.tags.len() as u64);
+        for &tag in &clue.tags {
+            h.write_u32(tag.raw());
+        }
     }
 
     h.finish()

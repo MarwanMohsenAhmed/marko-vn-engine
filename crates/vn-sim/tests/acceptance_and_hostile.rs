@@ -2,10 +2,11 @@ use std::error::Error as StdError;
 
 use vn_core::{Expr, Id, Interner, Value};
 use vn_sim::{
-    CatalogError, CurrencyDef, Grant, ItemDef, LootAward, LootEntry, LootReward, LootTableDef,
-    ShopDef, ShopEntry, SimCatalog, SimError, SimField, SimLimitKind, Stock, TradeKind, TradeLine,
-    VarOwner, MAX_CURRENCIES, MAX_ENTRIES_PER_LOOT_TABLE, MAX_ENTRIES_PER_SHOP, MAX_ITEMS,
-    MAX_LOOT_TABLES, MAX_SHOPS,
+    CatalogError, CraftOutcome, CurrencyDef, Grant, ItemDef, LootAward, LootEntry, LootReward,
+    LootTableDef, RecipeCurrencyCost, RecipeDef, RecipeItem, ShopDef, ShopEntry, SimCatalog,
+    SimError, SimField, SimLimitKind, Stock, TradeKind, TradeLine, VarOwner, MAX_CURRENCIES,
+    MAX_ENTRIES_PER_LOOT_TABLE, MAX_ENTRIES_PER_SHOP, MAX_ITEMS, MAX_LOOT_TABLES, MAX_RECIPES,
+    MAX_RECIPE_CURRENCY_COSTS, MAX_RECIPE_INPUTS, MAX_RECIPE_OUTPUTS, MAX_SHOPS,
 };
 use vn_state::{GameState, Rollback};
 
@@ -1986,4 +1987,672 @@ fn save_snapshot_and_rollback_revert_buy_and_loot_including_rng() {
     assert_eq!(tx3, tx1);
     assert_eq!(loot3, loot1);
     assert_eq!(restored_snap.state_hash(), hash_after);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Crafting Recipes (RecipeDef, can_craft, atomic craft)
+// ---------------------------------------------------------------------------
+
+fn parse_expr(src: &str, interner: &mut Interner) -> Expr {
+    compile_expr_with_interner(src, interner)
+}
+
+fn make_currency(cid: u32, var: u32, default_balance: i64, max_balance: i64) -> CurrencyDef {
+    CurrencyDef {
+        id: id(cid),
+        name_key: id(cid),
+        balance_var: id(var),
+        default_balance,
+        max_balance,
+    }
+}
+
+fn make_item(
+    iid: u32,
+    var: u32,
+    default_count: u32,
+    max_stack: u32,
+    base_price: Option<i64>,
+    sell_permille: u32,
+) -> ItemDef {
+    ItemDef {
+        id: id(iid),
+        name_key: id(iid),
+        description_key: None,
+        icon_asset: None,
+        count_var: id(var),
+        default_count,
+        max_stack,
+        base_price,
+        sell_permille,
+    }
+}
+
+#[test]
+fn recipe_catalog_validation_caps_and_hash_invariance() {
+    let mut interner = Interner::new();
+    let unlocked_var = interner.intern("has_kettle");
+    let cond_a = parse_expr("has_kettle == true", &mut interner);
+    let cond_b = parse_expr("  has_kettle==true  ", &mut interner);
+
+    let curr1 = make_currency(1, 100, 50, 1000);
+    let curr2 = make_currency(2, 101, 50, 1000);
+    let item1 = make_item(10, 200, 5, 10, Some(10), 500);
+    let item2 = make_item(11, 201, 5, 10, Some(10), 500);
+    let item3 = make_item(12, 202, 0, 5, Some(25), 500);
+
+    let r1 = RecipeDef {
+        id: id(50),
+        inputs: vec![
+            RecipeItem {
+                item: id(11),
+                qty: 2,
+            },
+            RecipeItem {
+                item: id(10),
+                qty: 1,
+            },
+        ],
+        currency_costs: vec![
+            RecipeCurrencyCost {
+                currency: id(2),
+                amount: 5,
+            },
+            RecipeCurrencyCost {
+                currency: id(1),
+                amount: 10,
+            },
+        ],
+        outputs: vec![RecipeItem {
+            item: id(12),
+            qty: 1,
+        }],
+        time_cost: 15,
+        condition: Some(cond_a),
+    };
+    let r1_reordered = RecipeDef {
+        id: id(50),
+        inputs: vec![
+            RecipeItem {
+                item: id(10),
+                qty: 1,
+            },
+            RecipeItem {
+                item: id(11),
+                qty: 2,
+            },
+        ],
+        currency_costs: vec![
+            RecipeCurrencyCost {
+                currency: id(1),
+                amount: 10,
+            },
+            RecipeCurrencyCost {
+                currency: id(2),
+                amount: 5,
+            },
+        ],
+        outputs: vec![RecipeItem {
+            item: id(12),
+            qty: 1,
+        }],
+        time_cost: 15,
+        condition: Some(cond_b),
+    };
+    let r2 = RecipeDef {
+        id: id(60),
+        inputs: vec![],
+        currency_costs: vec![],
+        outputs: vec![RecipeItem {
+            item: id(12),
+            qty: 2,
+        }],
+        time_cost: 0,
+        condition: None,
+    };
+
+    let cat_a = SimCatalog::builder()
+        .with_currency(curr1)
+        .with_currency(curr2)
+        .with_item(item1)
+        .with_item(item2)
+        .with_item(item3)
+        .with_recipe(r1.clone())
+        .with_recipe(r2.clone())
+        .build()
+        .unwrap();
+    let cat_b = SimCatalog::builder()
+        .with_currency(curr2)
+        .with_currency(curr1)
+        .with_item(item3)
+        .with_item(item2)
+        .with_item(item1)
+        .with_recipe(r2.clone())
+        .with_recipe(r1_reordered)
+        .build()
+        .unwrap();
+
+    assert_eq!(cat_a.content_hash(), cat_b.content_hash());
+    assert_eq!(cat_a.recipe_count(), 2);
+    assert!(cat_a.condition_vars().contains(&unlocked_var));
+    assert!(cat_a.referenced_vars().contains(&unlocked_var));
+
+    // Duplicate recipe ID rejected.
+    assert_eq!(
+        SimCatalog::builder()
+            .with_currency(curr1)
+            .with_currency(curr2)
+            .with_item(item1)
+            .with_item(item2)
+            .with_item(item3)
+            .with_recipe(r1.clone())
+            .with_recipe(r1.clone())
+            .build()
+            .unwrap_err(),
+        CatalogError::DuplicateRecipeId { recipe: id(50) }
+    );
+
+    // Empty outputs rejected.
+    assert_eq!(
+        SimCatalog::builder()
+            .with_item(item1)
+            .with_recipe(RecipeDef {
+                id: id(51),
+                inputs: vec![RecipeItem {
+                    item: id(10),
+                    qty: 1
+                }],
+                currency_costs: vec![],
+                outputs: vec![],
+                time_cost: 0,
+                condition: None,
+            })
+            .build()
+            .unwrap_err(),
+        CatalogError::EmptyRecipeOutputs { recipe: id(51) }
+    );
+
+    // Duplicate input / currency_cost / output rejected.
+    assert_eq!(
+        SimCatalog::builder()
+            .with_item(item1)
+            .with_item(item3)
+            .with_recipe(RecipeDef {
+                id: id(52),
+                inputs: vec![
+                    RecipeItem {
+                        item: id(10),
+                        qty: 1
+                    },
+                    RecipeItem {
+                        item: id(10),
+                        qty: 2
+                    },
+                ],
+                currency_costs: vec![],
+                outputs: vec![RecipeItem {
+                    item: id(12),
+                    qty: 1
+                }],
+                time_cost: 0,
+                condition: None,
+            })
+            .build()
+            .unwrap_err(),
+        CatalogError::DuplicateRecipeInput {
+            recipe: id(52),
+            item: id(10),
+        }
+    );
+    assert_eq!(
+        SimCatalog::builder()
+            .with_currency(curr1)
+            .with_item(item3)
+            .with_recipe(RecipeDef {
+                id: id(53),
+                inputs: vec![],
+                currency_costs: vec![
+                    RecipeCurrencyCost {
+                        currency: id(1),
+                        amount: 5
+                    },
+                    RecipeCurrencyCost {
+                        currency: id(1),
+                        amount: 5
+                    },
+                ],
+                outputs: vec![RecipeItem {
+                    item: id(12),
+                    qty: 1
+                }],
+                time_cost: 0,
+                condition: None,
+            })
+            .build()
+            .unwrap_err(),
+        CatalogError::DuplicateRecipeCurrencyCost {
+            recipe: id(53),
+            currency: id(1),
+        }
+    );
+    assert_eq!(
+        SimCatalog::builder()
+            .with_item(item3)
+            .with_recipe(RecipeDef {
+                id: id(54),
+                inputs: vec![],
+                currency_costs: vec![],
+                outputs: vec![
+                    RecipeItem {
+                        item: id(12),
+                        qty: 1
+                    },
+                    RecipeItem {
+                        item: id(12),
+                        qty: 1
+                    },
+                ],
+                time_cost: 0,
+                condition: None,
+            })
+            .build()
+            .unwrap_err(),
+        CatalogError::DuplicateRecipeOutput {
+            recipe: id(54),
+            item: id(12),
+        }
+    );
+
+    // Zero input qty, zero output qty, zero/negative currency cost, and output > max_stack rejected.
+    assert_eq!(
+        SimCatalog::builder()
+            .with_item(item1)
+            .with_item(item3)
+            .with_recipe(RecipeDef {
+                id: id(55),
+                inputs: vec![RecipeItem {
+                    item: id(10),
+                    qty: 0
+                }],
+                currency_costs: vec![],
+                outputs: vec![RecipeItem {
+                    item: id(12),
+                    qty: 1
+                }],
+                time_cost: 0,
+                condition: None,
+            })
+            .build()
+            .unwrap_err(),
+        CatalogError::ZeroRecipeQuantity {
+            recipe: id(55),
+            target: id(10),
+        }
+    );
+    assert_eq!(
+        SimCatalog::builder()
+            .with_item(item3)
+            .with_recipe(RecipeDef {
+                id: id(56),
+                inputs: vec![],
+                currency_costs: vec![],
+                outputs: vec![RecipeItem {
+                    item: id(12),
+                    qty: 0
+                }],
+                time_cost: 0,
+                condition: None,
+            })
+            .build()
+            .unwrap_err(),
+        CatalogError::ZeroRecipeQuantity {
+            recipe: id(56),
+            target: id(12),
+        }
+    );
+    for bad_amt in [0i64, -10] {
+        assert_eq!(
+            SimCatalog::builder()
+                .with_currency(curr1)
+                .with_item(item3)
+                .with_recipe(RecipeDef {
+                    id: id(57),
+                    inputs: vec![],
+                    currency_costs: vec![RecipeCurrencyCost {
+                        currency: id(1),
+                        amount: bad_amt,
+                    }],
+                    outputs: vec![RecipeItem {
+                        item: id(12),
+                        qty: 1
+                    }],
+                    time_cost: 0,
+                    condition: None,
+                })
+                .build()
+                .unwrap_err(),
+            CatalogError::InvalidRecipeCurrencyCost {
+                recipe: id(57),
+                currency: id(1),
+                amount: bad_amt,
+            }
+        );
+    }
+    assert_eq!(
+        SimCatalog::builder()
+            .with_item(item3)
+            .with_recipe(RecipeDef {
+                id: id(58),
+                inputs: vec![],
+                currency_costs: vec![],
+                outputs: vec![RecipeItem {
+                    item: id(12),
+                    qty: 6
+                }],
+                time_cost: 0,
+                condition: None,
+            })
+            .build()
+            .unwrap_err(),
+        CatalogError::RecipeOutputExceedsMaxStack {
+            recipe: id(58),
+            item: id(12),
+            qty: 6,
+            max_stack: 5,
+        }
+    );
+
+    // Capacity caps enforced.
+    let mut too_many = SimCatalog::builder().with_item(item3);
+    for i in 1..=(MAX_RECIPES as u32 + 1) {
+        too_many.push_recipe(RecipeDef {
+            id: id(1000 + i),
+            inputs: vec![],
+            currency_costs: vec![],
+            outputs: vec![RecipeItem {
+                item: id(12),
+                qty: 1,
+            }],
+            time_cost: 0,
+            condition: None,
+        });
+    }
+    assert!(matches!(
+        too_many.build(),
+        Err(CatalogError::LimitExceeded {
+            kind: SimLimitKind::Recipes,
+            ..
+        })
+    ));
+
+    let too_many_inputs: Vec<RecipeItem> = (1..=(MAX_RECIPE_INPUTS as u32 + 1))
+        .map(|i| RecipeItem {
+            item: id(i),
+            qty: 1,
+        })
+        .collect();
+    assert!(matches!(
+        SimCatalog::builder()
+            .with_item(item3)
+            .with_recipe(RecipeDef {
+                id: id(90),
+                inputs: too_many_inputs,
+                currency_costs: vec![],
+                outputs: vec![RecipeItem {
+                    item: id(12),
+                    qty: 1
+                }],
+                time_cost: 0,
+                condition: None,
+            })
+            .build(),
+        Err(CatalogError::LimitExceeded {
+            kind: SimLimitKind::InputsPerRecipe,
+            ..
+        })
+    ));
+
+    let too_many_costs: Vec<RecipeCurrencyCost> = (1..=(MAX_RECIPE_CURRENCY_COSTS as u32 + 1))
+        .map(|i| RecipeCurrencyCost {
+            currency: id(i),
+            amount: 1,
+        })
+        .collect();
+    assert!(matches!(
+        SimCatalog::builder()
+            .with_item(item3)
+            .with_recipe(RecipeDef {
+                id: id(91),
+                inputs: vec![],
+                currency_costs: too_many_costs,
+                outputs: vec![RecipeItem {
+                    item: id(12),
+                    qty: 1
+                }],
+                time_cost: 0,
+                condition: None,
+            })
+            .build(),
+        Err(CatalogError::LimitExceeded {
+            kind: SimLimitKind::CurrencyCostsPerRecipe,
+            ..
+        })
+    ));
+
+    let too_many_outputs: Vec<RecipeItem> = (1..=(MAX_RECIPE_OUTPUTS as u32 + 1))
+        .map(|i| RecipeItem {
+            item: id(i),
+            qty: 1,
+        })
+        .collect();
+    assert!(matches!(
+        SimCatalog::builder()
+            .with_item(item3)
+            .with_recipe(RecipeDef {
+                id: id(92),
+                inputs: vec![],
+                currency_costs: vec![],
+                outputs: too_many_outputs,
+                time_cost: 0,
+                condition: None,
+            })
+            .build(),
+        Err(CatalogError::LimitExceeded {
+            kind: SimLimitKind::OutputsPerRecipe,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn craft_atomic_preflight_all_or_nothing_and_hostile_failures() {
+    let mut interner = Interner::new();
+    let unlocked_var = interner.intern("station_unlocked");
+    let cond = parse_expr("station_unlocked == true", &mut interner);
+
+    let sim = SimCatalog::builder()
+        .with_currency(make_currency(1, 100, 20, 1000))
+        .with_item(make_item(10, 200, 3, 10, Some(5), 500)) // beans
+        .with_item(make_item(11, 201, 1, 10, Some(5), 500)) // sugar (short for qty 2!)
+        .with_item(make_item(12, 202, 0, 2, Some(25), 500)) // coffee (max_stack = 2)
+        .with_recipe(RecipeDef {
+            id: id(50),
+            inputs: vec![
+                RecipeItem {
+                    item: id(10),
+                    qty: 2,
+                },
+                RecipeItem {
+                    item: id(11),
+                    qty: 2,
+                },
+            ],
+            currency_costs: vec![RecipeCurrencyCost {
+                currency: id(1),
+                amount: 15,
+            }],
+            outputs: vec![RecipeItem {
+                item: id(12),
+                qty: 1,
+            }],
+            time_cost: 10,
+            condition: Some(cond),
+        })
+        .with_recipe(RecipeDef {
+            id: id(51),
+            // Overlapping input & output: consumes 2 beans, produces 1 bean (net -1)
+            inputs: vec![RecipeItem {
+                item: id(10),
+                qty: 2,
+            }],
+            currency_costs: vec![],
+            outputs: vec![RecipeItem {
+                item: id(10),
+                qty: 1,
+            }],
+            time_cost: 5,
+            condition: None,
+        })
+        .build()
+        .unwrap();
+
+    let mut state = GameState::new(99);
+    sim.initialize(&mut state).unwrap();
+    state.set(unlocked_var, Value::Bool(false)).unwrap();
+
+    // 1. Locked condition -> can_craft=false, craft=RecipeLocked, hash identical.
+    let hash_locked = state.state_hash();
+    assert_eq!(sim.can_craft(&state, id(50)), Ok(false));
+    assert_eq!(
+        sim.craft(&mut state, id(50)),
+        Err(SimError::RecipeLocked { recipe: id(50) })
+    );
+    assert_eq!(state.state_hash(), hash_locked);
+
+    // Unlock station.
+    state.set(unlocked_var, Value::Bool(true)).unwrap();
+
+    // 2. Hostile: short on second input (sugar=1 < 2) while currency & first input pass ->
+    //    must leave state_hash BIT-IDENTICAL (no currency/beans/clock mutation).
+    let hash_short = state.state_hash();
+    assert_eq!(sim.can_craft(&state, id(50)), Ok(false));
+    assert_eq!(
+        sim.craft(&mut state, id(50)),
+        Err(SimError::InsufficientItems {
+            item: id(11),
+            available: 1,
+            requested: 2,
+        })
+    );
+    assert_eq!(state.state_hash(), hash_short);
+    assert_eq!(sim.balance(&state, id(1)), Ok(20));
+    assert_eq!(sim.count(&state, id(10)), Ok(3));
+    assert_eq!(state.clock().total_minutes(), 0);
+
+    // Add missing sugar -> now craft succeeds!
+    sim.add_item(&mut state, id(11), 2).unwrap(); // sugar = 3
+    let mut rollback = Rollback::new();
+    rollback.checkpoint(&state);
+    let hash_pre_craft = state.state_hash();
+
+    assert_eq!(sim.can_craft(&state, id(50)), Ok(true));
+    let outcome = sim.craft(&mut state, id(50)).unwrap();
+    assert_eq!(
+        outcome,
+        CraftOutcome {
+            recipe: id(50),
+            inputs_consumed: vec![
+                RecipeItem {
+                    item: id(10),
+                    qty: 2
+                },
+                RecipeItem {
+                    item: id(11),
+                    qty: 2
+                },
+            ],
+            currency_spent: vec![RecipeCurrencyCost {
+                currency: id(1),
+                amount: 15,
+            }],
+            outputs_produced: vec![RecipeItem {
+                item: id(12),
+                qty: 1
+            }],
+            time_spent: 10,
+            finished_at_minute: 10,
+        }
+    );
+    assert_eq!(sim.balance(&state, id(1)), Ok(5));
+    assert_eq!(sim.count(&state, id(10)), Ok(1));
+    assert_eq!(sim.count(&state, id(11)), Ok(1));
+    assert_eq!(sim.count(&state, id(12)), Ok(1));
+    assert_eq!(state.clock().total_minutes(), 10);
+
+    // 3. Hostile: insufficient currency (balance=5 < 15) leaves hash identical.
+    sim.add_item(&mut state, id(10), 2).unwrap();
+    sim.add_item(&mut state, id(11), 2).unwrap();
+    let hash_no_funds = state.state_hash();
+    assert_eq!(sim.can_craft(&state, id(50)), Ok(false));
+    assert_eq!(
+        sim.craft(&mut state, id(50)),
+        Err(SimError::InsufficientFunds {
+            currency: id(1),
+            available: 5,
+            requested: 15,
+        })
+    );
+    assert_eq!(state.state_hash(), hash_no_funds);
+
+    // 4. Hostile: output max_stack exceeded (coffee=2 == max_stack=2) leaves hash identical.
+    sim.add_currency(&mut state, id(1), 50).unwrap();
+    sim.add_item(&mut state, id(12), 1).unwrap(); // coffee = 2 (full)
+    let hash_full = state.state_hash();
+    assert_eq!(sim.can_craft(&state, id(50)), Ok(false));
+    assert_eq!(
+        sim.craft(&mut state, id(50)),
+        Err(SimError::InventoryFull {
+            item: id(12),
+            current: 2,
+            max_stack: 2,
+            requested: 1,
+        })
+    );
+    assert_eq!(state.state_hash(), hash_full);
+
+    // 5. Hostile: clock overflow leaves hash identical.
+    sim.remove_item(&mut state, id(12), 1).unwrap(); // coffee = 1
+    let to_near_max = u64::MAX - state.clock().total_minutes() - 5;
+    state.clock_mut().advance(to_near_max).unwrap();
+    let hash_clock = state.state_hash();
+    assert_eq!(sim.can_craft(&state, id(50)), Ok(false));
+    assert_eq!(
+        sim.craft(&mut state, id(50)),
+        Err(SimError::ClockOverflow {
+            current_minute: u64::MAX - 5,
+            add_minutes: 10,
+        })
+    );
+    assert_eq!(state.state_hash(), hash_clock);
+
+    // Rollback restores exact pre-craft state_hash.
+    assert!(rollback.undo(&mut state));
+    assert_eq!(state.state_hash(), hash_pre_craft);
+
+    // 6. Overlapping input+output at max_stack succeeds (10 - 2 + 1 = 9 <= 10).
+    sim.add_item(&mut state, id(10), 7).unwrap(); // beans = 10 == max_stack
+    assert_eq!(sim.can_craft(&state, id(51)), Ok(true));
+    let overlap = sim.craft(&mut state, id(51)).unwrap();
+    assert_eq!(overlap.time_spent, 5);
+    assert_eq!(sim.count(&state, id(10)), Ok(9));
+
+    // 7. Unknown recipe and Id::INVALID rejected.
+    assert_eq!(
+        sim.can_craft(&state, id(999)),
+        Err(SimError::UnknownRecipe { recipe: id(999) })
+    );
+    assert_eq!(
+        sim.craft(&mut state, Id::INVALID),
+        Err(SimError::InvalidId { field: "recipe" })
+    );
 }

@@ -19,6 +19,10 @@ pub enum WorldLimitKind {
     StagesPerQuest,
     /// Total triggers exceeded [`crate::MAX_TRIGGERS`].
     Triggers,
+    /// Total clues exceeded [`crate::MAX_CLUES`].
+    Clues,
+    /// Tags on a single clue exceeded [`crate::MAX_TAGS_PER_CLUE`].
+    TagsPerClue,
 }
 
 impl fmt::Display for WorldLimitKind {
@@ -30,6 +34,8 @@ impl fmt::Display for WorldLimitKind {
             Self::Quests => f.write_str("quests per catalog"),
             Self::StagesPerQuest => f.write_str("stages per quest"),
             Self::Triggers => f.write_str("triggers per catalog"),
+            Self::Clues => f.write_str("clues per catalog"),
+            Self::TagsPerClue => f.write_str("tags per clue"),
         }
     }
 }
@@ -238,6 +244,18 @@ pub enum CatalogError {
         /// Declared cooldown in minutes.
         cooldown_minutes: u32,
     },
+    /// Two clues shared the same ID.
+    DuplicateClueId {
+        /// Duplicated clue ID.
+        clue: Id,
+    },
+    /// A clue listed the same tag ID more than once.
+    DuplicateClueTag {
+        /// Owning clue ID.
+        clue: Id,
+        /// Duplicated tag ID.
+        tag: Id,
+    },
     /// Two declared `GameState` variable slots across the catalog shared the same variable ID.
     DuplicateVariableId {
         /// Colliding variable ID.
@@ -373,6 +391,10 @@ impl fmt::Display for CatalogError {
                 f,
                 "trigger {trigger} cannot combine once=true with cooldown_minutes={cooldown_minutes}"
             ),
+            Self::DuplicateClueId { clue } => write!(f, "duplicate clue id {clue}"),
+            Self::DuplicateClueTag { clue, tag } => {
+                write!(f, "duplicate tag {tag} on clue {clue}")
+            }
             Self::DuplicateVariableId {
                 var,
                 first_owner,
@@ -425,6 +447,16 @@ pub enum WorldError {
     UnknownLocation {
         /// Requested location ID.
         location: Id,
+    },
+    /// The requested clue ID does not exist in the catalog.
+    UnknownClue {
+        /// Requested clue ID.
+        clue: Id,
+    },
+    /// A clue ID stored in `GameState` does not exist in the catalog.
+    UnknownStoredClue {
+        /// Stored clue ID.
+        clue: Id,
     },
     /// The requested quest ID does not exist in the catalog.
     UnknownQuest {
@@ -563,6 +595,10 @@ impl fmt::Display for WorldError {
                 f.write_str("world catalog has no locations configured")
             }
             Self::UnknownLocation { location } => write!(f, "unknown location {location}"),
+            Self::UnknownClue { clue } => write!(f, "unknown clue {clue}"),
+            Self::UnknownStoredClue { clue } => {
+                write!(f, "corrupt state: stored clue {clue} is not defined in catalog")
+            }
             Self::UnknownQuest { quest } => write!(f, "unknown quest {quest}"),
             Self::UnknownQuestStage { quest, stage } => {
                 write!(f, "unknown stage {stage} for quest {quest}")
@@ -704,6 +740,23 @@ mod tests {
                 limit: 1024,
                 actual: 1025,
             },
+            CatalogError::LimitExceeded {
+                kind: WorldLimitKind::Clues,
+                owner: None,
+                limit: 512,
+                actual: 513,
+            },
+            CatalogError::LimitExceeded {
+                kind: WorldLimitKind::TagsPerClue,
+                owner: Some(id(3)),
+                limit: 32,
+                actual: 33,
+            },
+            CatalogError::DuplicateClueId { clue: id(3) },
+            CatalogError::DuplicateClueTag {
+                clue: id(3),
+                tag: id(4),
+            },
             CatalogError::InvalidId {
                 field: "location.id",
                 owner: None,
@@ -831,6 +884,8 @@ mod tests {
             WorldError::InvalidId { field: "to" },
             WorldError::LocationsNotConfigured,
             WorldError::UnknownLocation { location: id(1) },
+            WorldError::UnknownClue { clue: id(1) },
+            WorldError::UnknownStoredClue { clue: id(9) },
             WorldError::UnknownQuest { quest: id(1) },
             WorldError::UnknownQuestStage {
                 quest: id(1),

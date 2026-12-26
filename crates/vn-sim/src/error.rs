@@ -19,6 +19,14 @@ pub enum SimLimitKind {
     LootTables,
     /// Entries on a single loot table exceeded [`crate::MAX_ENTRIES_PER_LOOT_TABLE`].
     EntriesPerLootTable,
+    /// Total recipes exceeded [`crate::MAX_RECIPES`].
+    Recipes,
+    /// Inputs on a single recipe exceeded [`crate::MAX_RECIPE_INPUTS`].
+    InputsPerRecipe,
+    /// Currency costs on a single recipe exceeded [`crate::MAX_RECIPE_CURRENCY_COSTS`].
+    CurrencyCostsPerRecipe,
+    /// Outputs on a single recipe exceeded [`crate::MAX_RECIPE_OUTPUTS`].
+    OutputsPerRecipe,
 }
 
 impl fmt::Display for SimLimitKind {
@@ -30,6 +38,10 @@ impl fmt::Display for SimLimitKind {
             Self::EntriesPerShop => f.write_str("entries per shop"),
             Self::LootTables => f.write_str("loot tables per catalog"),
             Self::EntriesPerLootTable => f.write_str("entries per loot table"),
+            Self::Recipes => f.write_str("recipes per catalog"),
+            Self::InputsPerRecipe => f.write_str("inputs per recipe"),
+            Self::CurrencyCostsPerRecipe => f.write_str("currency costs per recipe"),
+            Self::OutputsPerRecipe => f.write_str("outputs per recipe"),
         }
     }
 }
@@ -243,6 +255,78 @@ pub enum CatalogError {
         /// Loot table ID.
         table: Id,
     },
+    /// Two recipes shared the same ID.
+    DuplicateRecipeId {
+        /// Duplicated recipe ID.
+        recipe: Id,
+    },
+    /// A recipe declared zero outputs.
+    EmptyRecipeOutputs {
+        /// Recipe ID.
+        recipe: Id,
+    },
+    /// A recipe input or output referenced an item ID not defined in the catalog.
+    UnknownRecipeItem {
+        /// Recipe ID.
+        recipe: Id,
+        /// Missing item ID.
+        item: Id,
+    },
+    /// A recipe currency cost referenced a currency ID not defined in the catalog.
+    UnknownRecipeCurrency {
+        /// Recipe ID.
+        recipe: Id,
+        /// Missing currency ID.
+        currency: Id,
+    },
+    /// A recipe listed the same input item ID more than once.
+    DuplicateRecipeInput {
+        /// Recipe ID.
+        recipe: Id,
+        /// Duplicated input item ID.
+        item: Id,
+    },
+    /// A recipe listed the same currency cost ID more than once.
+    DuplicateRecipeCurrencyCost {
+        /// Recipe ID.
+        recipe: Id,
+        /// Duplicated currency ID.
+        currency: Id,
+    },
+    /// A recipe listed the same output item ID more than once.
+    DuplicateRecipeOutput {
+        /// Recipe ID.
+        recipe: Id,
+        /// Duplicated output item ID.
+        item: Id,
+    },
+    /// A recipe input or output declared quantity `0`.
+    ZeroRecipeQuantity {
+        /// Recipe ID.
+        recipe: Id,
+        /// Target item ID.
+        target: Id,
+    },
+    /// A recipe currency cost declared a non-positive amount (`<= 0`).
+    InvalidRecipeCurrencyCost {
+        /// Recipe ID.
+        recipe: Id,
+        /// Currency ID.
+        currency: Id,
+        /// Invalid cost amount.
+        amount: i64,
+    },
+    /// A recipe output quantity exceeded the target item's `max_stack`.
+    RecipeOutputExceedsMaxStack {
+        /// Recipe ID.
+        recipe: Id,
+        /// Target item ID.
+        item: Id,
+        /// Declared output quantity.
+        qty: u32,
+        /// Item's configured `max_stack`.
+        max_stack: u32,
+    },
     /// Two declared `GameState` variable slots across the catalog shared the same variable ID.
     DuplicateVariableId {
         /// Colliding variable ID.
@@ -370,6 +454,48 @@ impl fmt::Display for CatalogError {
             Self::LootWeightOverflow { table } => {
                 write!(f, "loot table {table} total weight overflows i64")
             }
+            Self::DuplicateRecipeId { recipe } => write!(f, "duplicate recipe id {recipe}"),
+            Self::EmptyRecipeOutputs { recipe } => {
+                write!(f, "recipe {recipe} must declare at least one output")
+            }
+            Self::UnknownRecipeItem { recipe, item } => {
+                write!(f, "recipe {recipe} references unknown item {item}")
+            }
+            Self::UnknownRecipeCurrency { recipe, currency } => {
+                write!(f, "recipe {recipe} references unknown currency {currency}")
+            }
+            Self::DuplicateRecipeInput { recipe, item } => {
+                write!(f, "recipe {recipe} declares duplicate input item {item}")
+            }
+            Self::DuplicateRecipeCurrencyCost { recipe, currency } => {
+                write!(
+                    f,
+                    "recipe {recipe} declares duplicate currency cost {currency}"
+                )
+            }
+            Self::DuplicateRecipeOutput { recipe, item } => {
+                write!(f, "recipe {recipe} declares duplicate output item {item}")
+            }
+            Self::ZeroRecipeQuantity { recipe, target } => {
+                write!(f, "recipe {recipe} declares zero quantity for {target}")
+            }
+            Self::InvalidRecipeCurrencyCost {
+                recipe,
+                currency,
+                amount,
+            } => write!(
+                f,
+                "recipe {recipe} currency {currency} cost must be > 0 (got {amount})"
+            ),
+            Self::RecipeOutputExceedsMaxStack {
+                recipe,
+                item,
+                qty,
+                max_stack,
+            } => write!(
+                f,
+                "recipe {recipe} output item {item} qty {qty} exceeds max_stack {max_stack}"
+            ),
             Self::DuplicateVariableId {
                 var,
                 first_owner,
@@ -439,6 +565,30 @@ pub enum SimError {
         shop: Id,
         /// Item ID.
         item: Id,
+    },
+    /// The requested recipe ID does not exist in the catalog.
+    UnknownRecipe {
+        /// Requested recipe ID.
+        recipe: Id,
+    },
+    /// A recipe exists, but its unlock condition evaluated to `false`.
+    RecipeLocked {
+        /// Recipe ID.
+        recipe: Id,
+    },
+    /// Evaluating a recipe's unlock condition failed with a [`vn_core::Error`].
+    RecipeConditionError {
+        /// Recipe ID.
+        recipe: Id,
+        /// Underlying `vn-core` evaluation error.
+        source: vn_core::Error,
+    },
+    /// Advancing the simulation clock during crafting would overflow `u64`.
+    ClockOverflow {
+        /// Current total elapsed minutes.
+        current_minute: u64,
+        /// Crafting time cost requested.
+        add_minutes: u64,
     },
     /// The requested loot table ID does not exist in the catalog.
     UnknownLootTable {
@@ -617,6 +767,19 @@ impl fmt::Display for SimError {
             Self::UnknownShopEntry { shop, item } => {
                 write!(f, "item {item} is not listed in shop {shop}")
             }
+            Self::UnknownRecipe { recipe } => write!(f, "unknown recipe {recipe}"),
+            Self::RecipeLocked { recipe } => write!(f, "recipe {recipe} is locked"),
+            Self::RecipeConditionError { recipe, source } => write!(
+                f,
+                "error evaluating condition for recipe {recipe}: {source}"
+            ),
+            Self::ClockOverflow {
+                current_minute,
+                add_minutes,
+            } => write!(
+                f,
+                "clock overflow advancing {current_minute} by {add_minutes} minutes"
+            ),
             Self::UnknownLootTable { table } => write!(f, "unknown loot table {table}"),
             Self::InvalidAmount { currency, amount } => {
                 write!(f, "invalid amount {amount} for currency {currency}")
@@ -737,6 +900,7 @@ impl std::error::Error for SimError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::EntryConditionError { source, .. }
+            | Self::RecipeConditionError { source, .. }
             | Self::RngError { source, .. }
             | Self::StateError { source, .. } => Some(source),
             _ => None,
@@ -792,6 +956,67 @@ mod tests {
                 owner: Some(id(2)),
                 limit: 64,
                 actual: 65,
+            },
+            CatalogError::LimitExceeded {
+                kind: SimLimitKind::Recipes,
+                owner: None,
+                limit: 512,
+                actual: 513,
+            },
+            CatalogError::LimitExceeded {
+                kind: SimLimitKind::InputsPerRecipe,
+                owner: Some(id(3)),
+                limit: 32,
+                actual: 33,
+            },
+            CatalogError::LimitExceeded {
+                kind: SimLimitKind::CurrencyCostsPerRecipe,
+                owner: Some(id(3)),
+                limit: 16,
+                actual: 17,
+            },
+            CatalogError::LimitExceeded {
+                kind: SimLimitKind::OutputsPerRecipe,
+                owner: Some(id(3)),
+                limit: 32,
+                actual: 33,
+            },
+            CatalogError::DuplicateRecipeId { recipe: id(3) },
+            CatalogError::EmptyRecipeOutputs { recipe: id(3) },
+            CatalogError::UnknownRecipeItem {
+                recipe: id(3),
+                item: id(9),
+            },
+            CatalogError::UnknownRecipeCurrency {
+                recipe: id(3),
+                currency: id(9),
+            },
+            CatalogError::DuplicateRecipeInput {
+                recipe: id(3),
+                item: id(4),
+            },
+            CatalogError::DuplicateRecipeCurrencyCost {
+                recipe: id(3),
+                currency: id(5),
+            },
+            CatalogError::DuplicateRecipeOutput {
+                recipe: id(3),
+                item: id(6),
+            },
+            CatalogError::ZeroRecipeQuantity {
+                recipe: id(3),
+                target: id(4),
+            },
+            CatalogError::InvalidRecipeCurrencyCost {
+                recipe: id(3),
+                currency: id(5),
+                amount: 0,
+            },
+            CatalogError::RecipeOutputExceedsMaxStack {
+                recipe: id(3),
+                item: id(6),
+                qty: 20,
+                max_stack: 10,
             },
             CatalogError::InvalidId {
                 field: "currency.id",

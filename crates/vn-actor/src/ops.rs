@@ -156,7 +156,7 @@ impl ActorCatalog {
             actor,
             ActorField::Outfit,
             def.outfit_var,
-            Value::Int(i64::from(outfit.raw())),
+            Value::Id(outfit),
         )?;
         Ok(ChangeOutcome {
             previous,
@@ -193,7 +193,7 @@ impl ActorCatalog {
             actor,
             ActorField::Pose,
             def.pose_var,
-            Value::Int(i64::from(pose.raw())),
+            Value::Id(pose),
         )?;
         Ok(ChangeOutcome {
             previous,
@@ -467,7 +467,7 @@ fn plan_actor_init(state: &GameState, def: &ActorDef) -> Result<Vec<PendingWrite
             actor,
             field: ActorField::Outfit,
             var: def.outfit_var,
-            value: Value::Int(i64::from(def.default_outfit.raw())),
+            value: Value::Id(def.default_outfit),
         });
     }
 
@@ -478,7 +478,7 @@ fn plan_actor_init(state: &GameState, def: &ActorDef) -> Result<Vec<PendingWrite
             actor,
             field: ActorField::Pose,
             var: def.pose_var,
-            value: Value::Int(i64::from(def.default_pose.raw())),
+            value: Value::Id(def.default_pose),
         });
     }
 
@@ -545,28 +545,35 @@ fn write_var(
 fn encode_location(location: Option<Id>) -> Value {
     match location {
         None => Value::Null,
-        Some(id) => Value::Int(i64::from(id.raw())),
+        Some(id) => Value::Id(id),
     }
 }
 
-fn decode_stored_id(
-    actor: Id,
-    field: ActorField,
-    var: Id,
-    raw_value: i64,
-) -> Result<Id, ActorError> {
-    let raw_u32 = u32::try_from(raw_value).map_err(|_| ActorError::InvalidStoredId {
-        actor,
-        field,
-        var,
-        raw_value,
-    })?;
-    Id::from_raw(raw_u32).ok_or(ActorError::InvalidStoredId {
-        actor,
-        field,
-        var,
-        raw_value,
-    })
+fn read_id_var(state: &GameState, actor: Id, field: ActorField, var: Id) -> Result<Id, ActorError> {
+    match state.get_id(var) {
+        Ok(id) => {
+            if !id.is_valid() {
+                return Err(ActorError::StateError {
+                    actor,
+                    field,
+                    var,
+                    source: CoreError::InvalidArgument {
+                        message: "Value::Id cannot wrap Id::INVALID (0)".to_string(),
+                    },
+                });
+            }
+            Ok(id)
+        }
+        Err(CoreError::UnknownVariable { .. }) => {
+            Err(ActorError::NotInitialized { actor, field, var })
+        }
+        Err(source) => Err(ActorError::StateError {
+            actor,
+            field,
+            var,
+            source,
+        }),
+    }
 }
 
 fn read_int_var(
@@ -590,8 +597,7 @@ fn read_int_var(
 }
 
 fn read_outfit(state: &GameState, def: &ActorDef) -> Result<Id, ActorError> {
-    let raw = read_int_var(state, def.id, ActorField::Outfit, def.outfit_var)?;
-    let id = decode_stored_id(def.id, ActorField::Outfit, def.outfit_var, raw)?;
+    let id = read_id_var(state, def.id, ActorField::Outfit, def.outfit_var)?;
     if def.find_outfit(id).is_none() {
         return Err(ActorError::UnknownStoredOutfit {
             actor: def.id,
@@ -603,8 +609,7 @@ fn read_outfit(state: &GameState, def: &ActorDef) -> Result<Id, ActorError> {
 }
 
 fn read_pose(state: &GameState, def: &ActorDef) -> Result<Id, ActorError> {
-    let raw = read_int_var(state, def.id, ActorField::Pose, def.pose_var)?;
-    let id = decode_stored_id(def.id, ActorField::Pose, def.pose_var, raw)?;
+    let id = read_id_var(state, def.id, ActorField::Pose, def.pose_var)?;
     if def.find_pose(id).is_none() {
         return Err(ActorError::UnknownStoredPose {
             actor: def.id,
@@ -623,13 +628,25 @@ fn read_location(state: &GameState, actor: Id, loc_var: Id) -> Result<Option<Id>
     })?;
     match val {
         Value::Null => Ok(None),
-        Value::Int(raw) => decode_stored_id(actor, ActorField::Location, loc_var, *raw).map(Some),
+        Value::Id(id) => {
+            if !id.is_valid() {
+                return Err(ActorError::StateError {
+                    actor,
+                    field: ActorField::Location,
+                    var: loc_var,
+                    source: CoreError::InvalidArgument {
+                        message: "Value::Id cannot wrap Id::INVALID (0)".to_string(),
+                    },
+                });
+            }
+            Ok(Some(*id))
+        }
         other => Err(ActorError::StateError {
             actor,
             field: ActorField::Location,
             var: loc_var,
             source: CoreError::TypeMismatch {
-                expected: "Int or Null",
+                expected: "Id or Null",
                 found: other.type_name(),
                 context: "vn_actor::get_location",
             },
@@ -701,27 +718,54 @@ mod tests {
     }
 
     #[test]
-    fn unit_decode_stored_id_bounds() {
-        assert_eq!(
-            decode_stored_id(id(1), ActorField::Outfit, id(100), 1),
-            Ok(id(1))
-        );
-        assert_eq!(
-            decode_stored_id(id(1), ActorField::Outfit, id(100), i64::from(u32::MAX)),
-            Ok(id(u32::MAX))
-        );
+    fn unit_id_vars_store_value_id_and_reject_int() {
+        let catalog = ActorCatalog::new([sample_actor()]).unwrap();
+        let mut state = GameState::new(7);
+        catalog.initialize_actor(&mut state, id(1)).unwrap();
+
+        assert_eq!(state.get(id(100)), Some(&Value::Id(id(200))));
+        assert_eq!(state.get(id(101)), Some(&Value::Id(id(300))));
+        assert_eq!(state.get(id(102)), Some(&Value::Id(id(400))));
+
+        state.set(id(100), Value::Int(200)).unwrap();
+        state.set(id(101), Value::Int(300)).unwrap();
+        state.set(id(102), Value::Int(400)).unwrap();
+
         assert!(matches!(
-            decode_stored_id(id(1), ActorField::Outfit, id(100), 0),
-            Err(ActorError::InvalidStoredId { raw_value: 0, .. })
+            catalog.get_outfit(&state, id(1)),
+            Err(ActorError::StateError {
+                source: CoreError::TypeMismatch {
+                    expected: "Id",
+                    found: "Int",
+                    ..
+                },
+                ..
+            })
         ));
         assert!(matches!(
-            decode_stored_id(id(1), ActorField::Outfit, id(100), -5),
-            Err(ActorError::InvalidStoredId { raw_value: -5, .. })
+            catalog.get_pose(&state, id(1)),
+            Err(ActorError::StateError {
+                source: CoreError::TypeMismatch {
+                    expected: "Id",
+                    found: "Int",
+                    ..
+                },
+                ..
+            })
         ));
         assert!(matches!(
-            decode_stored_id(id(1), ActorField::Outfit, id(100), i64::from(u32::MAX) + 1),
-            Err(ActorError::InvalidStoredId { .. })
+            catalog.get_location(&state, id(1)),
+            Err(ActorError::StateError {
+                source: CoreError::TypeMismatch {
+                    expected: "Id or Null",
+                    found: "Int",
+                    ..
+                },
+                ..
+            })
         ));
+        let report = catalog.validate_state(&state);
+        assert_eq!(report.len(), 3);
     }
 
     #[test]
