@@ -41,6 +41,40 @@
       "max_stack": 20,
       "base_price": 6,
       "sell_permille": 500
+    },
+    {
+      "id": "drink_plain_coffee",
+      "name_key": "item.plain_coffee.name",
+      "description_key": "item.plain_coffee.desc",
+      "icon_asset": "icon_plain_coffee",
+      "count_var": "drink_plain_coffee_count",
+      "default_count": 0,
+      "max_stack": 20,
+      "base_price": 25,
+      "sell_permille": 500
+    }
+  ],
+  "recipes": [
+    {
+      "id": "brew_plain_coffee",
+      "inputs": [
+        {
+          "item": "ing_coffee_dark",
+          "qty": 1
+        },
+        {
+          "item": "ing_cardamom",
+          "qty": 1
+        }
+      ],
+      "currency_costs": [],
+      "outputs": [
+        {
+          "item": "drink_plain_coffee",
+          "qty": 1
+        }
+      ],
+      "time_cost": 5
     }
   ],
   "shops": [

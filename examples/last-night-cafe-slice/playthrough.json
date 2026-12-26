@@ -48,6 +48,22 @@
       "qty": 1
     },
     {
+      "command": "travel",
+      "to": "cafe_floor"
+    },
+    {
+      "command": "continue",
+      "expect": {
+        "mode": "story",
+        "frame_kind": "say",
+        "frame_node": "n_sub_say",
+        "events": [
+          "CraftCompleted",
+          "ClueDiscovered"
+        ]
+      }
+    },
+    {
       "command": "advance_quest",
       "quest": "q_hosny_01",
       "to_stage": "done"
@@ -77,14 +93,19 @@
       "slot": 1
     },
     {
-      "command": "travel",
-      "to": "cafe_floor"
+      "command": "continue",
+      "expect": {
+        "mode": "story",
+        "frame_kind": "say",
+        "frame_node": "n_clue_say"
+      }
     },
     {
       "command": "continue",
       "expect": {
         "mode": "story",
-        "frame_kind": "end"
+        "frame_kind": "end",
+        "state_hash": "0xf08197584eda9d7c"
       }
     }
   ]

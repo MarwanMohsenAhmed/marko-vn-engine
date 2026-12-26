@@ -1,20 +1,20 @@
 {
   "labels": {
-    "vs_d1_open": "n_init",
+    "vs_d1_open": "n_bg_cafe",
     "vs_d1_market": "n_bg_market",
+    "sub_serve_cup": {
+      "target": "n_sub_let",
+      "params": [
+        "bonus_egp"
+      ]
+    },
     "vs_d1_end": "n_end"
   },
   "nodes": [
     {
-      "id": "n_init",
-      "kind": "set",
-      "name": "visited_market",
-      "expr": "false"
-    },
-    {
       "id": "n_bg_cafe",
       "kind": "cue",
-      "cue_kind": "background",
+      "cue_kind": "scene",
       "asset": "bg_cafe_day"
     },
     {
@@ -29,7 +29,11 @@
       "kind": "say",
       "speaker": "actor.hosny.name",
       "face": "neutral",
-      "text": "story.open.greeting"
+      "voice": "vo_hosny_open",
+      "text": "story.open.greeting",
+      "args": {
+        "player": "player_name"
+      }
     },
     {
       "id": "n_open_menu",
@@ -64,7 +68,7 @@
     {
       "id": "n_bg_market",
       "kind": "cue",
-      "cue_kind": "background",
+      "cue_kind": "scene",
       "asset": "bg_market_day"
     },
     {
@@ -76,11 +80,94 @@
       "id": "n_market_say",
       "kind": "say",
       "speaker": "actor.saber.name",
-      "text": "story.market.welcome"
+      "voice": "vo_saber_market",
+      "text": "story.market.welcome",
+      "args": {
+        "player": "player_name",
+        "count": "market_packs_left"
+      }
+    },
+    {
+      "id": "n_back_cafe",
+      "kind": "cue",
+      "cue_kind": "scene",
+      "asset": "bg_cafe_day"
+    },
+    {
+      "id": "n_craft",
+      "kind": "host",
+      "effect": "std.craft",
+      "args": {
+        "recipe": "@brew_plain_coffee"
+      }
+    },
+    {
+      "id": "n_clue",
+      "kind": "host",
+      "effect": "std.discover_clue",
+      "args": {
+        "clue": "@clue_table_four_note"
+      }
+    },
+    {
+      "id": "n_call_serve",
+      "kind": "call",
+      "target": "sub_serve_cup",
+      "args": [
+        "15"
+      ],
+      "preserve_stage": true
+    },
+    {
+      "id": "n_clue_say",
+      "kind": "say",
+      "speaker": "actor.hosny.name",
+      "face": "happy",
+      "text": "story.clue.found",
+      "args": {
+        "player": "player_name"
+      }
     },
     {
       "id": "n_end",
       "kind": "end"
+    },
+    {
+      "id": "n_sub_let",
+      "kind": "let",
+      "name": "tip",
+      "expr": "bonus_egp"
+    },
+    {
+      "id": "n_sub_add_cups",
+      "kind": "add_var",
+      "name": "served_cups",
+      "delta": "1"
+    },
+    {
+      "id": "n_sub_add_egp",
+      "kind": "host",
+      "effect": "std.add_currency",
+      "args": {
+        "currency": "@egp",
+        "amount": "tip"
+      }
+    },
+    {
+      "id": "n_sub_say",
+      "kind": "say",
+      "speaker": "actor.hosny.name",
+      "face": "happy",
+      "voice": "vo_hosny_brew",
+      "text": "story.brew.served",
+      "args": {
+        "player": "player_name",
+        "cups": "served_cups"
+      }
+    },
+    {
+      "id": "n_sub_ret",
+      "kind": "return"
     }
   ]
 }

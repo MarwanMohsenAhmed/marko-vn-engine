@@ -66,6 +66,17 @@
       ]
     }
   ],
+  "clues": [
+    {
+      "id": "clue_table_four_note",
+      "title_key": "clue.table_four_note.title",
+      "body_key": "clue.table_four_note.body",
+      "tags": [
+        "cafe",
+        "hosny"
+      ]
+    }
+  ],
   "triggers": [
     {
       "id": "t_market_first_visit",

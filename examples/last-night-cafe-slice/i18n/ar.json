@@ -7,6 +7,8 @@
   "story.open.opt_market": "نروح سوق المنشية نشتري بن وحبهان",
   "story.open.opt_stay": "نقعد في المقهى ونرتب الكاونتر",
   "story.market.welcome": "نورت السوق يا {player}، عندي بن غامق وحبهان فاخر، باقي {count} علب بس.",
+  "story.brew.served": "أحلى فنجان قهوة سادة بالحبهان يا {player}! عدد الفناجين الليله: {cups}.",
+  "story.clue.found": "استنى يا {player} — في حد ساب تذكرة ترام قديمة تحت ترابيزة أربعة.",
   "loc.cafe_floor.name": "صالة المقهى",
   "loc.market.name": "سوق المنشية",
   "quest.first_cup.title": "أول كوباية",
@@ -14,6 +16,8 @@
   "quest.first_cup.start.obj": "اشتري بن وحبهان من عم صابر.",
   "quest.first_cup.done.title": "أول كوباية اتقدمت",
   "quest.first_cup.done.obj": "عم حسني شرب أول كوباية.",
+  "clue.table_four_note.title": "تذكرة ترابيزة أربعة",
+  "clue.table_four_note.body": "تذكرة ترام قديمة من ١٩٩٣ متطبقة تحت طبق فنجان عم حسني.",
   "cur.egp.name": "جنيه مصري",
   "item.coffee_dark.name": "بن محوج غامق",
   "item.coffee_dark.desc": "بن غامق للقهوة التركي والسادة.",
@@ -21,6 +25,8 @@
   "item.cardamom.desc": "حبهان للقهوة السادة بتاعة ترابيزة أربعة.",
   "item.tea_leaf.name": "شاي كشري",
   "item.tea_leaf.desc": "شاي تقيل على الطريقة البلدي.",
+  "item.plain_coffee.name": "قهوة سادة بالحبهان",
+  "item.plain_coffee.desc": "فنجان القهوة السادة المخصوص لترابيزة أربعة.",
   "shop.saber_stall.name": "فرشة عم صابر",
   "ach.first_cup.title": "أول فنجان"
 }

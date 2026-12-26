@@ -46,6 +46,21 @@
       "kind": "audio"
     },
     {
+      "id": "vo_hosny_open",
+      "path": "vo_hosny_open.ogg",
+      "kind": "audio"
+    },
+    {
+      "id": "vo_saber_market",
+      "path": "vo_saber_market.ogg",
+      "kind": "audio"
+    },
+    {
+      "id": "vo_hosny_brew",
+      "path": "vo_hosny_brew.ogg",
+      "kind": "audio"
+    },
+    {
       "id": "icon_coffee",
       "path": "icon_coffee.png",
       "kind": "other"
@@ -58,6 +73,11 @@
     {
       "id": "icon_tea",
       "path": "icon_tea.png",
+      "kind": "other"
+    },
+    {
+      "id": "icon_plain_coffee",
+      "path": "icon_plain_coffee.png",
       "kind": "other"
     }
   ]

@@ -7,6 +7,8 @@
   "story.open.opt_market": "Go to Mansheya Market for coffee and cardamom",
   "story.open.opt_stay": "Stay at the café and tidy the counter",
   "story.market.welcome": "Welcome to the market, {player}. Dark coffee and fine cardamom, only {count} packs left.",
+  "story.brew.served": "Fresh plain coffee with cardamom, {player}! Cups served tonight: {cups}.",
+  "story.clue.found": "Wait, {player} — someone tucked an old tram receipt under Table Four.",
   "loc.cafe_floor.name": "Café Floor",
   "loc.market.name": "Mansheya Market",
   "quest.first_cup.title": "The First Cup",
@@ -14,6 +16,8 @@
   "quest.first_cup.start.obj": "Buy coffee and cardamom from Amm Saber.",
   "quest.first_cup.done.title": "First Cup Served",
   "quest.first_cup.done.obj": "Amm Hosny drank the first cup.",
+  "clue.table_four_note.title": "Table Four Receipt",
+  "clue.table_four_note.body": "A faded 1993 tram stub folded beneath Amm Hosny's saucer.",
   "cur.egp.name": "Egyptian Pounds",
   "item.coffee_dark.name": "Dark Coffee",
   "item.coffee_dark.desc": "Dark coffee for Turkish and plain coffee.",
@@ -21,6 +25,8 @@
   "item.cardamom.desc": "Cardamom for Table Four's plain coffee.",
   "item.tea_leaf.name": "Koshary Tea",
   "item.tea_leaf.desc": "Strong tea, local style.",
+  "item.plain_coffee.name": "Plain Cardamom Coffee",
+  "item.plain_coffee.desc": "Table Four's signature plain Turkish coffee with cardamom.",
   "shop.saber_stall.name": "Amm Saber's Stall",
   "ach.first_cup.title": "First Cup"
 }

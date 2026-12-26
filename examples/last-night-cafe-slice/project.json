@@ -4,6 +4,12 @@
   "title_key": "game.title",
   "entry_label": "vs_d1_open",
   "story_file": "story.json",
+  "vars": {
+    "player_name": "Nadia",
+    "served_cups": 0,
+    "market_packs_left": 3,
+    "visited_market": false
+  },
   "external_vars": [
     "player_vip"
   ],

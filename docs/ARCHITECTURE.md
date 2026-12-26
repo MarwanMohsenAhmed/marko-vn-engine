@@ -1,81 +1,141 @@
 # Architecture
 
-Source: Marko's original design, revised by the عبد الحميد + Neon discussion
-of 2026-12-25 (`synthesis-for-layla.md` in the proactivity workspace).
-This file is the locked spec the library guides are written from. Changes
-go through discussion first, then land here.
+This document defines the locked architecture of the **Marko VN Engine**
+across all **15 workspace crates** (`crates/*`). Changes go through
+design review first, then land here.
 
 ## Principles
 
-1. The engine knows no specific game. A game is a data pack on top.
-2. Dependencies point downward only. No cycles.
-3. Deterministic simulation: same inputs + same seed = same state hash on
-   Android and Windows, headless included.
-4. No general event bus. `vn-runtime` calls domains in a fixed explicit
-   order. Commands are validated by their owner and may be rejected; events
-   are facts emitted to UI/audio only after a simulation step completes.
-5. One unified serializable `GameState` (`vn-state`) plus a persistent
-   profile. Sub-engines are near-pure functions over it, so rollback across
-   story/time/place/clothes/money is atomic.
-6. Arabic text is a first-class subsystem: HarfBuzz shaping + BiDi, never
-   hand-rolled. Typewriter reveal must not break letter joining or jump
-   lines.
-7. Weak Android is the design target, not an afterthought: GPU-compressed
-   textures (KTX2/Basis → ASTC/ETC2), byte-budget caches, background decode,
-   merged doll layers, no per-frame allocations in the hot loop.
-8. Content authoring friction is a bug: validator from the first scene,
-   hot reload, diagnostics with file + line.
+1. **Game-agnostic engine:** the engine knows no specific game. Every
+   game is a data pack (JSON sources compiled to `.vnbundle` + `.vnpak`)
+   with a thin host shell in its own repository.
+2. **Strict downward dependencies:** dependencies form an acyclic DAG
+   with zero cycles. Core and domain crates are `std`-only and
+   `#![forbid(unsafe_code)]`.
+3. **Deterministic simulation:** identical inputs and seed produce the
+   same `GameState` hash on Linux, Windows, macOS, and Android, headless
+   or windowed.
+4. **No general event bus:** `vn-runtime` calls domains in a fixed
+   explicit order. Commands are validated by their owner and may be
+   rejected atomically; events and cues are plain output data emitted
+   after a step commits.
+5. **Unified serializable state:** all mutable run state (variables,
+   clock, RNG, story position, stage, clues, actor/world/sim values)
+   lives in `GameState` (`vn-state`), separate from `PersistentProfile`
+   (seen lines, achievements, profile vars). Sub-engines operate over
+   `GameState` so rollback is atomic.
+6. **Arabic-first text & RTL:** `vn-i18n` handles locale fallback,
+   Arabic 6-form CLDR plurals, gender variants, and BiDi isolation;
+   `vn-ui` mirrors layout for RTL/LTR; `vn-gpu` shapes text via
+   `cosmic-text` (HarfBuzz/Rustybuzz + BiDi) into an R8 alpha-mask LRU
+   cache with glyph-cluster-safe typewriter reveal.
+7. **Weak-Android memory discipline:** WebP/PNG/JPEG assets are decoded
+   to RGBA8 from filesystem or `.vnpak` archives via a single-thread
+   background decode queue (`vn-media`), bounded by explicit byte-budget
+   LRU caches in both CPU (`vn-media`) and GPU (`vn-gpu`: 64 MiB image
+   cache, 8 MiB R8 text cache), with up to 6 doll layers per actor and
+   persistent instanced vertex buffers (zero steady-state per-frame
+   buffer churn).
+8. **Authoring diagnostics first:** `vn-tools` validates every manifest,
+   story graph, expression, catalog, i18n key, asset budget, and staging
+   invariant with file/line/column spans before runtime.
 
-## Libraries (bottom to top)
+## Workspace crates (15 crates, bottom to top)
 
-- **vn-core** — values, u32 interned IDs, clock, deterministic seeded RNG,
-  tiny pure expression evaluator (arithmetic/logic/comparison/variable
-  reads; no loops, no side effects), error types. No event bus. Std-only.
-- **vn-state** — unified `GameState`, `PersistentProfile`, rollback ring
-  buffer (last 5–10 steps, light snapshots), state hashing.
-- **vn-i18n** — string keys, interpolation variables, plural/gender rules,
-  logical RTL direction metadata.
-- **vn-story** — pure scene machine over `vn-state`; stable anchor/label
-  IDs; seen-lines/summary; rich-text tag stream incl. inline tags (pause,
-  expression change, SFX mid-line).
-- **vn-save** — snapshot DTO (JSON in dev, CBOR/MessagePack compressed in
-  production), atomic write + backup + checksum, pure migrations with a
-  fixture per old version, profile separate from run slots. Never persist
-  derived/cache data or full rollback history.
-- **vn-media** — asset pack reading (single pack file, offset/mmap reads),
-  byte-budget cache, background decode/prefetch, audio channels. No delta
-  updates in v1; later content-addressed chunks + signed manifest.
-- **vn-actor** — characters, logical doll slots, expression/clothes states;
-  returns asset IDs, never textures. Appearance logic lives here, not in
-  economy.
-- **vn-world** — places, map, hotspots, scheduled events, quests.
-- **vn-sim** — currencies, inventory, shop transactions, simulation
-  economy only. (Replaces the original over-broad `vn-economy`.)
-  Achievements are rules evaluated in `vn-runtime`, written to the profile.
-- **vn-ui** — VN scene as a data-driven descriptive frame; management
-  screens (shop/map/settings) as custom screens over a ready layout engine
-  (Yoga/Taffy or host UI) + theme + RTL layout mirroring + tween ownership.
-  No home-grown layout engine.
-- **vn-runtime** — explicit orchestrator: commands → domains in fixed
-  order → state update → scene frame → achievement evaluation → simple
-  error screen in v1.
-- **platform-android / platform-windows** — window, GPU lifecycle
-  (context loss), Arabic shaping, input, audio, files. No game logic.
-  Present from day one, not last.
-- **vn-tools** — content validator (phase 1), asset packer, headless
-  playthrough runner. Ren'Py importer only later if existing content
-  requires it, narrow subset, loud rejection of Python side effects.
+### Layer 0 — `std`-only leaf crates
+- **`vn-core`** — `Value` (including `Value::Id` and `FiniteF64`), `u32`
+  interned `Id`/`Interner`, `GameClock`, deterministic seeded `Rng`,
+  flat-arena pure expression AST/evaluator, and typed errors. Zero
+  dependencies.
+- **`vn-i18n`** — `Localizer`, locale catalogs, Arabic 6-form CLDR
+  plural rules, `Gender` dispatch, BiDi-isolated placeholder
+  interpolation, and RTL/LTR direction detection. Zero dependencies.
+- **`vn-ui`** — retained widget tree, direction-aware `Column`/`Row`/
+  `Stack` layout, `Theme` tokens, interactive widgets (buttons, sliders,
+  toggles, progress bars, scroll regions), nested `PushClip`/`PopClip`,
+  hit testing, keyboard focus order, and plain-data `DrawCmd` output.
+  Zero dependencies.
+
+### Layer 1 — Unified state
+- **`vn-state`** (`vn-core`) — `GameState`, `StageState`, `ClueSet`,
+  `PersistentProfile`, atomic `Rollback` ring buffer, deterministic
+  state/profile hashing, and hostile-input-validated snapshot DTOs.
+
+### Layer 2 — Domain engines & persistence
+- **`vn-story`** (`vn-core`, `vn-state`) — pure blocking story VM over
+  `GameState` with stable authoring-time node/label IDs, parameterized
+  `Call`/`Return` with scoped `Let` locals, `Switch`, `AddVar`,
+  `Menu` rendered-choice snapshots, `Cue` and `HostCommand` outputs,
+  10,000-step cap, and canonical program content hash.
+- **`vn-save`** (`vn-core`, `vn-state`, `vn-story`) — deterministic,
+  hostile-input-safe strict JSON save format (v2) with generation
+  header, FNV-1a64 integrity checksum, `Interner` name table remapping,
+  chained migrations (`v1 → v2`), metadata-only slot listing, cross-
+  instance locking, and atomic write + backup rotation.
+- **`vn-actor`** (`vn-core`, `vn-state`) — character catalogs, up-to-6-
+  layer paper-doll appearance resolution, pose templates, and bounded
+  `i64` stats stored in `GameState` variables.
+- **`vn-world`** (`vn-core`, `vn-state`) — locations with directed timed
+  exits, time-of-day schedules, quest stage graphs, clue catalog and
+  tag queries, and one-pass atomic condition triggers.
+- **`vn-sim`** (`vn-core`, `vn-state`) — integer-only currencies,
+  inventory stacks, shops with limited/unlimited stock, all-or-nothing
+  buy/sell carts, crafting recipes, reward bundles, and weighted loot
+  tables consuming only `GameState` RNG.
+
+### Layer 3 — Orchestrator & audio
+- **`vn-runtime`** (`vn-core`, `vn-state`, `vn-story`, `vn-save`,
+  `vn-actor`, `vn-world`, `vn-sim`) — headless deterministic `Engine`
+  orchestrating commands → story/domain updates → `std.*` host builtins
+  → trigger pass → achievement evaluation → voice cues
+  (`stop_voice_on_continue`) → backlog ring, paired undo/redo across
+  call frames, deterministic minigame sessions, and save/load
+  coordination. Does **not** depend on `vn-audio`, `vn-ui`, or `vn-gpu`.
+- **`vn-audio`** (`vn-core`, `vn-story`; optional `rodio` under
+  `feature = "desktop"`) — deterministic 4-channel `AudioMixer` (`Bgm`,
+  `Ambience`, `Sfx`, `Voice`) with voice ducking, two-phase crossfade,
+  pause/resume preservation, `vn-story` `Cue`/`Frame` application,
+  `NullBackend` trace recorder, `desktop` `RodioBackend`, and `android`
+  `AndroidSinkSurface` adapter.
+
+### Layer 4 — Packaging, media & GPU presentation
+- **`vn-bundle`** (`vn-core`, `vn-i18n`, `vn-story`, `vn-actor`,
+  `vn-world`, `vn-sim`, `vn-runtime`) — versioned, FNV-1a64-checksummed,
+  deterministic binary `.vnbundle` content bundles and indexed `.vnpak`
+  asset archives (memory-mapped or byte-slice reading).
+- **`vn-media`** (`vn-bundle`, `image` for WebP/PNG/JPEG) — RGBA8 image
+  decoding, asset manifest loading with path-traversal protection,
+  `.vnpak` asset loading, byte-budget CPU LRU cache, and single-thread
+  background `DecodeQueue`.
+- **`vn-gpu`** (`vn-ui`, `vn-media`, `wgpu 24`, `bytemuck`,
+  `cosmic-text`, `pollster`) — cross-platform hardware GPU renderer
+  (DX12, Vulkan, Metal, GLES3, Lavapipe headless) with instanced WGSL
+  quads, SDF rounded panels/borders, vector icons, `PushClip`/`PopClip`
+  scissor stack, cover UV crop, bounded GPU image and R8 shaped-text LRU
+  caches, and `new_*_with_fonts` zero-OS-scan constructors.
+
+### Layer 5 — Content toolchain
+- **`vn-tools`** (`vn-core`, `vn-i18n`, `vn-state`, `vn-story`,
+  `vn-save`, `vn-actor`, `vn-world`, `vn-sim`, `vn-runtime`,
+  `vn-bundle`) — library + CLI binary (`validate`, `compile` +
+  `--bundle`, `pack` + `--archive`, `voice-export`, `play` +
+  `--update-hashes`), span-tracking JSON parser, CFG staging scanner,
+  decoded RGBA RAM budget checker, and deterministic playthrough runner.
 
 ## Dependency rule
 
-A library may depend only on libraries listed above it in this file.
-`vn-core` depends on nothing. Platform shells depend on `vn-runtime` and
-below; nothing depends on a platform shell.
+A crate may depend only on crates in lower layers above. No cycles are
+permitted. Host game shells and the future desktop UI editor sit above
+these 15 crates and consume their public Rust APIs (documented per crate
+in `docs/api/`).
 
-## Save/rollback invariants
+## Save & rollback invariants
 
-- Story position is a stable anchor ID, never a line number or bytecode
-  offset, so content patches cannot corrupt existing saves.
-- RNG state, story stack, clock, and asset-pack version are saved.
-- Rollback restores variable/background/expression exactly (100% in the
-  vertical-slice acceptance test).
+- Story position is stored as a stable authoring-time anchor/label ID,
+  never a raw index or bytecode offset, so compatible content patches
+  can load existing saves under `LoadPolicy::PatchCompatible`.
+- `GameState` (variables, clock, RNG, stage, clues) and `StoryMachine`
+  call frames are paired atomically on every `Rollback` checkpoint;
+  `PersistentProfile` is never rolled back.
+- Any error or panic inside a host handler or minigame rolls back the
+  in-flight step transactionally, leaving the running engine untouched.

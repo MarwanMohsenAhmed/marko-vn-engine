@@ -1,13 +1,31 @@
 name: CI
+
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  check-and-test:
+    name: Format, Clippy & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
+      - name: Preserve LF line endings on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf input
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -17,5 +35,79 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests
+      - name: Workspace tests
         run: cargo test --workspace
+      - name: Audio Android feature tests
+        run: cargo test -p vn-audio --features android
+
+  gpu-lavapipe:
+    name: GPU Headless Tests (Lavapipe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Mesa Lavapipe Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run vn-gpu headless tests with required adapter
+        env:
+          VN_GPU_REQUIRE_ADAPTER: "1"
+          XDG_RUNTIME_DIR: /tmp
+        run: |
+          vulkaninfo --summary || true
+          cargo test -p vn-gpu
+
+  android-check:
+    name: Android Target Check (aarch64-linux-android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Cargo check workspace for Android
+        run: cargo check --workspace --target aarch64-linux-android
+      - name: Cargo check vn-audio android feature
+        run: cargo check -p vn-audio --features android --target aarch64-linux-android
+
+  slice-smoke:
+    name: Slice CLI Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build vn-tools
+        run: cargo build -p vn-tools
+      - name: Validate, compile, bundle, pack, voice-export, and play slice
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/debug/vn-tools"
+          OUT="$RUNNER_TEMP/slice-smoke"
+          mkdir -p "$OUT"
+          "$BIN" validate examples/last-night-cafe-slice
+          "$BIN" compile examples/last-night-cafe-slice \
+            --out "$OUT/slice-report.json" \
+            --bundle "$OUT/slice.vnbundle"
+          "$BIN" pack examples/last-night-cafe-slice \
+            --out "$OUT/slice-manifest.json" \
+            --archive "$OUT/slice.vnpak"
+          "$BIN" voice-export examples/last-night-cafe-slice \
+            --out "$OUT/slice-voice-ar.csv"
+          "$BIN" voice-export examples/last-night-cafe-slice \
+            --locale en \
+            --out "$OUT/slice-voice-en.csv"
+          "$BIN" play examples/last-night-cafe-slice \
+            --script examples/last-night-cafe-slice/playthrough.json \
+            --out "$OUT/slice-trace.json"
+          test -s "$OUT/slice-report.json"
+          test -s "$OUT/slice.vnbundle"
+          test -s "$OUT/slice-manifest.json"
+          test -s "$OUT/slice.vnpak"
+          test -s "$OUT/slice-voice-ar.csv"
+          test -s "$OUT/slice-voice-en.csv"
+          test -s "$OUT/slice-trace.json"
