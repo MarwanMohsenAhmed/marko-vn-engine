@@ -14,7 +14,7 @@ use crate::error::{Result, SaveError};
 pub const ENVELOPE_MAGIC: &str = "marko-vn-save";
 
 /// Current canonical save format version.
-pub const CURRENT_FORMAT_VERSION: u32 = 1;
+pub const CURRENT_FORMAT_VERSION: u32 = 2;
 
 /// Maximum permitted save file size in bytes (16 MiB).
 pub const MAX_SAVE_BYTES: usize = 16 * 1024 * 1024;
@@ -291,10 +291,10 @@ mod tests {
 
     #[test]
     fn envelope_roundtrip_and_checksum_check() {
-        let payload = r#"{"version":1}"#;
-        let bytes = format_envelope(1, SaveKind::Run, 42, payload);
+        let payload = r#"{"version":2}"#;
+        let bytes = format_envelope(CURRENT_FORMAT_VERSION, SaveKind::Run, 42, payload);
         let (header, parsed_payload) = parse_envelope(&bytes).unwrap();
-        assert_eq!(header.version, 1);
+        assert_eq!(header.version, CURRENT_FORMAT_VERSION);
         assert_eq!(header.kind, SaveKind::Run);
         assert_eq!(header.generation, 42);
         assert_eq!(parsed_payload, payload);

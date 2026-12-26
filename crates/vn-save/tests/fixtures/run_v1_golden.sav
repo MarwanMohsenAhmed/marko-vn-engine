@@ -1,0 +1,2 @@
+marko-vn-save v1 run gen=5 fnv1a64=760fc5c2611638e4
+{"version":1,"kind":"run","generation":"5","program":100,"program_hash":"9876543210987654321","call_stack":[1002,1005],"ended":false,"scene":100,"anchor":1005,"clock_minutes":"2040","rng":"xoshiro256ss-v1","rng_state":["11","22","33","44"],"names":[[1,"coins"],[2,"equipped_item"],[3,"item_lantern"]],"vars":[[1,{"t":"int","v":"42"}],[2,{"t":"id","v":3}]],"stage":{"background":300,"actors":[[400,401,"2","-120","40"]],"audio":[[500,501]]}}

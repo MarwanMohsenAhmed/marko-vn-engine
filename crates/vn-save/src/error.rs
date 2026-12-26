@@ -119,22 +119,31 @@ pub enum SchemaErrorKind {
         /// Field where ID `0` appeared.
         field: &'static str,
     },
-    /// The `names` table contained a duplicate raw ID.
+    /// A `names` table index was out of bounds for the payload's `names` array.
+    InvalidNameIndex {
+        /// Field where the out-of-bounds index appeared.
+        field: &'static str,
+        /// The offending index value.
+        index: u32,
+        /// Length of the `names` table.
+        table_len: usize,
+    },
+    /// The `names` table contained a duplicate raw ID (v1 format).
     DuplicateNameId {
         /// The duplicated raw ID.
         raw_id: u32,
     },
-    /// The `names` table contained a duplicate variable name.
+    /// The `names` table contained a duplicate name.
     DuplicateName {
         /// The duplicated name.
         name: String,
     },
-    /// The `vars` list contained a duplicate raw ID.
+    /// A variable list (`vars` or `call_stack.locals`) contained a duplicate key index or raw ID.
     DuplicateVarId {
-        /// The duplicated raw ID.
+        /// The duplicated index or raw ID.
         raw_id: u32,
     },
-    /// A variable in `vars` referenced a raw ID absent from `names`.
+    /// A variable in `vars` referenced a raw ID absent from `names` (v1 format).
     MissingNameForVar {
         /// The unmapped raw ID.
         raw_id: u32,
@@ -189,14 +198,22 @@ impl fmt::Display for SchemaErrorKind {
             Self::InvalidZeroId { field } => {
                 write!(f, "field {field:?} contains invalid ID 0")
             }
+            Self::InvalidNameIndex {
+                field,
+                index,
+                table_len,
+            } => write!(
+                f,
+                "field {field:?} references out-of-bounds names index {index} (table len {table_len})"
+            ),
             Self::DuplicateNameId { raw_id } => {
                 write!(f, "duplicate raw ID {raw_id} in names table")
             }
             Self::DuplicateName { name } => {
-                write!(f, "duplicate variable name {name:?} in names table")
+                write!(f, "duplicate name {name:?} in names table")
             }
             Self::DuplicateVarId { raw_id } => {
-                write!(f, "duplicate variable raw ID {raw_id} in vars list")
+                write!(f, "duplicate variable key {raw_id} in variable list")
             }
             Self::MissingNameForVar { raw_id } => {
                 write!(f, "variable raw ID {raw_id} is missing from names table")
@@ -287,9 +304,9 @@ pub enum SaveError {
     },
     /// Schema or semantic validation of the save payload failed.
     Schema(SchemaErrorKind),
-    /// A variable ID present during serialization had no entry in the supplied `Interner`.
+    /// An ID present during serialization had no entry in the supplied `Interner`.
     MissingVariableName {
-        /// The variable ID that could not be resolved.
+        /// The ID that could not be resolved.
         id: Id,
     },
     /// Validation inside `vn-core` or `vn-state` rejected the restored snapshot.
@@ -372,7 +389,7 @@ impl fmt::Display for SaveError {
             Self::Schema(kind) => write!(f, "save schema error: {kind}"),
             Self::MissingVariableName { id } => write!(
                 f,
-                "cannot serialize variable {id}: missing name in Interner"
+                "cannot serialize {id}: missing name in Interner"
             ),
             Self::StateValidation { source } => {
                 write!(f, "state validation error: {source}")

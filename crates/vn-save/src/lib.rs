@@ -5,23 +5,28 @@
 //! (zero third-party dependencies, no `serde`) and provides:
 //! - [`checksum`]: Standard FNV-1a 64-bit checksum for accidental corruption
 //!   and partial-write detection (not tamper evidence or security).
-//! - [`envelope`]: UTF-8 envelope framing (`marko-vn-save v1 <kind> gen=... fnv1a64=...`).
+//! - [`envelope`]: UTF-8 envelope framing (`marko-vn-save v2 <kind> gen=... fnv1a64=...`).
 //! - [`json`]: Hand-rolled strict JSON parser and deterministic compact JSON writer.
-//! - [`migrate`]: Pure, step-by-step payload migration chain (`v(n) -> v(n+1)`).
-//! - [`codec`]: Canonical v1 run and profile serialization/deserialization with
-//!   variable-name remapping through a caller-supplied [`vn_core::Interner`].
+//! - [`migrate`]: Pure, step-by-step payload migration chain (`v(n) -> v(n+1)`),
+//!   including real `v1 -> v2` run and profile migrations in [`MigrationChain::standard`].
+//! - [`codec`]: Canonical v2 run and profile serialization/deserialization with
+//!   `names`-table indexing and trial-[`vn_core::Interner`] remapping across
+//!   `vars` (including `Value::Id`), `StageState`, `clues`, `CallFrame` locals and
+//!   preserved stages, and `seen_anchors`.
 //! - [`store`]: Crash-safe atomic [`SaveStore`] with backup rotation, monotonic
-//!   generation enforcement, and explicit fallback reporting ([`LoadOutcome`]).
+//!   generation enforcement, lightweight [`SaveMeta`] slot listing/deletion without
+//!   full deserialization, cross-instance directory lock registry, and explicit
+//!   fallback reporting ([`LoadOutcome`]).
 //! - [`error`]: Strongly typed [`SaveError`], [`ParseErrorKind`],
 //!   [`SchemaErrorKind`], and [`SlotTarget`].
 //!
 //! # Restore Boundary
 //! Loading a run save validates the envelope, checksum, JSON syntax, schema,
-//! variable interner remapping, and `GameState` invariants, returning a
-//! [`RunSaveData`] (`GameState` + [`vn_story::StorySnapshot`]). Constructing a
-//! [`vn_story::StoryMachine`] and validating `program` ID, `program_hash`, and
-//! `call_stack` nodes against a loaded [`vn_story::Program`] remains `vn-story`'s
-//! responsibility at restore time.
+//! interner remapping, `CallFrame` invariants, and `GameState` invariants,
+//! returning a [`RunSaveData`] (`GameState` + [`vn_story::StorySnapshot`]).
+//! Constructing a [`vn_story::StoryMachine`] and validating `program` ID,
+//! `program_hash`, and `call_stack` nodes against a loaded [`vn_story::Program`]
+//! remains `vn-story`'s responsibility at restore time.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -46,5 +51,7 @@ pub use crate::envelope::{
 };
 pub use crate::error::{ParseErrorKind, Result, SaveError, SchemaErrorKind, SlotTarget};
 pub use crate::json::{parse_json, JsonValue, MAX_JSON_DEPTH};
-pub use crate::migrate::{MigrationChain, MigrationFn};
-pub use crate::store::{LoadOutcome, LoadSource, SaveStore};
+pub use crate::migrate::{
+    migrate_profile_v1_to_v2, migrate_run_v1_to_v2, MigrationChain, MigrationFn,
+};
+pub use crate::store::{LoadOutcome, LoadSource, SaveMeta, SaveStore};

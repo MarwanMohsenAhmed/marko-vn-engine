@@ -9,8 +9,8 @@ use vn_core::{Expr, FiniteF64, Id, Interner, Value};
 use vn_save::{
     deserialize_profile, deserialize_run, deserialize_run_with_migrations, format_envelope,
     serialize_profile, serialize_run, EnvelopeHeader, JsonValue, LoadOutcome, LoadSource,
-    MigrationChain, ParseErrorKind, ParsedSave, RunSaveData, SaveError, SaveKind, SaveStore,
-    SchemaErrorKind, SlotTarget, CURRENT_FORMAT_VERSION, MAX_SAVE_BYTES,
+    MigrationChain, ParseErrorKind, ParsedSave, RunSaveData, SaveError, SaveKind, SaveMeta,
+    SaveStore, SchemaErrorKind, SlotTarget, CURRENT_FORMAT_VERSION, MAX_SAVE_BYTES,
 };
 use vn_state::{GameState, PersistentProfile};
 use vn_story::{
@@ -71,29 +71,29 @@ fn build_demo_program(interner: &mut Interner) -> (Program, Id, Id, Id) {
     let has_ticket = interner.intern("has_ticket");
     let fare_mult = interner.intern("fare_mult");
 
-    let prog_id = id(100);
-    let lbl_start = id(200);
-    let lbl_sub_buy = id(201);
-    let lbl_ferry = id(202);
+    let prog_id = interner.intern("prog.harbor");
+    let lbl_start = interner.intern("lbl.start");
+    let lbl_sub_buy = interner.intern("lbl.sub_buy");
+    let lbl_ferry = interner.intern("lbl.ferry");
 
-    let bg_harbor = id(300);
-    let spk_guide = id(400);
-    let txt_welcome = id(500);
-    let txt_menu = id(501);
-    let opt_buy = id(502);
-    let txt_sub = id(503);
-    let txt_after = id(504);
+    let bg_harbor = interner.intern("bg.harbor");
+    let spk_guide = interner.intern("spk.guide");
+    let txt_welcome = interner.intern("txt.welcome");
+    let txt_menu = interner.intern("txt.menu");
+    let opt_buy = interner.intern("opt.buy");
+    let txt_sub = interner.intern("txt.sub");
+    let txt_after = interner.intern("txt.after");
 
-    let n_bg = id(1001);
-    let n_set_coins = id(1002);
-    let n_set_mult = id(1003);
-    let n_say_welcome = id(1004);
-    let n_menu = id(1005);
-    let n_call_buy = id(1006);
-    let n_after_buy = id(1007);
-    let n_end = id(1008);
-    let n_sub_say = id(1009);
-    let n_sub_ret = id(1010);
+    let n_bg = interner.intern("n.bg");
+    let n_set_coins = interner.intern("n.set_coins");
+    let n_set_mult = interner.intern("n.set_mult");
+    let n_say_welcome = interner.intern("n.say_welcome");
+    let n_menu = interner.intern("n.menu");
+    let n_call_buy = interner.intern("n.call_buy");
+    let n_after_buy = interner.intern("n.after_buy");
+    let n_end = interner.intern("n.end");
+    let n_sub_say = interner.intern("n.sub_say");
+    let n_sub_ret = interner.intern("n.sub_ret");
 
     let program = ProgramBuilder::new(prog_id)
         .label(lbl_start, n_bg)
@@ -196,6 +196,7 @@ fn public_types_are_send_and_sync() {
     assert_send_sync::<ParsedSave<RunSaveData>>();
     assert_send_sync::<LoadSource>();
     assert_send_sync::<LoadOutcome<RunSaveData>>();
+    assert_send_sync::<SaveMeta>();
     assert_send_sync::<SaveStore>();
 }
 
@@ -295,7 +296,11 @@ fn roundtrip_run_and_profile_across_different_and_matching_interners() {
     expected_remapped
         .set_position(state.scene(), state.anchor())
         .unwrap();
-    *expected_remapped.stage_mut() = state.stage().clone();
+    let bg_harbor_b = interner_b.get("bg.harbor").unwrap();
+    expected_remapped
+        .stage_mut()
+        .set_background(Some(bg_harbor_b))
+        .unwrap();
     expected_remapped.set(coins_b, Value::Int(7)).unwrap();
     expected_remapped
         .set(has_ticket_b, Value::Bool(true))
@@ -323,9 +328,26 @@ fn roundtrip_run_and_profile_across_different_and_matching_interners() {
         loaded_prof.data.completed_playthroughs(),
         profile.completed_playthroughs()
     );
-    let orig_seen: Vec<(Id, Id)> = profile.seen_anchors().collect();
-    let rest_seen: Vec<(Id, Id)> = loaded_prof.data.seen_anchors().collect();
-    assert_eq!(rest_seen, orig_seen);
+    let orig_seen_names: std::collections::BTreeSet<(&str, &str)> = profile
+        .seen_anchors()
+        .map(|(p, a)| {
+            (
+                interner_a.resolve(p).unwrap(),
+                interner_a.resolve(a).unwrap(),
+            )
+        })
+        .collect();
+    let rest_seen_names: std::collections::BTreeSet<(&str, &str)> = loaded_prof
+        .data
+        .seen_anchors()
+        .map(|(p, a)| {
+            (
+                interner_b.resolve(p).unwrap(),
+                interner_b.resolve(a).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(rest_seen_names, orig_seen_names);
     let orig_ach: Vec<Id> = profile.achievements().collect();
     let rest_ach: Vec<Id> = loaded_prof.data.achievements().collect();
     assert_eq!(rest_ach, orig_ach);
@@ -378,19 +400,21 @@ fn serialization_is_byte_deterministic_and_insertion_order_independent() {
     let text = std::str::from_utf8(&bytes1).unwrap();
     let payload = text.split_once('\n').unwrap().1;
     let keys = [
-        "\"version\":1,",
+        "\"version\":2,",
         "\"kind\":\"run\",",
         "\"generation\":\"1\",",
         "\"program\":10,",
         "\"program_hash\":\"16045690984503098046\",",
-        "\"call_stack\":[101,102],",
+        "\"call_stack\":[{\"return_node\":101,\"locals\":[]},{\"return_node\":102,\"locals\":[]}],",
+        "\"ended\":false,",
         "\"scene\":10,",
         "\"anchor\":20,",
         "\"clock_minutes\":\"0\",",
         "\"rng\":\"xoshiro256ss-v1\",",
         "\"rng_state\":[",
-        "\"names\":[[1,\"alpha\"],[2,\"beta\"],[3,\"gamma\"]],",
-        "\"vars\":[[1,{\"t\":\"int\",\"v\":\"1\"}],[2,{\"t\":\"int\",\"v\":\"2\"}],[3,{\"t\":\"int\",\"v\":\"3\"}]]",
+        "\"names\":[\"alpha\",\"beta\",\"gamma\"],",
+        "\"vars\":[[0,{\"t\":\"int\",\"v\":\"1\"}],[1,{\"t\":\"int\",\"v\":\"2\"}],[2,{\"t\":\"int\",\"v\":\"3\"}]],",
+        "\"clues\":[]",
     ];
     let mut last_idx = 0;
     for needle in keys {
@@ -402,17 +426,20 @@ fn serialization_is_byte_deterministic_and_insertion_order_independent() {
     }
 
     // Profile insertion-order independence.
+    let prog_seen = int1.intern("prog.main");
+    let anc_10 = int1.intern("anc.10");
+    let anc_30 = int1.intern("anc.30");
     let mut p1 = PersistentProfile::new();
-    p1.mark_seen(id(1), id(30)).unwrap();
-    p1.mark_seen(id(1), id(10)).unwrap();
+    p1.mark_seen(prog_seen, anc_30).unwrap();
+    p1.mark_seen(prog_seen, anc_10).unwrap();
     p1.unlock_achievement(id(9)).unwrap();
     p1.unlock_achievement(id(2)).unwrap();
     p1.set(b, Value::Bool(false)).unwrap();
     p1.set(a, Value::Int(5)).unwrap();
 
     let mut p2 = PersistentProfile::new();
-    p2.mark_seen(id(1), id(10)).unwrap();
-    p2.mark_seen(id(1), id(30)).unwrap();
+    p2.mark_seen(prog_seen, anc_10).unwrap();
+    p2.mark_seen(prog_seen, anc_30).unwrap();
     p2.unlock_achievement(id(2)).unwrap();
     p2.unlock_achievement(id(9)).unwrap();
     p2.set(a, Value::Int(5)).unwrap();
@@ -507,7 +534,7 @@ fn float_bit_exactness_and_non_finite_rejection() {
 
 #[test]
 fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
-    let valid_payload = r#"{"version":1,"kind":"run","generation":"1","program":100,"program_hash":"123","call_stack":[10],"scene":100,"anchor":10,"clock_minutes":"5","rng":"xoshiro256ss-v1","rng_state":["1","2","3","4"],"names":[[1,"coins"]],"vars":[[1,{"t":"int","v":"42"}]]}"#;
+    let valid_payload = r#"{"version":2,"kind":"run","generation":"1","program":100,"program_hash":"123","call_stack":[{"return_node":10,"locals":[]}],"ended":false,"scene":100,"anchor":10,"clock_minutes":"5","rng":"xoshiro256ss-v1","rng_state":["1","2","3","4"],"names":["coins"],"vars":[[0,{"t":"int","v":"42"}]],"clues":[]}"#;
 
     let check_err = |bytes: &[u8], pred: fn(&SaveError) -> bool, label: &str| {
         let mut interner = Interner::new();
@@ -561,7 +588,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
     );
 
     // 5. Header/payload generation mismatch
-    let gen_mismatch_env = format_envelope(1, SaveKind::Run, 2, valid_payload);
+    let gen_mismatch_env = format_envelope(CURRENT_FORMAT_VERSION, SaveKind::Run, 2, valid_payload);
     check_err(
         &gen_mismatch_env,
         |e| {
@@ -577,7 +604,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
     );
 
     // 6. Checksum mismatch
-    let mut bad_chk = format_envelope(1, SaveKind::Run, 1, valid_payload);
+    let mut bad_chk = format_envelope(CURRENT_FORMAT_VERSION, SaveKind::Run, 1, valid_payload);
     let last = bad_chk.len() - 1;
     bad_chk[last] = b'X';
     check_err(
@@ -588,7 +615,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 7. Truncated payload (re-signed so it reaches JSON parser)
     let trunc = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload[..valid_payload.len() - 5],
@@ -608,7 +635,12 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
     );
 
     // 8. Trailing garbage (re-signed)
-    let trailing = format_envelope(1, SaveKind::Run, 1, &format!("{valid_payload} garbage"));
+    let trailing = format_envelope(
+        CURRENT_FORMAT_VERSION,
+        SaveKind::Run,
+        1,
+        &format!("{valid_payload} garbage"),
+    );
     check_err(
         &trailing,
         |e| {
@@ -625,7 +657,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 9. Duplicate keys
     let dup_key = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload.replace("\"scene\":100,", "\"scene\":100,\"scene\":100,"),
@@ -646,7 +678,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 10. Unknown field
     let unknown_field = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload.replace("\"scene\":100,", "\"scene\":100,\"extra\":1,"),
@@ -659,7 +691,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 11. Missing field
     let missing_field = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload.replace("\"anchor\":10,", ""),
@@ -677,7 +709,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 12. Depth bomb
     let depth_payload = format!("{}{}", "[".repeat(65), "]".repeat(65));
-    let depth_env = format_envelope(1, SaveKind::Run, 1, &depth_payload);
+    let depth_env = format_envelope(CURRENT_FORMAT_VERSION, SaveKind::Run, 1, &depth_payload);
     check_err(
         &depth_env,
         |e| {
@@ -700,14 +732,14 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
         "oversized_input",
     );
 
-    // 14. Duplicate var IDs
+    // 14. Duplicate var index
     let dup_var_id = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload.replace(
-            r#""vars":[[1,{"t":"int","v":"42"}]]"#,
-            r#""vars":[[1,{"t":"int","v":"42"}],[1,{"t":"int","v":"43"}]]"#,
+            r#""vars":[[0,{"t":"int","v":"42"}]]"#,
+            r#""vars":[[0,{"t":"int","v":"42"}],[0,{"t":"int","v":"43"}]]"#,
         ),
     );
     check_err(
@@ -715,7 +747,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
         |e| {
             matches!(
                 e,
-                SaveError::Schema(SchemaErrorKind::DuplicateVarId { raw_id: 1 })
+                SaveError::Schema(SchemaErrorKind::DuplicateVarId { raw_id: 0 })
             )
         },
         "duplicate_var_id",
@@ -723,13 +755,10 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 15. Duplicate names
     let dup_name = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
-        &valid_payload.replace(
-            r#""names":[[1,"coins"]]"#,
-            r#""names":[[1,"coins"],[2,"coins"]]"#,
-        ),
+        &valid_payload.replace(r#""names":["coins"]"#, r#""names":["coins","coins"]"#),
     );
     check_err(
         &dup_name,
@@ -737,65 +766,48 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
         "duplicate_name",
     );
 
-    // 16. Duplicate name raw IDs
-    let dup_name_id = format_envelope(
-        1,
+    // 16. Non-string entry in v2 names table
+    let bad_name_type = format_envelope(
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
-        &valid_payload.replace(
-            r#""names":[[1,"coins"]]"#,
-            r#""names":[[1,"coins"],[1,"other"]]"#,
-        ),
+        &valid_payload.replace(r#""names":["coins"]"#, r#""names":[123]"#),
     );
     check_err(
-        &dup_name_id,
+        &bad_name_type,
         |e| {
             matches!(
                 e,
-                SaveError::Schema(SchemaErrorKind::DuplicateNameId { raw_id: 1 })
+                SaveError::Schema(SchemaErrorKind::WrongType { field: "names", .. })
             )
         },
-        "duplicate_name_id",
+        "bad_name_type",
     );
 
-    // 17. Var without name
+    // 17. Var with out-of-bounds name index
     let var_no_name = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
-        &valid_payload.replace(r#""names":[[1,"coins"]]"#, r#""names":[]"#),
+        &valid_payload.replace(r#""names":["coins"]"#, r#""names":[]"#),
     );
     check_err(
         &var_no_name,
         |e| {
             matches!(
                 e,
-                SaveError::Schema(SchemaErrorKind::MissingNameForVar { raw_id: 1 })
+                SaveError::Schema(SchemaErrorKind::InvalidNameIndex {
+                    field: "vars",
+                    index: 0,
+                    table_len: 0
+                })
             )
         },
         "var_without_name",
     );
 
-    // 18. ID 0 in names / program / call_stack
-    let zero_name_id = format_envelope(
-        1,
-        SaveKind::Run,
-        1,
-        &valid_payload.replace(r#""names":[[1,"coins"]]"#, r#""names":[[0,"coins"]]"#),
-    );
-    check_err(
-        &zero_name_id,
-        |e| {
-            matches!(
-                e,
-                SaveError::Schema(SchemaErrorKind::InvalidZeroId { field: "names" })
-            )
-        },
-        "zero_name_id",
-    );
-
     let zero_prog = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload.replace("\"program\":100,", "\"program\":0,"),
@@ -812,10 +824,13 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
     );
 
     let zero_stack = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
-        &valid_payload.replace("\"call_stack\":[10],", "\"call_stack\":[0],"),
+        &valid_payload.replace(
+            r#"{"return_node":10,"locals":[]}"#,
+            r#"{"return_node":0,"locals":[]}"#,
+        ),
     );
     check_err(
         &zero_stack,
@@ -832,7 +847,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 19. All-zero RNG state
     let zero_rng = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload.replace(r#"["1","2","3","4"]"#, r#"["0","0","0","0"]"#),
@@ -845,7 +860,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 20. Unknown RNG tag
     let bad_rng_tag = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload.replace("xoshiro256ss-v1", "lcg-legacy-v0"),
@@ -863,10 +878,10 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 21. Future version
     let future_ver = format_envelope(
-        2,
+        CURRENT_FORMAT_VERSION + 1,
         SaveKind::Run,
         1,
-        &valid_payload.replace("\"version\":1,", "\"version\":2,"),
+        &valid_payload.replace("\"version\":2,", "\"version\":3,"),
     );
     check_err(
         &future_ver,
@@ -874,8 +889,8 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
             matches!(
                 e,
                 SaveError::UnsupportedVersion {
-                    version: 2,
-                    current: 1
+                    version: 3,
+                    current: 2
                 }
             )
         },
@@ -884,7 +899,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 22. Lone surrogate
     let lone_surrogate = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload.replace(r#""coins""#, r#""bad\uD800""#),
@@ -905,7 +920,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 23. Integer overflow strings (i64 and u64)
     let i64_overflow = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload.replace(r#""v":"42""#, r#""v":"9223372036854775808""#),
@@ -922,7 +937,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
     );
 
     let u64_overflow = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload.replace(
@@ -943,7 +958,7 @@ fn hostile_inputs_return_typed_errors_and_never_pollute_interner() {
 
     // 24. Non-integer JSON number
     let non_int = format_envelope(
-        1,
+        CURRENT_FORMAT_VERSION,
         SaveKind::Run,
         1,
         &valid_payload.replace("\"scene\":100,", "\"scene\":100.5,"),
@@ -1014,7 +1029,7 @@ fn migration_v0_fixture_matches_native_v1_fixture_and_rejects_future_fixture() {
         deserialize_run(v0_bytes, &mut int_prod),
         Err(SaveError::UnsupportedVersion {
             version: 0,
-            current: 1
+            current: CURRENT_FORMAT_VERSION
         })
     ));
 
@@ -1056,7 +1071,7 @@ fn migration_v0_fixture_matches_native_v1_fixture_and_rejects_future_fixture() {
         deserialize_run_with_migrations(v99_bytes, &mut int_future, &chain),
         Err(SaveError::UnsupportedVersion {
             version: 99,
-            current: 1
+            current: CURRENT_FORMAT_VERSION
         })
     ));
 }
@@ -1270,9 +1285,11 @@ fn profile_store_lifecycle_and_backup_newer_than_primary() {
 
     let mut interner = Interner::new();
     let best = interner.intern("best_score");
+    let prog = interner.intern("prog.main");
+    let anchor = interner.intern("anc.intro");
 
     let mut p1 = PersistentProfile::new();
-    p1.mark_seen(id(1), id(101)).unwrap();
+    p1.mark_seen(prog, anchor).unwrap();
     p1.set(best, Value::Int(100)).unwrap();
 
     let g1 = store.next_profile_generation().unwrap();
@@ -1351,7 +1368,11 @@ fn profile_hostile_inputs_and_serialize_missing_name_rejected() {
     let mut int = Interner::new();
     assert!(matches!(
         deserialize_profile(&zero_seen, &mut int),
-        Err(SaveError::StateValidation { .. })
+        Err(SaveError::MigrationFailed {
+            from_version: 1,
+            to_version: 2,
+            ..
+        })
     ));
 
     let dup_ach = format_envelope(
@@ -1478,7 +1499,7 @@ fn p0_5_backup_rotation_respects_generation_order_and_protects_future_and_corrup
             CURRENT_FORMAT_VERSION + 1,
             SaveKind::Run,
             5,
-            r#"{"version":2,"kind":"run","generation":"5","future_field":true}"#,
+            r#"{"version":3,"kind":"run","generation":"5","future_field":true}"#,
         );
         let backup_bytes = make_bytes(3, 30);
         fs::write(store.slot_path(0), &future_bytes).unwrap();
@@ -1490,8 +1511,8 @@ fn p0_5_backup_rotation_respects_generation_order_and_protects_future_and_corrup
         assert!(matches!(
             err,
             SaveError::UnsupportedVersion {
-                version: 2,
-                current: 1
+                version: 3,
+                current: 2
             }
         ));
         assert_eq!(fs::read(store.slot_path(0)).unwrap(), future_bytes);

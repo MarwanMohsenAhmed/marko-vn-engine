@@ -1,8 +1,22 @@
-//! Canonical v1 serialization and strict schema deserialization for run and profile saves.
+//! Canonical v2 serialization and strict schema deserialization for run and profile saves.
+//!
+//! # v2 Names Table & Remapping
+//! In format `v2`, `names` is a flat, lexicographically sorted array of unique strings
+//! (`["name0", "name1", ...]`). Every interner-backed identifier in:
+//! - `vars` keys and `Value::Id` values (in run vars, profile vars, and `CallFrame` locals)
+//! - `StageState` (`background`, `actors[].actor`, `actors[].asset`, `audio` channels and cues),
+//!   both in `GameState` and in `CallFrame::saved_stage`
+//! - `clues`
+//! - `CallFrame` `locals` keys
+//! - `PersistentProfile` `seen_anchors` `(program, anchor)` pairs
+//!
+//! is serialized as a 0-based `u32` index into `names` and remapped on load through a
+//! cloned trial [`Interner`]. The caller's [`Interner`] is updated only after every
+//! validation check succeeds, guaranteeing zero interner pollution on corrupt saves.
 //!
 //! # Restore Boundary
 //! Loading a run save validates the envelope, checksum, JSON syntax, schema,
-//! variable interner remapping, and `GameState` invariants (non-zero IDs,
+//! interner remapping, `CallFrame` invariants, and `GameState` invariants (non-zero IDs,
 //! non-zero `xoshiro256**` state, finite floats), returning a [`RunSaveData`]
 //! containing `(GameState, StorySnapshot)`.
 //!
@@ -37,9 +51,9 @@ pub const RNG_ALGO_XOSHIRO256SS_V1: &str = "xoshiro256ss-v1";
 /// validation (program ID, content hash, call-stack nodes, and depth).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSaveData {
-    /// Restored, validated simulation state with variable IDs remapped into the caller's `Interner`.
+    /// Restored, validated simulation state with interned IDs remapped into the caller's `Interner`.
     pub state: GameState,
-    /// Restored story snapshot (`program`, `program_hash`, `call_stack`).
+    /// Restored story snapshot (`program`, `program_hash`, `call_stack`, `ended`).
     pub story: StorySnapshot,
 }
 
@@ -54,10 +68,42 @@ pub struct ParsedSave<T> {
     pub source_version: u32,
 }
 
-/// Serializes a run save (`GameState` + `StorySnapshot`) into canonical v1 envelope bytes.
+/// Deterministic v2 name table mapping resolved strings to canonical 0-based indices.
+struct NameTable<'a> {
+    names: Vec<&'a str>,
+    lookup: BTreeMap<&'a str, u32>,
+}
+
+impl<'a> NameTable<'a> {
+    fn from_set(set: BTreeSet<&'a str>) -> Result<Self> {
+        let mut names = Vec::with_capacity(set.len());
+        let mut lookup = BTreeMap::new();
+        for (idx, name) in set.into_iter().enumerate() {
+            let idx_u32 = u32::try_from(idx).map_err(|_| {
+                SaveError::Schema(SchemaErrorKind::IntegerOverflow { field: "names" })
+            })?;
+            names.push(name);
+            lookup.insert(name, idx_u32);
+        }
+        Ok(Self { names, lookup })
+    }
+
+    fn index_of(&self, id: Id, interner: &Interner) -> Result<u32> {
+        let name = interner
+            .resolve(id)
+            .ok_or(SaveError::MissingVariableName { id })?;
+        self.lookup
+            .get(name)
+            .copied()
+            .ok_or(SaveError::MissingVariableName { id })
+    }
+}
+
+/// Serializes a run save (`GameState` + `StorySnapshot`) into canonical v2 envelope bytes.
 ///
 /// Output is 100% deterministic: fixed field order, compact JSON with zero
-/// insignificant whitespace, and `names`/`vars` sorted ascending by raw ID.
+/// insignificant whitespace, lexicographically sorted `names`, and collections
+/// sorted ascending by canonical `names` index.
 pub fn serialize_run(
     generation: u64,
     state: &GameState,
@@ -69,21 +115,59 @@ pub fn serialize_run(
             field: "program",
         }));
     }
-    let mut raw_call_stack = Vec::with_capacity(story.call_stack.len());
+
+    let snap = GameStateSnapshot::from_state(state);
+
+    // Collect and validate all interner-backed IDs across state, stage, clues, and call_stack.
+    let mut name_set: BTreeSet<&str> = BTreeSet::new();
+    collect_vars_names(
+        &snap.variables,
+        interner,
+        "vars",
+        "vars.value",
+        &mut name_set,
+    )?;
+    collect_stage_names(&snap.stage, interner, "stage", &mut name_set)?;
+    for &clue_raw in &snap.clues {
+        collect_raw_id_name(clue_raw, interner, "clues", &mut name_set)?;
+    }
+
     for frame in &story.call_stack {
-        match frame.return_node {
-            Some(0) => {
-                return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
-                    field: "call_stack",
-                }));
-            }
-            Some(node) => raw_call_stack.push(node),
-            None => {}
+        if frame.return_node == Some(0) {
+            return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                field: "call_stack",
+            }));
+        }
+        collect_vars_names(
+            &frame.locals,
+            interner,
+            "call_stack.locals",
+            "call_stack.locals.value",
+            &mut name_set,
+        )?;
+        if let Some(saved_stage) = &frame.saved_stage {
+            collect_stage_names(
+                saved_stage,
+                interner,
+                "call_stack.saved_stage",
+                &mut name_set,
+            )?;
         }
     }
 
-    let snap = GameStateSnapshot::from_state(state);
-    let names = collect_var_names(&snap.variables, interner)?;
+    let table = NameTable::from_set(name_set)?;
+
+    // Build canonical sorted variable, clue, and stage projections by name index.
+    let sorted_vars = index_and_sort_vars(&snap.variables, &table, interner, "vars")?;
+    let mut sorted_clues = Vec::with_capacity(snap.clues.len());
+    for &clue_raw in &snap.clues {
+        let id =
+            Id::from_raw(clue_raw).ok_or(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                field: "clues",
+            }))?;
+        sorted_clues.push(table.index_of(id, interner)?);
+    }
+    sorted_clues.sort_unstable();
 
     let mut w = JsonWriter::new();
     w.push_char('{');
@@ -103,7 +187,14 @@ pub fn serialize_run(
     w.write_u64_str(story.program_hash);
 
     w.write_key("call_stack", true);
-    write_u32_array(&mut w, &raw_call_stack);
+    w.push_char('[');
+    for (i, frame) in story.call_stack.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        write_call_frame(&mut w, frame, &table, interner)?;
+    }
+    w.push_char(']');
 
     w.write_key("ended", true);
     w.write_bool(story.ended);
@@ -131,14 +222,17 @@ pub fn serialize_run(
     w.push_char(']');
 
     w.write_key("names", true);
-    write_names_array(&mut w, &names);
+    write_names_array(&mut w, &table.names);
 
     w.write_key("vars", true);
-    write_vars_array(&mut w, &snap.variables);
+    write_indexed_vars_array(&mut w, &sorted_vars, &table, interner)?;
+
+    w.write_key("clues", true);
+    write_u32_array(&mut w, &sorted_clues);
 
     if !state.stage().is_empty() {
         w.write_key("stage", true);
-        write_stage_snapshot(&mut w, &snap.stage);
+        write_stage_snapshot(&mut w, &snap.stage, &table, interner)?;
     }
 
     w.push_char('}');
@@ -154,18 +248,52 @@ pub fn serialize_run(
     Ok(bytes)
 }
 
-/// Serializes a persistent player profile into canonical v1 envelope bytes.
-///
-/// Note: `PersistentProfile` currently stores `seen_anchors` as a flat ID set
-/// without a program dimension, assuming one profile per game pack until
-/// `vn-state` introduces program-scoped seen sets.
+/// Serializes a persistent player profile into canonical v2 envelope bytes.
 pub fn serialize_profile(
     generation: u64,
     profile: &PersistentProfile,
     interner: &Interner,
 ) -> Result<Vec<u8>> {
     let snap = PersistentProfileSnapshot::from_profile(profile);
-    let names = collect_var_names(&snap.variables, interner)?;
+
+    for &ach in &snap.achievements {
+        if ach == 0 {
+            return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                field: "achievements",
+            }));
+        }
+    }
+
+    let mut name_set: BTreeSet<&str> = BTreeSet::new();
+    for &(prog_raw, anchor_raw) in &snap.seen_anchors {
+        collect_raw_id_name(prog_raw, interner, "seen", &mut name_set)?;
+        collect_raw_id_name(anchor_raw, interner, "seen", &mut name_set)?;
+    }
+    collect_vars_names(
+        &snap.variables,
+        interner,
+        "vars",
+        "vars.value",
+        &mut name_set,
+    )?;
+
+    let table = NameTable::from_set(name_set)?;
+
+    let mut sorted_seen = Vec::with_capacity(snap.seen_anchors.len());
+    for &(prog_raw, anchor_raw) in &snap.seen_anchors {
+        let p =
+            Id::from_raw(prog_raw).ok_or(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                field: "seen",
+            }))?;
+        let a =
+            Id::from_raw(anchor_raw).ok_or(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                field: "seen",
+            }))?;
+        sorted_seen.push((table.index_of(p, interner)?, table.index_of(a, interner)?));
+    }
+    sorted_seen.sort_unstable();
+
+    let sorted_vars = index_and_sort_vars(&snap.variables, &table, interner, "vars")?;
 
     let mut w = JsonWriter::new();
     w.push_char('{');
@@ -179,16 +307,16 @@ pub fn serialize_profile(
     w.write_u64_str(generation);
 
     w.write_key("seen", true);
-    write_u32_pair_array(&mut w, &snap.seen_anchors);
+    write_u32_pair_array(&mut w, &sorted_seen);
 
     w.write_key("achievements", true);
     write_u32_array(&mut w, &snap.achievements);
 
     w.write_key("names", true);
-    write_names_array(&mut w, &names);
+    write_names_array(&mut w, &table.names);
 
     w.write_key("vars", true);
-    write_vars_array(&mut w, &snap.variables);
+    write_indexed_vars_array(&mut w, &sorted_vars, &table, interner)?;
 
     w.write_key("completed_playthroughs", true);
     w.write_u32(snap.completed_playthroughs);
@@ -213,8 +341,8 @@ pub fn serialize_profile(
 
 /// Deserializes and validates a run save using the standard production migration chain.
 ///
-/// Variable names are interned into `interner` only after full validation succeeds,
-/// so a corrupt or rejected save never pollutes `interner`.
+/// Names are interned through a trial clone of `interner` and committed only after
+/// full validation succeeds, so a corrupt or rejected save never pollutes `interner`.
 pub fn deserialize_run(bytes: &[u8], interner: &mut Interner) -> Result<ParsedSave<RunSaveData>> {
     deserialize_run_with_migrations(bytes, interner, &MigrationChain::standard())
 }
@@ -245,7 +373,7 @@ pub fn deserialize_run_with_migrations(
     let migrated = migrations.migrate_to_current(SaveKind::Run, header.version, raw_json)?;
     let mut obj = expect_object(migrated, "root")?;
 
-    // Validate all required v1 fields strictly.
+    // Validate top-level v2 metadata strictly.
     let version = take_u32(&mut obj, "version")?;
     if version != CURRENT_FORMAT_VERSION {
         return Err(SaveError::Schema(SchemaErrorKind::VersionMismatch {
@@ -275,24 +403,7 @@ pub fn deserialize_run_with_migrations(
         }));
     }
     let program_hash = take_u64_str(&mut obj, "program_hash")?;
-    let call_stack = take_u32_vec(&mut obj, "call_stack")?;
-    if call_stack.contains(&0) {
-        return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
-            field: "call_stack",
-        }));
-    }
-    let ended = match obj.remove("ended") {
-        None => false,
-        Some(JsonValue::Bool(b)) => b,
-        Some(other) => {
-            return Err(SaveError::Schema(SchemaErrorKind::WrongType {
-                field: "ended",
-                expected: "boolean",
-                found: other.type_name(),
-            }));
-        }
-    };
-
+    let ended = take_bool(&mut obj, "ended")?;
     let scene = take_u32(&mut obj, "scene")?;
     let anchor = take_u32(&mut obj, "anchor")?;
     let clock_minutes = take_u64_str(&mut obj, "clock_minutes")?;
@@ -305,39 +416,25 @@ pub fn deserialize_run_with_migrations(
     }
     let rng_state = take_rng_state(&mut obj)?;
 
-    let names_map = take_names_table(&mut obj)?;
-    let named_vars = take_named_vars(&mut obj, &names_map)?;
-    let stage = take_optional_stage(&mut obj)?;
+    // Parse v2 flat names table and build trial Interner so caller's Interner is never polluted.
+    let names = take_v2_names_table(&mut obj)?;
+    let mut trial = interner.clone();
+    let mut index_to_id = Vec::with_capacity(names.len());
+    for name in &names {
+        let id = trial
+            .try_intern(name)
+            .map_err(|source| SaveError::StateValidation { source })?;
+        index_to_id.push(id);
+    }
+
+    let call_stack = take_v2_call_stack(&mut obj, &index_to_id)?;
+    let remapped_vars = take_v2_vars(&mut obj, "vars", "vars.value", &index_to_id)?;
+    let clues = take_v2_clues(&mut obj, &index_to_id)?;
+    let stage = take_optional_v2_stage(&mut obj, "stage", &index_to_id)?;
 
     reject_unknown_fields(&obj)?;
 
-    // Pre-validate GameState invariants (especially RNG != all-zeros) before mutating `interner`.
-    let preflight_vars: Vec<(u32, Value)> = named_vars
-        .iter()
-        .enumerate()
-        .map(|(idx, (_, v))| ((idx + 1) as u32, v.clone()))
-        .collect();
-    let preflight_snap = GameStateSnapshot {
-        variables: preflight_vars,
-        clock_minutes,
-        rng_state,
-        scene,
-        anchor,
-        stage: stage.clone(),
-        clues: Vec::new(),
-    };
-    let _ = GameState::from_snapshot(&preflight_snap)
-        .map_err(|source| SaveError::StateValidation { source })?;
-
-    // Validation succeeded; now remap variable names through the caller's Interner.
-    let mut remapped_vars = Vec::with_capacity(named_vars.len());
-    for (name, value) in named_vars {
-        let id = interner
-            .try_intern(&name)
-            .map_err(|source| SaveError::StateValidation { source })?;
-        remapped_vars.push((id.raw(), value));
-    }
-
+    // Validate full GameState invariants before committing trial Interner.
     let final_snap = GameStateSnapshot {
         variables: remapped_vars,
         clock_minutes,
@@ -345,7 +442,7 @@ pub fn deserialize_run_with_migrations(
         scene,
         anchor,
         stage,
-        clues: Vec::new(),
+        clues,
     };
     let state = GameState::from_snapshot(&final_snap)
         .map_err(|source| SaveError::StateValidation { source })?;
@@ -353,9 +450,12 @@ pub fn deserialize_run_with_migrations(
     let story = StorySnapshot {
         program,
         program_hash,
-        call_stack: call_stack.into_iter().map(CallFrame::return_only).collect(),
+        call_stack,
         ended,
     };
+
+    // All validation passed; atomically commit trial Interner.
+    *interner = trial;
 
     Ok(ParsedSave {
         data: RunSaveData { state, story },
@@ -366,7 +466,8 @@ pub fn deserialize_run_with_migrations(
 
 /// Deserializes and validates a profile save using the standard production migration chain.
 ///
-/// Variable names are interned into `interner` only after full validation succeeds.
+/// Names are interned through a trial clone of `interner` and committed only after
+/// full validation succeeds, so a corrupt or rejected save never pollutes `interner`.
 pub fn deserialize_profile(
     bytes: &[u8],
     interner: &mut Interner,
@@ -427,36 +528,27 @@ pub fn deserialize_profile_with_migrations(
         }));
     }
 
-    let seen_anchors = take_seen_pairs(&mut obj, "seen")?;
+    let names = take_v2_names_table(&mut obj)?;
+    let mut trial = interner.clone();
+    let mut index_to_id = Vec::with_capacity(names.len());
+    for name in &names {
+        let id = trial
+            .try_intern(name)
+            .map_err(|source| SaveError::StateValidation { source })?;
+        index_to_id.push(id);
+    }
+
+    let seen_anchors = take_v2_seen_pairs(&mut obj, "seen", &index_to_id)?;
     let achievements = take_u32_vec(&mut obj, "achievements")?;
-    let names_map = take_names_table(&mut obj)?;
-    let named_vars = take_named_vars(&mut obj, &names_map)?;
+    if achievements.contains(&0) {
+        return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+            field: "achievements",
+        }));
+    }
+    let remapped_vars = take_v2_vars(&mut obj, "vars", "vars.value", &index_to_id)?;
     let completed_playthroughs = take_u32(&mut obj, "completed_playthroughs")?;
 
     reject_unknown_fields(&obj)?;
-
-    // Pre-validate PersistentProfile invariants before mutating `interner`.
-    let preflight_vars: Vec<(u32, Value)> = named_vars
-        .iter()
-        .enumerate()
-        .map(|(idx, (_, v))| ((idx + 1) as u32, v.clone()))
-        .collect();
-    let preflight_snap = PersistentProfileSnapshot {
-        seen_anchors: seen_anchors.clone(),
-        achievements: achievements.clone(),
-        variables: preflight_vars,
-        completed_playthroughs,
-    };
-    let _ = PersistentProfile::from_snapshot(&preflight_snap)
-        .map_err(|source| SaveError::StateValidation { source })?;
-
-    let mut remapped_vars = Vec::with_capacity(named_vars.len());
-    for (name, value) in named_vars {
-        let id = interner
-            .try_intern(&name)
-            .map_err(|source| SaveError::StateValidation { source })?;
-        remapped_vars.push((id.raw(), value));
-    }
 
     let final_snap = PersistentProfileSnapshot {
         seen_anchors,
@@ -466,6 +558,9 @@ pub fn deserialize_profile_with_migrations(
     };
     let profile = PersistentProfile::from_snapshot(&final_snap)
         .map_err(|source| SaveError::StateValidation { source })?;
+
+    // All validation passed; atomically commit trial Interner.
+    *interner = trial;
 
     Ok(ParsedSave {
         data: profile,
@@ -537,22 +632,94 @@ fn verify_envelope_matches_payload(
     Ok(())
 }
 
-fn collect_var_names<'a>(
+fn collect_raw_id_name<'a>(
+    raw: u32,
+    interner: &'a Interner,
+    field: &'static str,
+    out: &mut BTreeSet<&'a str>,
+) -> Result<()> {
+    let id =
+        Id::from_raw(raw).ok_or(SaveError::Schema(SchemaErrorKind::InvalidZeroId { field }))?;
+    let name = interner
+        .resolve(id)
+        .ok_or(SaveError::MissingVariableName { id })?;
+    out.insert(name);
+    Ok(())
+}
+
+fn collect_value_names<'a>(
+    value: &Value,
+    interner: &'a Interner,
+    field: &'static str,
+    out: &mut BTreeSet<&'a str>,
+) -> Result<()> {
+    if let Value::Id(id) = value {
+        if !id.is_valid() {
+            return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId { field }));
+        }
+        let name = interner
+            .resolve(*id)
+            .ok_or(SaveError::MissingVariableName { id: *id })?;
+        out.insert(name);
+    }
+    Ok(())
+}
+
+fn collect_vars_names<'a>(
     vars: &[(u32, Value)],
     interner: &'a Interner,
-) -> Result<Vec<(u32, &'a str)>> {
-    let mut names = Vec::with_capacity(vars.len());
-    for &(raw_id, _) in vars {
-        let id = Id::from_raw(raw_id).ok_or(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
-            field: "vars",
-        }))?;
-        let name = interner
-            .resolve(id)
-            .ok_or(SaveError::MissingVariableName { id })?;
-        names.push((raw_id, name));
+    key_field: &'static str,
+    value_field: &'static str,
+    out: &mut BTreeSet<&'a str>,
+) -> Result<()> {
+    let mut seen_keys = BTreeSet::new();
+    for (raw_id, value) in vars {
+        if !seen_keys.insert(*raw_id) {
+            return Err(SaveError::Schema(SchemaErrorKind::DuplicateVarId {
+                raw_id: *raw_id,
+            }));
+        }
+        collect_raw_id_name(*raw_id, interner, key_field, out)?;
+        collect_value_names(value, interner, value_field, out)?;
     }
-    names.sort_by_key(|(raw_id, _)| *raw_id);
-    Ok(names)
+    Ok(())
+}
+
+fn collect_stage_names<'a>(
+    stage: &StageStateSnapshot,
+    interner: &'a Interner,
+    field: &'static str,
+    out: &mut BTreeSet<&'a str>,
+) -> Result<()> {
+    if stage.background != 0 {
+        collect_raw_id_name(stage.background, interner, field, out)?;
+    }
+    for actor in &stage.actors {
+        collect_raw_id_name(actor.actor, interner, field, out)?;
+        collect_raw_id_name(actor.asset, interner, field, out)?;
+    }
+    for &(ch, cue) in &stage.audio {
+        collect_raw_id_name(ch, interner, field, out)?;
+        collect_raw_id_name(cue, interner, field, out)?;
+    }
+    Ok(())
+}
+
+fn index_and_sort_vars<'a>(
+    vars: &'a [(u32, Value)],
+    table: &NameTable<'_>,
+    interner: &Interner,
+    field: &'static str,
+) -> Result<Vec<(u32, &'a Value)>> {
+    let mut indexed = Vec::with_capacity(vars.len());
+    for (raw_id, value) in vars {
+        let id = Id::from_raw(*raw_id)
+            .ok_or(SaveError::Schema(SchemaErrorKind::InvalidZeroId { field }))?;
+        let idx = table.index_of(id, interner)?;
+        indexed.push((idx, value));
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    Ok(indexed)
 }
 
 fn write_u32_array(w: &mut JsonWriter, items: &[u32]) {
@@ -566,34 +733,36 @@ fn write_u32_array(w: &mut JsonWriter, items: &[u32]) {
     w.push_char(']');
 }
 
-fn write_names_array(w: &mut JsonWriter, names: &[(u32, &str)]) {
+fn write_names_array(w: &mut JsonWriter, names: &[&str]) {
     w.push_char('[');
-    for (i, &(raw_id, name)) in names.iter().enumerate() {
+    for (i, &name) in names.iter().enumerate() {
         if i > 0 {
             w.push_char(',');
         }
-        w.push_char('[');
-        w.write_u32(raw_id);
-        w.push_char(',');
         w.write_str(name);
-        w.push_char(']');
     }
     w.push_char(']');
 }
 
-fn write_vars_array(w: &mut JsonWriter, vars: &[(u32, Value)]) {
+fn write_indexed_vars_array(
+    w: &mut JsonWriter,
+    vars: &[(u32, &Value)],
+    table: &NameTable<'_>,
+    interner: &Interner,
+) -> Result<()> {
     w.push_char('[');
-    for (i, (raw_id, value)) in vars.iter().enumerate() {
+    for (i, &(name_idx, value)) in vars.iter().enumerate() {
         if i > 0 {
             w.push_char(',');
         }
         w.push_char('[');
-        w.write_u32(*raw_id);
+        w.write_u32(name_idx);
         w.push_char(',');
-        write_typed_value(w, value);
+        write_typed_value(w, value, table, interner)?;
         w.push_char(']');
     }
     w.push_char(']');
+    Ok(())
 }
 
 fn write_u32_pair_array(w: &mut JsonWriter, items: &[(u32, u32)]) {
@@ -611,7 +780,12 @@ fn write_u32_pair_array(w: &mut JsonWriter, items: &[(u32, u32)]) {
     w.push_char(']');
 }
 
-fn write_typed_value(w: &mut JsonWriter, value: &Value) {
+fn write_typed_value(
+    w: &mut JsonWriter,
+    value: &Value,
+    table: &NameTable<'_>,
+    interner: &Interner,
+) -> Result<()> {
     match value {
         Value::Null => {
             w.push_raw(r#"{"t":"null"}"#);
@@ -637,11 +811,121 @@ fn write_typed_value(w: &mut JsonWriter, value: &Value) {
             w.push_char('}');
         }
         Value::Id(id) => {
+            if !id.is_valid() {
+                return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                    field: "vars.value",
+                }));
+            }
+            let idx = table.index_of(*id, interner)?;
             w.push_raw(r#"{"t":"id","v":"#);
-            w.write_u32(id.raw());
+            w.write_u32(idx);
             w.push_char('}');
         }
     }
+    Ok(())
+}
+
+fn write_call_frame(
+    w: &mut JsonWriter,
+    frame: &CallFrame,
+    table: &NameTable<'_>,
+    interner: &Interner,
+) -> Result<()> {
+    let sorted_locals = index_and_sort_vars(&frame.locals, table, interner, "call_stack.locals")?;
+
+    w.push_char('{');
+    w.write_key("return_node", false);
+    match frame.return_node {
+        Some(node) => w.write_u32(node),
+        None => w.push_raw("null"),
+    }
+
+    w.write_key("locals", true);
+    write_indexed_vars_array(w, &sorted_locals, table, interner)?;
+
+    if let Some(saved_stage) = &frame.saved_stage {
+        w.write_key("saved_stage", true);
+        write_stage_snapshot(w, saved_stage, table, interner)?;
+    }
+    w.push_char('}');
+    Ok(())
+}
+
+fn write_stage_snapshot(
+    w: &mut JsonWriter,
+    stage: &StageStateSnapshot,
+    table: &NameTable<'_>,
+    interner: &Interner,
+) -> Result<()> {
+    let mut actors = Vec::with_capacity(stage.actors.len());
+    for a in &stage.actors {
+        let actor_id =
+            Id::from_raw(a.actor).ok_or(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                field: "stage",
+            }))?;
+        let asset_id =
+            Id::from_raw(a.asset).ok_or(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                field: "stage",
+            }))?;
+        actors.push((
+            table.index_of(actor_id, interner)?,
+            table.index_of(asset_id, interner)?,
+            a.layer,
+            a.x,
+            a.y,
+        ));
+    }
+    actors.sort_by_key(|(actor_idx, ..)| *actor_idx);
+
+    let mut audio = Vec::with_capacity(stage.audio.len());
+    for &(ch_raw, cue_raw) in &stage.audio {
+        let ch = Id::from_raw(ch_raw).ok_or(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+            field: "stage",
+        }))?;
+        let cue =
+            Id::from_raw(cue_raw).ok_or(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                field: "stage",
+            }))?;
+        audio.push((
+            table.index_of(ch, interner)?,
+            table.index_of(cue, interner)?,
+        ));
+    }
+    audio.sort_by_key(|(ch_idx, _)| *ch_idx);
+
+    w.push_char('{');
+    w.write_key("background", false);
+    if stage.background == 0 {
+        w.push_raw("null");
+    } else {
+        let bg_id = Id::from_raw(stage.background).expect("checked non-zero");
+        w.write_u32(table.index_of(bg_id, interner)?);
+    }
+
+    w.write_key("actors", true);
+    w.push_char('[');
+    for (i, &(actor_idx, asset_idx, layer, x, y)) in actors.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        w.push_char('[');
+        w.write_u32(actor_idx);
+        w.push_char(',');
+        w.write_u32(asset_idx);
+        w.push_char(',');
+        w.write_i64_str(i64::from(layer));
+        w.push_char(',');
+        w.write_i64_str(i64::from(x));
+        w.push_char(',');
+        w.write_i64_str(i64::from(y));
+        w.push_char(']');
+    }
+    w.push_char(']');
+
+    w.write_key("audio", true);
+    write_u32_pair_array(w, &audio);
+    w.push_char('}');
+    Ok(())
 }
 
 fn expect_object(value: JsonValue, field: &'static str) -> Result<BTreeMap<String, JsonValue>> {
@@ -667,6 +951,17 @@ fn reject_unknown_fields(obj: &BTreeMap<String, JsonValue>) -> Result<()> {
 fn take_field(obj: &mut BTreeMap<String, JsonValue>, field: &'static str) -> Result<JsonValue> {
     obj.remove(field)
         .ok_or(SaveError::Schema(SchemaErrorKind::MissingField { field }))
+}
+
+fn take_bool(obj: &mut BTreeMap<String, JsonValue>, field: &'static str) -> Result<bool> {
+    match take_field(obj, field)? {
+        JsonValue::Bool(b) => Ok(b),
+        other => Err(SaveError::Schema(SchemaErrorKind::WrongType {
+            field,
+            expected: "boolean",
+            found: other.type_name(),
+        })),
+    }
 }
 
 fn take_u32(obj: &mut BTreeMap<String, JsonValue>, field: &'static str) -> Result<u32> {
@@ -755,11 +1050,12 @@ fn parse_strict_i64_decimal(s: &str, field: &'static str) -> Result<i64> {
 }
 
 fn take_u32_vec(obj: &mut BTreeMap<String, JsonValue>, field: &'static str) -> Result<Vec<u32>> {
-    let JsonValue::Array(items) = take_field(obj, field)? else {
+    let val = take_field(obj, field)?;
+    let JsonValue::Array(items) = val else {
         return Err(SaveError::Schema(SchemaErrorKind::WrongType {
             field,
             expected: "array",
-            found: "non-array",
+            found: val.type_name(),
         }));
     };
     let mut out = Vec::with_capacity(items.len());
@@ -792,50 +1088,7 @@ fn take_rng_state(obj: &mut BTreeMap<String, JsonValue>) -> Result<[u64; 4]> {
     ])
 }
 
-fn take_seen_pairs(
-    obj: &mut BTreeMap<String, JsonValue>,
-    field: &'static str,
-) -> Result<Vec<(u32, u32)>> {
-    let val = take_field(obj, field)?;
-    let JsonValue::Array(items) = val else {
-        return Err(SaveError::Schema(SchemaErrorKind::WrongType {
-            field,
-            expected: "array",
-            found: val.type_name(),
-        }));
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            JsonValue::Array(pair) => {
-                if pair.len() != 2 {
-                    return Err(SaveError::Schema(SchemaErrorKind::InvalidValue {
-                        field,
-                        reason: "seen anchor entry must be a [program, anchor] pair",
-                    }));
-                }
-                let prog = parse_u32_value(&pair[0], field)?;
-                let anchor = parse_u32_value(&pair[1], field)?;
-                out.push((prog, anchor));
-            }
-            // Legacy v1 flat anchor list compatibility: default program scope to 1.
-            JsonValue::Int(_) => {
-                let anchor = parse_u32_value(&item, field)?;
-                out.push((1, anchor));
-            }
-            other => {
-                return Err(SaveError::Schema(SchemaErrorKind::WrongType {
-                    field,
-                    expected: "[program, anchor] pair or u32",
-                    found: other.type_name(),
-                }));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn take_names_table(obj: &mut BTreeMap<String, JsonValue>) -> Result<BTreeMap<u32, String>> {
+fn take_v2_names_table(obj: &mut BTreeMap<String, JsonValue>) -> Result<Vec<String>> {
     let val = take_field(obj, "names")?;
     let JsonValue::Array(entries) = val else {
         return Err(SaveError::Schema(SchemaErrorKind::WrongType {
@@ -845,112 +1098,100 @@ fn take_names_table(obj: &mut BTreeMap<String, JsonValue>) -> Result<BTreeMap<u3
         }));
     };
 
-    let mut id_to_name = BTreeMap::new();
-    let mut seen_names = BTreeSet::new();
-
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
-        let JsonValue::Array(pair) = entry else {
-            return Err(SaveError::Schema(SchemaErrorKind::WrongType {
-                field: "names",
-                expected: "[u32, string] pair",
-                found: entry.type_name(),
-            }));
-        };
-        if pair.len() != 2 {
-            return Err(SaveError::Schema(SchemaErrorKind::InvalidValue {
-                field: "names",
-                reason: "each names entry must be a 2-element [raw_id, name] array",
-            }));
-        }
-        let mut iter = pair.into_iter();
-        let id_val = iter.next().expect("checked len 2");
-        let name_val = iter.next().expect("checked len 2");
-
-        let raw_id = parse_u32_value(&id_val, "names")?;
-        if raw_id == 0 {
-            return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
-                field: "names",
-            }));
-        }
-        let JsonValue::Str(name) = name_val else {
+        let JsonValue::Str(name) = entry else {
             return Err(SaveError::Schema(SchemaErrorKind::WrongType {
                 field: "names",
                 expected: "string",
-                found: name_val.type_name(),
+                found: entry.type_name(),
             }));
         };
-
-        if !seen_names.insert(name.clone()) {
+        if !seen.insert(name.clone()) {
             return Err(SaveError::Schema(SchemaErrorKind::DuplicateName { name }));
         }
-        if id_to_name.insert(raw_id, name).is_some() {
-            return Err(SaveError::Schema(SchemaErrorKind::DuplicateNameId {
-                raw_id,
-            }));
-        }
+        out.push(name);
     }
-
-    Ok(id_to_name)
+    Ok(out)
 }
 
-fn take_named_vars(
+fn resolve_name_index(index: u32, index_to_id: &[Id], field: &'static str) -> Result<Id> {
+    index_to_id
+        .get(index as usize)
+        .copied()
+        .ok_or(SaveError::Schema(SchemaErrorKind::InvalidNameIndex {
+            field,
+            index,
+            table_len: index_to_id.len(),
+        }))
+}
+
+fn take_v2_vars(
     obj: &mut BTreeMap<String, JsonValue>,
-    names_map: &BTreeMap<u32, String>,
-) -> Result<Vec<(String, Value)>> {
-    let val = take_field(obj, "vars")?;
+    field: &'static str,
+    value_field: &'static str,
+    index_to_id: &[Id],
+) -> Result<Vec<(u32, Value)>> {
+    let val = take_field(obj, field)?;
+    decode_v2_vars_array(val, field, value_field, index_to_id)
+}
+
+fn decode_v2_vars_array(
+    val: JsonValue,
+    field: &'static str,
+    value_field: &'static str,
+    index_to_id: &[Id],
+) -> Result<Vec<(u32, Value)>> {
     let JsonValue::Array(entries) = val else {
         return Err(SaveError::Schema(SchemaErrorKind::WrongType {
-            field: "vars",
+            field,
             expected: "array",
             found: val.type_name(),
         }));
     };
 
-    let mut seen_ids = BTreeSet::new();
+    let mut seen_indices = BTreeSet::new();
     let mut out = Vec::with_capacity(entries.len());
 
     for entry in entries {
         let JsonValue::Array(pair) = entry else {
             return Err(SaveError::Schema(SchemaErrorKind::WrongType {
-                field: "vars",
+                field,
                 expected: "[u32, typed_value] pair",
                 found: entry.type_name(),
             }));
         };
         if pair.len() != 2 {
             return Err(SaveError::Schema(SchemaErrorKind::InvalidValue {
-                field: "vars",
-                reason: "each vars entry must be a 2-element [raw_id, value] array",
+                field,
+                reason: "each variable entry must be a 2-element [name_index, value] array",
             }));
         }
         let mut iter = pair.into_iter();
-        let id_val = iter.next().expect("checked len 2");
+        let idx_val = iter.next().expect("checked len 2");
         let value_json = iter.next().expect("checked len 2");
 
-        let raw_id = parse_u32_value(&id_val, "vars")?;
-        if raw_id == 0 {
-            return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
-                field: "vars",
-            }));
-        }
-        if !seen_ids.insert(raw_id) {
+        let name_idx = parse_u32_value(&idx_val, field)?;
+        if !seen_indices.insert(name_idx) {
             return Err(SaveError::Schema(SchemaErrorKind::DuplicateVarId {
-                raw_id,
+                raw_id: name_idx,
             }));
         }
-        let name = names_map.get(&raw_id).ok_or(SaveError::Schema(
-            SchemaErrorKind::MissingNameForVar { raw_id },
-        ))?;
-
-        let value = decode_typed_value(value_json)?;
-        out.push((name.clone(), value));
+        let id = resolve_name_index(name_idx, index_to_id, field)?;
+        let value = decode_v2_typed_value(value_json, value_field, index_to_id)?;
+        out.push((id.raw(), value));
     }
 
     Ok(out)
 }
 
-fn decode_typed_value(json: JsonValue) -> Result<Value> {
-    let mut obj = expect_object(json, "vars.value")?;
+fn decode_v2_typed_value(
+    json: JsonValue,
+    field: &'static str,
+    index_to_id: &[Id],
+) -> Result<Value> {
+    let mut obj = expect_object(json, field)?;
     let tag = take_string(&mut obj, "t")?;
     let value = match tag.as_str() {
         "null" => Value::Null,
@@ -1002,13 +1243,8 @@ fn decode_typed_value(json: JsonValue) -> Result<Value> {
         },
         "id" => {
             let v = take_field(&mut obj, "v")?;
-            let raw = parse_u32_value(&v, "vars.value.v")?;
-            let id = vn_core::Id::from_raw(raw).ok_or(SaveError::Schema(
-                SchemaErrorKind::InvalidValue {
-                    field: "vars.value.v",
-                    reason: "id value cannot be 0 (Id::INVALID)",
-                },
-            ))?;
+            let idx = parse_u32_value(&v, "vars.value.v")?;
+            let id = resolve_name_index(idx, index_to_id, "vars.value.v")?;
             Value::Id(id)
         }
         _ => {
@@ -1023,59 +1259,152 @@ fn decode_typed_value(json: JsonValue) -> Result<Value> {
     Ok(value)
 }
 
-fn write_stage_snapshot(w: &mut JsonWriter, stage: &StageStateSnapshot) {
-    w.push_char('{');
-    w.write_key("background", false);
-    w.write_u32(stage.background);
-    w.write_key("actors", true);
-    w.push_char('[');
-    for (i, a) in stage.actors.iter().enumerate() {
-        if i > 0 {
-            w.push_char(',');
-        }
-        w.push_char('[');
-        w.write_u32(a.actor);
-        w.push_char(',');
-        w.write_u32(a.asset);
-        w.push_char(',');
-        w.write_i64_str(i64::from(a.layer));
-        w.push_char(',');
-        w.write_i64_str(i64::from(a.x));
-        w.push_char(',');
-        w.write_i64_str(i64::from(a.y));
-        w.push_char(']');
+fn take_v2_call_stack(
+    obj: &mut BTreeMap<String, JsonValue>,
+    index_to_id: &[Id],
+) -> Result<Vec<CallFrame>> {
+    let val = take_field(obj, "call_stack")?;
+    let JsonValue::Array(items) = val else {
+        return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+            field: "call_stack",
+            expected: "array",
+            found: val.type_name(),
+        }));
+    };
+
+    let mut frames = Vec::with_capacity(items.len());
+    for item in items {
+        let mut frame_obj = expect_object(item, "call_stack")?;
+        let return_node = match take_field(&mut frame_obj, "return_node")? {
+            JsonValue::Null => None,
+            other => {
+                let raw = parse_u32_value(&other, "call_stack")?;
+                if raw == 0 {
+                    return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                        field: "call_stack",
+                    }));
+                }
+                Some(raw)
+            }
+        };
+
+        let mut locals = take_v2_vars(
+            &mut frame_obj,
+            "locals",
+            "call_stack.locals.value",
+            index_to_id,
+        )?;
+        // Normalize local order ascending by remapped Id to match StoryMachine::to_snapshot.
+        locals.sort_by_key(|(raw_id, _)| *raw_id);
+
+        let saved_stage = match frame_obj.remove("saved_stage") {
+            None | Some(JsonValue::Null) => None,
+            Some(stage_val) => {
+                let stage_snap =
+                    decode_v2_stage_object(stage_val, "call_stack.saved_stage", index_to_id)?;
+                // Validate stage invariants before committing trial Interner.
+                let _ = stage_snap
+                    .to_stage()
+                    .map_err(|source| SaveError::StateValidation { source })?;
+                Some(stage_snap)
+            }
+        };
+
+        reject_unknown_fields(&frame_obj)?;
+        frames.push(CallFrame::new(return_node, locals, saved_stage));
     }
-    w.push_char(']');
-    w.write_key("audio", true);
-    write_u32_pair_array(w, &stage.audio);
-    w.push_char('}');
+
+    Ok(frames)
 }
 
-fn take_optional_stage(obj: &mut BTreeMap<String, JsonValue>) -> Result<StageStateSnapshot> {
-    let Some(val) = obj.remove("stage") else {
+fn take_v2_clues(obj: &mut BTreeMap<String, JsonValue>, index_to_id: &[Id]) -> Result<Vec<u32>> {
+    let val = take_field(obj, "clues")?;
+    let JsonValue::Array(items) = val else {
+        return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+            field: "clues",
+            expected: "array",
+            found: val.type_name(),
+        }));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        let idx = parse_u32_value(item, "clues")?;
+        let id = resolve_name_index(idx, index_to_id, "clues")?;
+        out.push(id.raw());
+    }
+    Ok(out)
+}
+
+fn take_v2_seen_pairs(
+    obj: &mut BTreeMap<String, JsonValue>,
+    field: &'static str,
+    index_to_id: &[Id],
+) -> Result<Vec<(u32, u32)>> {
+    let val = take_field(obj, field)?;
+    let JsonValue::Array(items) = val else {
+        return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+            field,
+            expected: "array",
+            found: val.type_name(),
+        }));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let JsonValue::Array(pair) = item else {
+            return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+                field,
+                expected: "[program_idx, anchor_idx] pair",
+                found: item.type_name(),
+            }));
+        };
+        if pair.len() != 2 {
+            return Err(SaveError::Schema(SchemaErrorKind::InvalidValue {
+                field,
+                reason: "seen anchor entry must be a [program_idx, anchor_idx] pair",
+            }));
+        }
+        let prog_idx = parse_u32_value(&pair[0], field)?;
+        let anchor_idx = parse_u32_value(&pair[1], field)?;
+        let prog_id = resolve_name_index(prog_idx, index_to_id, field)?;
+        let anchor_id = resolve_name_index(anchor_idx, index_to_id, field)?;
+        out.push((prog_id.raw(), anchor_id.raw()));
+    }
+    Ok(out)
+}
+
+fn take_optional_v2_stage(
+    obj: &mut BTreeMap<String, JsonValue>,
+    field: &'static str,
+    index_to_id: &[Id],
+) -> Result<StageStateSnapshot> {
+    let Some(val) = obj.remove(field) else {
         return Ok(StageStateSnapshot::default());
     };
-    let mut map = match val {
-        JsonValue::Object(m) => m,
+    decode_v2_stage_object(val, field, index_to_id)
+}
+
+fn decode_v2_stage_object(
+    val: JsonValue,
+    field: &'static str,
+    index_to_id: &[Id],
+) -> Result<StageStateSnapshot> {
+    let mut map = expect_object(val, field)?;
+
+    let background = match take_field(&mut map, "background")? {
+        JsonValue::Null => 0,
         other => {
-            return Err(SaveError::Schema(SchemaErrorKind::WrongType {
-                field: "stage",
-                expected: "object",
-                found: other.type_name(),
-            }));
+            let idx = parse_u32_value(&other, "background")?;
+            resolve_name_index(idx, index_to_id, "background")?.raw()
         }
     };
-    let background = take_u32(&mut map, "background")?;
+
     let actors_val = take_field(&mut map, "actors")?;
-    let actors_arr = match actors_val {
-        JsonValue::Array(arr) => arr,
-        other => {
-            return Err(SaveError::Schema(SchemaErrorKind::WrongType {
-                field: "actors",
-                expected: "array",
-                found: other.type_name(),
-            }));
-        }
+    let JsonValue::Array(actors_arr) = actors_val else {
+        return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+            field: "actors",
+            expected: "array",
+            found: actors_val.type_name(),
+        }));
     };
     let mut actors = Vec::with_capacity(actors_arr.len());
     for entry in actors_arr {
@@ -1091,9 +1420,12 @@ fn take_optional_stage(obj: &mut BTreeMap<String, JsonValue>) -> Result<StageSta
         };
         let parse_i32 = |v: &JsonValue| -> Result<i32> {
             match v {
-                JsonValue::Str(s) => s.parse::<i32>().map_err(|_| {
-                    SaveError::Schema(SchemaErrorKind::IntegerOverflow { field: "actors" })
-                }),
+                JsonValue::Str(s) => {
+                    let n = parse_strict_i64_decimal(s, "actors")?;
+                    i32::try_from(n).map_err(|_| {
+                        SaveError::Schema(SchemaErrorKind::IntegerOverflow { field: "actors" })
+                    })
+                }
                 other => Err(SaveError::Schema(SchemaErrorKind::WrongType {
                     field: "actors",
                     expected: "i32 string",
@@ -1101,15 +1433,49 @@ fn take_optional_stage(obj: &mut BTreeMap<String, JsonValue>) -> Result<StageSta
                 })),
             }
         };
+        let actor_idx = parse_u32_value(&items[0], "actors")?;
+        let asset_idx = parse_u32_value(&items[1], "actors")?;
+        let actor_id = resolve_name_index(actor_idx, index_to_id, "actors")?;
+        let asset_id = resolve_name_index(asset_idx, index_to_id, "actors")?;
         actors.push(StageActorSnapshot {
-            actor: parse_u32_value(&items[0], "actors")?,
-            asset: parse_u32_value(&items[1], "actors")?,
+            actor: actor_id.raw(),
+            asset: asset_id.raw(),
             layer: parse_i32(&items[2])?,
             x: parse_i32(&items[3])?,
             y: parse_i32(&items[4])?,
         });
     }
-    let audio = take_seen_pairs(&mut map, "audio")?;
+
+    let audio_val = take_field(&mut map, "audio")?;
+    let JsonValue::Array(audio_arr) = audio_val else {
+        return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+            field: "audio",
+            expected: "array",
+            found: audio_val.type_name(),
+        }));
+    };
+    let mut audio = Vec::with_capacity(audio_arr.len());
+    for entry in audio_arr {
+        let JsonValue::Array(pair) = entry else {
+            return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+                field: "audio",
+                expected: "[channel_idx, cue_idx] pair",
+                found: entry.type_name(),
+            }));
+        };
+        if pair.len() != 2 {
+            return Err(SaveError::Schema(SchemaErrorKind::InvalidValue {
+                field: "audio",
+                reason: "audio entry must be a [channel_idx, cue_idx] pair",
+            }));
+        }
+        let ch_idx = parse_u32_value(&pair[0], "audio")?;
+        let cue_idx = parse_u32_value(&pair[1], "audio")?;
+        let ch_id = resolve_name_index(ch_idx, index_to_id, "audio")?;
+        let cue_id = resolve_name_index(cue_idx, index_to_id, "audio")?;
+        audio.push((ch_id.raw(), cue_id.raw()));
+    }
+
     reject_unknown_fields(&map)?;
     Ok(StageStateSnapshot {
         background,

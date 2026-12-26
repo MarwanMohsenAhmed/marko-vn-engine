@@ -1,9 +1,16 @@
-//! Atomic, crash-safe directory save store with backup and monotonic generations.
+//! Atomic, crash-safe directory save store with backup, monotonic generations,
+//! lightweight metadata listing/deletion, and cross-instance lock serialization.
 //!
 //! # On-Disk Layout
 //! - Run slot `n`: `slot-<n>.sav` (primary) and `slot-<n>.sav.bak` (backup)
 //! - Profile: `profile.sav` (primary) and `profile.sav.bak` (backup)
 //! - Temporary write files (same directory): `.<filename>.tmp.<pid>.<seq>`
+//!
+//! # Cross-Instance Lock Registry
+//! Every [`SaveStore`] opened against the same canonical directory shares a single
+//! in-process `Arc<Mutex<()>>` via a process-wide weak lock registry, so independent
+//! `SaveStore::open(dir)` instances serialize concurrent saves, loads, listings, and
+//! deletions cleanly without leaking memory once stores are dropped.
 //!
 //! # Platform Durability Semantics
 //! - **Unix / Android (`#[cfg(unix)]`)**: Each write calls `File::sync_all` on
@@ -18,11 +25,12 @@
 //!   renames, but power-loss durability of the directory entry update is not
 //!   synchronously forced by this crate on Windows.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use vn_core::Interner;
 use vn_state::{GameState, PersistentProfile};
@@ -32,11 +40,32 @@ use crate::codec::{
     deserialize_profile_with_migrations, deserialize_run_with_migrations, serialize_profile,
     serialize_run, ParsedSave, RunSaveData,
 };
-use crate::envelope::{parse_envelope_header, SaveKind, CURRENT_FORMAT_VERSION, MAX_SAVE_BYTES};
+use crate::envelope::{
+    parse_envelope, parse_envelope_header, SaveKind, CURRENT_FORMAT_VERSION, MAX_SAVE_BYTES,
+};
 use crate::error::{Result, SaveError, SlotTarget};
 use crate::migrate::MigrationChain;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+type LockRegistry = Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>;
+
+static STORE_LOCK_REGISTRY: OnceLock<LockRegistry> = OnceLock::new();
+
+fn acquire_directory_lock(root: &Path) -> Arc<Mutex<()>> {
+    let key = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let registry = STORE_LOCK_REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut map = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 /// Indicates whether a loaded save came from the primary file or the backup file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,12 +93,27 @@ pub struct LoadOutcome<T> {
     pub source_version: u32,
 }
 
-/// Directory-backed atomic save store for run slots and the persistent profile.
+/// Lightweight metadata for a run save slot discovered without full payload deserialization.
 ///
-/// # Profile Scope Limitation
-/// `PersistentProfile` currently stores `seen_anchors` as a flat ID set without
-/// a program dimension, so a single `SaveStore` assumes one profile per game
-/// pack until `vn-state` grows program-scoped seen sets.
+/// Extracted solely from the save envelope header and FNV-1a 64-bit payload checksum
+/// (no JSON parsing, no `Interner` remapping, and no `GameState` reconstruction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SaveMeta {
+    /// Run slot number (`slot-<slot>.sav`).
+    pub slot: u32,
+    /// Format version recorded in the winning file's envelope header.
+    pub version: u32,
+    /// Monotonic generation recorded in the winning file's envelope header.
+    pub generation: u64,
+    /// Which file (`Primary` or `Backup`) supplied this metadata.
+    pub source: LoadSource,
+    /// `true` when the primary file was missing, corrupt, or older than the backup.
+    pub fell_back: bool,
+    /// File size in bytes of the winning file.
+    pub size_bytes: u64,
+}
+
+/// Directory-backed atomic save store for run slots and the persistent profile.
 #[derive(Debug, Clone)]
 pub struct SaveStore {
     root: PathBuf,
@@ -102,10 +146,11 @@ impl SaveStore {
                 ),
             });
         }
+        let lock = acquire_directory_lock(&root);
         Ok(Self {
             root,
             migrations,
-            lock: Arc::new(Mutex::new(())),
+            lock,
         })
     }
 
@@ -144,6 +189,78 @@ impl SaveStore {
     pub fn has_profile(&self) -> bool {
         let _guard = self.lock_store();
         self.profile_path().exists() || self.profile_backup_path().exists()
+    }
+
+    /// Lists lightweight [`SaveMeta`] for all valid run slots in ascending slot order
+    /// without performing full JSON deserialization.
+    ///
+    /// For each discovered slot, both primary (`slot-<n>.sav`) and backup
+    /// (`slot-<n>.sav.bak`) are checked by envelope header + FNV-1a checksum + supported
+    /// version. If a primary file is missing, corrupt, or older than its valid backup,
+    /// the backup is reported with `source: LoadSource::Backup` and `fell_back: true`.
+    /// Slots where neither primary nor backup has a valid envelope are skipped so a
+    /// single corrupt slot cannot break directory listing.
+    pub fn list_slots(&self) -> Result<Vec<SaveMeta>> {
+        let _guard = self.lock_store();
+        let mut discovered = BTreeSet::new();
+        let entries = fs::read_dir(&self.root).map_err(|source| SaveError::Io {
+            path: self.root.clone(),
+            operation: "read_dir",
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| SaveError::Io {
+                path: self.root.clone(),
+                operation: "read_dir_entry",
+                source,
+            })?;
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(slot) = parse_slot_filename(name) {
+                    discovered.insert(slot);
+                }
+            }
+        }
+
+        let mut metas = Vec::with_capacity(discovered.len());
+        for slot in discovered {
+            if let Ok(meta) = self.inspect_slot_meta_unlocked(slot) {
+                metas.push(meta);
+            }
+        }
+        Ok(metas)
+    }
+
+    /// Inspects lightweight [`SaveMeta`] for a single run `slot` without performing
+    /// full JSON deserialization.
+    ///
+    /// Returns [`SaveError::NotFound`] if neither primary nor backup exists,
+    /// [`SaveError::BothSlotsCorrupt`] if both exist and fail envelope validation,
+    /// or the single file's error if only one exists and fails envelope validation.
+    pub fn slot_meta(&self, slot: u32) -> Result<SaveMeta> {
+        let _guard = self.lock_store();
+        self.inspect_slot_meta_unlocked(slot)
+    }
+
+    /// Deletes both primary and backup files for run `slot` without deserializing them.
+    ///
+    /// Returns `Ok(true)` if at least one file existed and was removed, or `Ok(false)`
+    /// if the slot was already absent.
+    pub fn delete_slot(&self, slot: u32) -> Result<bool> {
+        let _guard = self.lock_store();
+        let primary = self.slot_path(slot);
+        let backup = self.slot_backup_path(slot);
+        self.delete_pair_unlocked(&primary, &backup)
+    }
+
+    /// Deletes both primary and backup profile files without deserializing them.
+    ///
+    /// Returns `Ok(true)` if at least one file existed and was removed, or `Ok(false)`
+    /// if no profile files existed.
+    pub fn delete_profile(&self) -> Result<bool> {
+        let _guard = self.lock_store();
+        let primary = self.profile_path();
+        let backup = self.profile_backup_path();
+        self.delete_pair_unlocked(&primary, &backup)
     }
 
     /// Computes the next monotonic generation (`max(valid existing) + 1`, or `1` if none)
@@ -229,10 +346,10 @@ impl SaveStore {
     /// Loads run `slot`, validating both primary and backup when present and selecting
     /// the newest valid generation.
     ///
-    /// Variable names are interned into `interner` only after the winning file has
-    /// passed full validation. Restoring a [`vn_story::StoryMachine`] and verifying
-    /// `StorySnapshot` against the active [`vn_story::Program`] remains `vn-story`'s
-    /// responsibility.
+    /// Names are interned through a trial `Interner` and committed to `interner` only
+    /// after the winning file passes full validation. Restoring a [`vn_story::StoryMachine`]
+    /// and verifying `StorySnapshot` against the active [`vn_story::Program`] remains
+    /// `vn-story`'s responsibility.
     pub fn load_run(&self, slot: u32, interner: &mut Interner) -> Result<LoadOutcome<RunSaveData>> {
         let primary_path = self.slot_path(slot);
         let backup_path = self.slot_backup_path(slot);
@@ -263,6 +380,112 @@ impl SaveStore {
         self.lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn inspect_slot_meta_unlocked(&self, slot: u32) -> Result<SaveMeta> {
+        let primary = probe_meta(&self.slot_path(slot), SaveKind::Run, &self.migrations);
+        let backup = probe_meta(
+            &self.slot_backup_path(slot),
+            SaveKind::Run,
+            &self.migrations,
+        );
+        let target = SlotTarget::Run(slot);
+
+        match (primary, backup) {
+            (MetaProbe::Missing, MetaProbe::Missing) => Err(SaveError::NotFound { target }),
+            (
+                MetaProbe::Valid {
+                    version,
+                    generation,
+                    size_bytes,
+                },
+                MetaProbe::Missing | MetaProbe::Corrupt(_),
+            ) => Ok(SaveMeta {
+                slot,
+                version,
+                generation,
+                source: LoadSource::Primary,
+                fell_back: false,
+                size_bytes,
+            }),
+            (
+                MetaProbe::Missing | MetaProbe::Corrupt(_),
+                MetaProbe::Valid {
+                    version,
+                    generation,
+                    size_bytes,
+                },
+            ) => Ok(SaveMeta {
+                slot,
+                version,
+                generation,
+                source: LoadSource::Backup,
+                fell_back: true,
+                size_bytes,
+            }),
+            (
+                MetaProbe::Valid {
+                    version: p_ver,
+                    generation: p_gen,
+                    size_bytes: p_size,
+                },
+                MetaProbe::Valid {
+                    version: b_ver,
+                    generation: b_gen,
+                    size_bytes: b_size,
+                },
+            ) => {
+                if p_gen >= b_gen {
+                    Ok(SaveMeta {
+                        slot,
+                        version: p_ver,
+                        generation: p_gen,
+                        source: LoadSource::Primary,
+                        fell_back: false,
+                        size_bytes: p_size,
+                    })
+                } else {
+                    Ok(SaveMeta {
+                        slot,
+                        version: b_ver,
+                        generation: b_gen,
+                        source: LoadSource::Backup,
+                        fell_back: true,
+                        size_bytes: b_size,
+                    })
+                }
+            }
+            (MetaProbe::Corrupt(err), MetaProbe::Missing)
+            | (MetaProbe::Missing, MetaProbe::Corrupt(err)) => Err(err),
+            (MetaProbe::Corrupt(primary_err), MetaProbe::Corrupt(backup_err)) => {
+                Err(SaveError::BothSlotsCorrupt {
+                    target,
+                    primary: Box::new(primary_err),
+                    backup: Box::new(backup_err),
+                })
+            }
+        }
+    }
+
+    fn delete_pair_unlocked(&self, primary: &Path, backup: &Path) -> Result<bool> {
+        let mut removed = false;
+        for path in [primary, backup] {
+            match fs::remove_file(path) {
+                Ok(()) => removed = true,
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(SaveError::Io {
+                        path: path.to_path_buf(),
+                        operation: "remove_file",
+                        source,
+                    });
+                }
+            }
+        }
+        if removed {
+            sync_directory(&self.root)?;
+        }
+        Ok(removed)
     }
 
     fn atomic_save(
@@ -502,6 +725,61 @@ impl SaveStore {
                 })
             }
         }
+    }
+}
+
+/// Parses a canonical slot filename (`slot-<n>.sav` or `slot-<n>.sav.bak`) into its slot number.
+fn parse_slot_filename(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("slot-")?;
+    let digits = rest
+        .strip_suffix(".sav.bak")
+        .or_else(|| rest.strip_suffix(".sav"))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+enum MetaProbe {
+    Missing,
+    Valid {
+        version: u32,
+        generation: u64,
+        size_bytes: u64,
+    },
+    Corrupt(SaveError),
+}
+
+fn probe_meta(path: &Path, expected_kind: SaveKind, migrations: &MigrationChain) -> MetaProbe {
+    let bytes = match read_file_bounded(path) {
+        Ok(None) => return MetaProbe::Missing,
+        Ok(Some(b)) => b,
+        Err(err) => return MetaProbe::Corrupt(err),
+    };
+    let size_bytes = bytes.len() as u64;
+    let (header, _payload) = match parse_envelope(&bytes) {
+        Ok(parsed) => parsed,
+        Err(err) => return MetaProbe::Corrupt(err),
+    };
+    if header.kind != expected_kind {
+        return MetaProbe::Corrupt(SaveError::UnexpectedKind {
+            expected: expected_kind.as_str(),
+            found: header.kind.as_str(),
+        });
+    }
+    if !migrations.can_migrate(expected_kind, header.version) {
+        return MetaProbe::Corrupt(SaveError::UnsupportedVersion {
+            version: header.version,
+            current: CURRENT_FORMAT_VERSION,
+        });
+    }
+    MetaProbe::Valid {
+        version: header.version,
+        generation: header.generation,
+        size_bytes,
     }
 }
 
