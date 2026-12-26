@@ -14,6 +14,89 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+/// Sanitize a non-negative `f32` value (non-finite or negative becomes `0.0`).
+#[inline]
+fn sanitize_non_neg(v: f32) -> f32 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Clamp a normalized `0.0..=1.0` value; `NaN` clamps to `0.0`, `+/-Inf` to `0.0`/`1.0`.
+#[inline]
+fn clamp_unit(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
+/// Clamp a slider `value` into `min..=max`.
+///
+/// `NaN` clamps to `min` (or `0.0` if `min` is non-finite).
+/// `-Inf` clamps to `min`, `+Inf` clamps to `max`.
+/// If `min` or `max` is non-finite or `max <= min`, returns a finite fallback
+/// (`min` when finite, otherwise `0.0`).
+pub fn slider_clamp(value: f32, min: f32, max: f32) -> f32 {
+    if !min.is_finite() {
+        return 0.0;
+    }
+    if !max.is_finite() || max <= min {
+        return min;
+    }
+    if value.is_nan() {
+        min
+    } else {
+        value.clamp(min, max)
+    }
+}
+
+/// Normalized `0.0..=1.0` ratio for a slider `value` within `min..=max`.
+///
+/// `NaN` and degenerate ranges (`max <= min` or non-finite bounds) return `0.0`.
+pub fn slider_ratio(value: f32, min: f32, max: f32) -> f32 {
+    if !min.is_finite() || !max.is_finite() || max <= min || value.is_nan() {
+        return 0.0;
+    }
+    let clamped = value.clamp(min, max);
+    let span = f64::from(max) - f64::from(min);
+    if !span.is_finite() || span <= 0.0 {
+        return 0.0;
+    }
+    let ratio = ((f64::from(clamped) - f64::from(min)) / span).clamp(0.0, 1.0);
+    ratio as f32
+}
+
+/// Convert a horizontal pointer coordinate `px` inside a slider `rect` to a clamped
+/// value in `min..=max`, honoring `direction` (left-to-right in LTR, right-to-left in RTL).
+pub fn slider_value_from_x(rect: Rect, px: f32, min: f32, max: f32, direction: Direction) -> f32 {
+    if !min.is_finite() {
+        return 0.0;
+    }
+    if !max.is_finite() || max <= min || !px.is_finite() || !rect.w.is_finite() || rect.w <= 0.0 {
+        return min;
+    }
+    let raw = ((f64::from(px) - f64::from(rect.x)) / f64::from(rect.w)).clamp(0.0, 1.0);
+    let t = match direction {
+        Direction::Ltr => raw,
+        Direction::Rtl => 1.0 - raw,
+    };
+    let val = f64::from(min) + (f64::from(max) - f64::from(min)) * t;
+    (val as f32).clamp(min, max)
+}
+
+/// Return the prefix of `text` containing at most `max_chars` Unicode scalar values,
+/// never splitting a multi-byte UTF-8 sequence.
+pub fn slice_reveal_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
 /// Layout/text direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
@@ -51,6 +134,65 @@ impl Color {
     }
     /// Transparent black.
     pub const TRANSPARENT: Self = Self::rgba(0, 0, 0, 0);
+}
+
+/// Screen safe-area insets in logical pixels (e.g. mobile notches, display cutouts,
+/// navigation bars, or TV overscan).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SafeAreaInsets {
+    /// Inset from the top edge.
+    pub top: f32,
+    /// Inset from the right edge.
+    pub right: f32,
+    /// Inset from the bottom edge.
+    pub bottom: f32,
+    /// Inset from the left edge.
+    pub left: f32,
+}
+
+impl SafeAreaInsets {
+    /// Zero insets on all sides.
+    pub const ZERO: Self = Self {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    };
+
+    /// Construct safe-area insets (non-finite or negative values clamp to `0.0`).
+    pub fn new(top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        Self {
+            top: sanitize_non_neg(top),
+            right: sanitize_non_neg(right),
+            bottom: sanitize_non_neg(bottom),
+            left: sanitize_non_neg(left),
+        }
+    }
+
+    /// Uniform inset on all four sides (non-finite or negative values clamp to `0.0`).
+    pub fn uniform(inset: f32) -> Self {
+        let v = sanitize_non_neg(inset);
+        Self {
+            top: v,
+            right: v,
+            bottom: v,
+            left: v,
+        }
+    }
+
+    /// Apply these insets to `rect`, shrinking it and clamping width/height at `0.0`.
+    pub fn apply(&self, rect: Rect) -> Rect {
+        let top = sanitize_non_neg(self.top);
+        let right = sanitize_non_neg(self.right);
+        let bottom = sanitize_non_neg(self.bottom);
+        let left = sanitize_non_neg(self.left);
+        Rect::new(
+            rect.x + left,
+            rect.y + top,
+            (rect.w - left - right).max(0.0),
+            (rect.h - top - bottom).max(0.0),
+        )
+    }
 }
 
 /// Axis-aligned rectangle in logical pixels (f32, origin top-left).
@@ -96,6 +238,24 @@ impl Rect {
             (self.w - 2.0 * pad).max(0.0),
             (self.h - 2.0 * pad).max(0.0),
         )
+    }
+    /// Shrink by asymmetric [`SafeAreaInsets`] (clamped at zero size).
+    pub fn inset_safe_area(&self, insets: SafeAreaInsets) -> Rect {
+        insets.apply(*self)
+    }
+    /// Intersection of two rectangles (empty rect clamped inside `self` if disjoint).
+    pub fn intersect(&self, other: Rect) -> Rect {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        if x1 <= x0 || y1 <= y0 {
+            let cx = x0.clamp(self.x, self.x + self.w.max(0.0));
+            let cy = y0.clamp(self.y, self.y + self.h.max(0.0));
+            Rect::new(cx, cy, 0.0, 0.0)
+        } else {
+            Rect::new(x0, y0, x1 - x0, y1 - y0)
+        }
     }
     /// Largest rect with `aspect` (w/h) fitting inside, centered.
     /// Used for background plates and sprites (letterbox, no stretch).
@@ -166,9 +326,9 @@ pub enum Size {
     Flex(f32),
 }
 
-/// Built-in monoline vector UI icons (16x16 logical viewBox).
-/// Backends rasterise these analytically (e.g. SDF in WGSL) so they
-/// stay sharp at every DPI.
+/// Built-in monoline vector UI icons (16x16 logical viewBox) plus custom shell icon IDs.
+/// Backends rasterise built-in variants analytically (e.g. SDF in WGSL) so they
+/// stay sharp at every DPI, and resolve [`Icon::Custom`] from game/shell icon atlases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     /// Currency / coin.
@@ -195,6 +355,8 @@ pub enum Icon {
     Skip,
     /// Menu / three horizontal bars.
     Menu,
+    /// Game- or shell-defined custom icon identifier.
+    Custom(u32),
 }
 
 /// Visual treatment for [`Widget::Button`].
@@ -220,6 +382,14 @@ pub enum Widget {
         fill: Option<Color>,
         /// Corner radius.
         radius: f32,
+    },
+    /// Clipped scrollable container. Children are offset by scroll coordinates and
+    /// clipped to the container's inner bounds for both rendering and hit testing.
+    ScrollView {
+        /// Horizontal scroll offset in logical pixels (positive scrolls forward along reading direction).
+        scroll_x: f32,
+        /// Vertical scroll offset in logical pixels (positive scrolls content upward).
+        scroll_y: f32,
     },
     /// Horizontal hairline divider rule.
     Rule {
@@ -247,6 +417,8 @@ pub enum Widget {
         align: Align,
         /// Color; `None` uses theme text.
         color: Option<Color>,
+        /// Optional typewriter reveal limit in Unicode scalar values (`None` = full text).
+        reveal_chars: Option<usize>,
     },
     /// Clickable button with optional icon, style variant, and active state.
     /// `enabled=false` renders dimmed and is skipped by hit testing and focus.
@@ -263,6 +435,35 @@ pub enum Widget {
         text_size: Option<f32>,
         /// Active/toggled state (e.g. Auto or Skip enabled).
         active: bool,
+    },
+    /// Interactive horizontal value slider (`min..=max`).
+    /// Non-finite values (including `NaN`) clamp safely to `min`.
+    Slider {
+        /// Current value (clamped to `min..=max`; `NaN` clamps to `min`).
+        value: f32,
+        /// Minimum value.
+        min: f32,
+        /// Maximum value.
+        max: f32,
+        /// Whether the slider can be interacted with.
+        enabled: bool,
+    },
+    /// Non-interactive horizontal progress bar (`0.0..=1.0`).
+    /// Non-finite values (including `NaN`) clamp safely to `0.0`.
+    ProgressBar {
+        /// Progress fraction in `0.0..=1.0`.
+        progress: f32,
+        /// Optional fill color override; `None` uses theme accent.
+        color: Option<Color>,
+    },
+    /// Interactive boolean toggle switch with optional label.
+    Toggle {
+        /// Localized label text (may be empty for a bare switch).
+        label: String,
+        /// Whether the toggle is currently on.
+        checked: bool,
+        /// Whether the toggle can be activated.
+        enabled: bool,
     },
     /// Image by asset id (resolved by vn-media in the shell).
     Image {
@@ -317,6 +518,16 @@ impl Node {
             ..Self::container(id, layout, children)
         }
     }
+    /// Clipped scroll view node with initial vertical scroll offset.
+    pub fn scroll_view(id: &str, layout: Layout, scroll_y: f32, children: Vec<Node>) -> Self {
+        Self {
+            widget: Widget::ScrollView {
+                scroll_x: 0.0,
+                scroll_y: sanitize_non_neg(scroll_y),
+            },
+            ..Self::container(id, layout, children)
+        }
+    }
     /// Horizontal hairline divider rule node.
     pub fn rule(id: &str, thickness: f32, color: Option<Color>) -> Self {
         Self {
@@ -341,6 +552,7 @@ impl Node {
                 size,
                 align,
                 color: None,
+                reveal_chars: None,
             },
             size: Size::Fixed(size * 1.5),
             ..Self::container(id, Layout::Stack, Vec::new())
@@ -358,6 +570,42 @@ impl Node {
                 active: false,
             },
             size: Size::Fixed(56.0),
+            ..Self::container(id, Layout::Stack, Vec::new())
+        }
+    }
+    /// Slider node with fixed height (`value` clamped to `min..=max`, `NaN` -> `min`).
+    pub fn slider(id: &str, value: f32, min: f32, max: f32, enabled: bool) -> Self {
+        Self {
+            widget: Widget::Slider {
+                value: slider_clamp(value, min, max),
+                min,
+                max,
+                enabled,
+            },
+            size: Size::Fixed(36.0),
+            ..Self::container(id, Layout::Stack, Vec::new())
+        }
+    }
+    /// Progress bar node with fixed height (`progress` clamped to `0.0..=1.0`, `NaN` -> `0.0`).
+    pub fn progress_bar(id: &str, progress: f32) -> Self {
+        Self {
+            widget: Widget::ProgressBar {
+                progress: clamp_unit(progress),
+                color: None,
+            },
+            size: Size::Fixed(16.0),
+            ..Self::container(id, Layout::Stack, Vec::new())
+        }
+    }
+    /// Toggle switch node with fixed height.
+    pub fn toggle(id: &str, label: &str, checked: bool, enabled: bool) -> Self {
+        Self {
+            widget: Widget::Toggle {
+                label: label.to_string(),
+                checked,
+                enabled,
+            },
+            size: Size::Fixed(40.0),
             ..Self::container(id, Layout::Stack, Vec::new())
         }
     }
@@ -394,14 +642,51 @@ impl Node {
         }
         self
     }
-    /// Builder: label text color override.
+    /// Builder: color override on supported widgets (label, icon, rule, panel, progress bar).
     pub fn with_color(mut self, color: Color) -> Self {
         match &mut self.widget {
-            Widget::Label { color: c, .. } => *c = Some(color),
-            Widget::Icon { color: c, .. } => *c = Some(color),
-            Widget::Rule { color: c, .. } => *c = Some(color),
+            Widget::Label { color: c, .. }
+            | Widget::Icon { color: c, .. }
+            | Widget::Rule { color: c, .. }
+            | Widget::ProgressBar { color: c, .. } => *c = Some(color),
             Widget::Panel { fill, .. } => *fill = Some(color),
             _ => {}
+        }
+        self
+    }
+    /// Builder: limit visible characters on a [`Widget::Label`] (typewriter reveal).
+    pub fn with_reveal_chars(mut self, reveal_chars: Option<usize>) -> Self {
+        if let Widget::Label {
+            reveal_chars: rc, ..
+        } = &mut self.widget
+        {
+            *rc = reveal_chars;
+        }
+        self
+    }
+    /// Builder: horizontal and vertical scroll offsets on a [`Widget::ScrollView`].
+    pub fn with_scroll(mut self, scroll_x: f32, scroll_y: f32) -> Self {
+        if let Widget::ScrollView {
+            scroll_x: sx,
+            scroll_y: sy,
+        } = &mut self.widget
+        {
+            *sx = sanitize_non_neg(scroll_x);
+            *sy = sanitize_non_neg(scroll_y);
+        }
+        self
+    }
+    /// Builder: horizontal scroll offset on a [`Widget::ScrollView`].
+    pub fn with_scroll_x(mut self, scroll_x: f32) -> Self {
+        if let Widget::ScrollView { scroll_x: sx, .. } = &mut self.widget {
+            *sx = sanitize_non_neg(scroll_x);
+        }
+        self
+    }
+    /// Builder: vertical scroll offset on a [`Widget::ScrollView`].
+    pub fn with_scroll_y(mut self, scroll_y: f32) -> Self {
+        if let Widget::ScrollView { scroll_y: sy, .. } = &mut self.widget {
+            *sy = sanitize_non_neg(scroll_y);
         }
         self
     }
@@ -437,9 +722,19 @@ impl Node {
     pub fn is_enabled_button(&self) -> bool {
         matches!(self.widget, Widget::Button { enabled: true, .. })
     }
+    /// Whether this node can receive pointer hit tests and keyboard focus
+    /// (enabled button, slider, or toggle).
+    pub fn is_interactive(&self) -> bool {
+        matches!(
+            self.widget,
+            Widget::Button { enabled: true, .. }
+                | Widget::Slider { enabled: true, .. }
+                | Widget::Toggle { enabled: true, .. }
+        )
+    }
 }
 
-/// A node after layout: borrowed node plus its resolved rect.
+/// A node after layout: borrowed node plus its resolved rect and active ancestor clip.
 #[derive(Clone, Copy, Debug)]
 pub struct Placed<'a> {
     /// The node.
@@ -448,14 +743,27 @@ pub struct Placed<'a> {
     pub rect: Rect,
     /// Depth in the tree (root = 0); later = on top.
     pub depth: usize,
+    /// Effective clipping rectangle inherited from ancestor [`Widget::ScrollView`]s, if any.
+    pub clip: Option<Rect>,
 }
 
 /// Lay out `root` inside `viewport` honoring `direction`.
 /// Returns nodes in paint order (parents before children).
 pub fn resolve<'a>(root: &'a Node, viewport: Rect, direction: Direction) -> Vec<Placed<'a>> {
     let mut out = Vec::new();
-    resolve_into(root, viewport, direction, 0, &mut out);
+    resolve_into(root, viewport, direction, 0, None, &mut out);
     out
+}
+
+/// Lay out `root` inside `viewport` shrunk by `safe_area`, honoring `direction`.
+/// Returns nodes in paint order (parents before children).
+pub fn resolve_with_safe_area<'a>(
+    root: &'a Node,
+    viewport: Rect,
+    safe_area: SafeAreaInsets,
+    direction: Direction,
+) -> Vec<Placed<'a>> {
+    resolve(root, safe_area.apply(viewport), direction)
 }
 
 fn resolve_into<'a>(
@@ -463,17 +771,38 @@ fn resolve_into<'a>(
     rect: Rect,
     direction: Direction,
     depth: usize,
+    current_clip: Option<Rect>,
     out: &mut Vec<Placed<'a>>,
 ) {
-    out.push(Placed { node, rect, depth });
+    out.push(Placed {
+        node,
+        rect,
+        depth,
+        clip: current_clip,
+    });
     if node.children.is_empty() {
         return;
     }
     let inner = rect.inset(node.padding);
+    let (scroll_x, scroll_y, child_clip) = match node.widget {
+        Widget::ScrollView { scroll_x, scroll_y } => {
+            let sx = sanitize_non_neg(scroll_x);
+            let sy = sanitize_non_neg(scroll_y);
+            let clipped = current_clip.map_or(inner, |c| c.intersect(inner));
+            (sx, sy, Some(clipped))
+        }
+        _ => (0.0, 0.0, current_clip),
+    };
+    let rtl_shift_x = if direction == Direction::Rtl {
+        scroll_x
+    } else {
+        -scroll_x
+    };
     match node.layout {
         Layout::Stack => {
+            let stack_rect = Rect::new(inner.x + rtl_shift_x, inner.y - scroll_y, inner.w, inner.h);
             for child in &node.children {
-                resolve_into(child, inner, direction, depth + 1, out);
+                resolve_into(child, stack_rect, direction, depth + 1, child_clip, out);
             }
         }
         Layout::Column | Layout::Row => {
@@ -512,13 +841,28 @@ fn resolve_into<'a>(
                     }
                 };
                 let child_rect = if vertical {
-                    Rect::new(inner.x, inner.y + cursor, inner.w, extent)
+                    Rect::new(
+                        inner.x + rtl_shift_x,
+                        inner.y + cursor - scroll_y,
+                        inner.w,
+                        extent,
+                    )
                 } else if rtl_row {
-                    Rect::new(inner.right() - cursor - extent, inner.y, extent, inner.h)
+                    Rect::new(
+                        inner.right() - cursor - extent + scroll_x,
+                        inner.y - scroll_y,
+                        extent,
+                        inner.h,
+                    )
                 } else {
-                    Rect::new(inner.x + cursor, inner.y, extent, inner.h)
+                    Rect::new(
+                        inner.x + cursor - scroll_x,
+                        inner.y - scroll_y,
+                        extent,
+                        inner.h,
+                    )
                 };
-                resolve_into(child, child_rect, direction, depth + 1, out);
+                resolve_into(child, child_rect, direction, depth + 1, child_clip, out);
                 cursor += extent + node.gap;
             }
         }
@@ -637,6 +981,14 @@ pub struct UiState {
 /// One plain-data drawing command for a shell renderer (`vn-gpu` or custom).
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawCmd {
+    /// Push a scissor/clip rectangle onto the renderer's clip stack.
+    /// Every `PushClip` emitted by [`draw_list`] is paired with a matching [`DrawCmd::PopClip`].
+    PushClip {
+        /// Clipping rectangle in logical pixels (already intersected with any ancestor clip).
+        rect: Rect,
+    },
+    /// Pop the most recently pushed clip rectangle.
+    PopClip,
     /// Anti-aliased rounded rectangle (supports gradient, uniform SDF border,
     /// optional double-rule inset line, and optional soft drop shadow).
     Rect {
@@ -755,6 +1107,10 @@ impl DrawCmd {
 }
 
 /// Build the draw list for placed nodes in paint order.
+///
+/// Any [`Widget::ScrollView`] emits a [`DrawCmd::PushClip`] before its descendants and
+/// a matching [`DrawCmd::PopClip`] once all descendants have been emitted, guaranteeing
+/// balanced clip nesting even for empty or deeply nested scroll views.
 pub fn draw_list(
     placed: &[Placed<'_>],
     theme: &Theme,
@@ -762,9 +1118,26 @@ pub fn draw_list(
     direction: Direction,
 ) -> Vec<DrawCmd> {
     let mut cmds = Vec::new();
+    let mut clip_depths: Vec<usize> = Vec::new();
+
     for item in placed {
+        while let Some(&clip_depth) = clip_depths.last() {
+            if item.depth <= clip_depth {
+                cmds.push(DrawCmd::PopClip);
+                clip_depths.pop();
+            } else {
+                break;
+            }
+        }
+
         match &item.node.widget {
             Widget::Container => {}
+            Widget::ScrollView { .. } => {
+                let inner = item.rect.inset(item.node.padding);
+                let clip_rect = item.clip.map_or(inner, |c| c.intersect(inner));
+                cmds.push(DrawCmd::PushClip { rect: clip_rect });
+                clip_depths.push(item.depth);
+            }
             Widget::Panel { fill, radius } => {
                 let (top, bot) = match fill {
                     Some(c) => (*c, *c),
@@ -811,14 +1184,21 @@ pub fn draw_list(
                 size,
                 align,
                 color,
-            } => cmds.push(DrawCmd::Text {
-                text: text.clone(),
-                rect: item.rect,
-                size: *size,
-                color: color.unwrap_or(theme.text),
-                align: *align,
-                direction,
-            }),
+                reveal_chars,
+            } => {
+                let visible = match reveal_chars {
+                    Some(n) => slice_reveal_chars(text, *n).to_string(),
+                    None => text.clone(),
+                };
+                cmds.push(DrawCmd::Text {
+                    text: visible,
+                    rect: item.rect,
+                    size: *size,
+                    color: color.unwrap_or(theme.text),
+                    align: *align,
+                    direction,
+                });
+            }
             Widget::Button {
                 text,
                 enabled,
@@ -911,27 +1291,35 @@ pub fn draw_list(
                         } else {
                             theme.underline_dim.with_alpha(36)
                         };
-                        let ul_h = if *active || (hot && *enabled) {
+                        let ul_h: f32 = if *active || (hot && *enabled) {
                             1.75
                         } else {
                             1.0
                         };
+                        let ul_inset = (r.w * 0.07).min(6.0);
                         cmds.push(DrawCmd::simple_rect(
-                            Rect::new(r.x + 6.0, r.bottom() - 4.0, (r.w - 12.0).max(0.0), ul_h),
+                            Rect::new(
+                                r.x + ul_inset,
+                                r.bottom() - (ul_h * 2.0).min(r.h * 0.25),
+                                (r.w - 2.0 * ul_inset).max(0.0),
+                                ul_h,
+                            ),
                             ul_color,
-                            0.5,
+                            ul_h * 0.5,
                             None,
                         ));
                         if *active {
+                            let dot_size = (r.h * 0.12).clamp(4.0, 6.0).min(r.w.max(0.0));
+                            let dot_inset = dot_size * 0.8;
                             let dot_x = if direction == Direction::Rtl {
-                                r.x + 4.0
+                                r.x + dot_inset
                             } else {
-                                r.right() - 9.0
+                                r.right() - dot_inset - dot_size
                             };
                             cmds.push(DrawCmd::simple_rect(
-                                Rect::new(dot_x, r.y + 4.0, 5.0, 5.0),
+                                Rect::new(dot_x, r.y + dot_inset, dot_size, dot_size),
                                 theme.accent,
-                                2.5,
+                                dot_size * 0.5,
                                 None,
                             ));
                         }
@@ -967,24 +1355,27 @@ pub fn draw_list(
                     ButtonStyle::Underline | ButtonStyle::Ghost => 14.5,
                 });
                 if let Some(ic) = icon {
-                    let icon_size = (font_size * 0.86).clamp(11.0, 18.0);
-                    let (icon_cx, text_rect, align) = if direction == Direction::Rtl {
+                    let icon_size = (font_size * 0.86).clamp(11.0, 18.0).min(r.h.max(0.0));
+                    let pad = (icon_size * 0.5).min(r.w * 0.25);
+                    let gap = (icon_size * 0.35).min(r.w * 0.15);
+                    let icon_half = icon_size * 0.5;
+                    let leading = pad + icon_size + gap;
+                    let text_w = (r.w - leading - pad).max(0.0);
+                    let (icon_cx, text_rect) = if direction == Direction::Rtl {
                         (
-                            r.right() - 13.0,
-                            Rect::new(r.x + 2.0, r.y - 1.0, (r.w - 23.0).max(16.0), r.h),
-                            Align::End,
+                            r.right() - pad - icon_half,
+                            Rect::new(r.x + pad, r.y, text_w, r.h),
                         )
                     } else {
                         (
-                            r.x + 13.0,
-                            Rect::new(r.x + 21.0, r.y - 1.0, (r.w - 23.0).max(16.0), r.h),
-                            Align::Start,
+                            r.x + pad + icon_half,
+                            Rect::new(r.x + leading, r.y, text_w, r.h),
                         )
                     };
                     cmds.push(DrawCmd::Icon {
                         icon: *ic,
                         cx: icon_cx,
-                        cy: r.y + (r.h - 2.0) * 0.5,
+                        cy: r.center().1,
                         size: icon_size,
                         color: ink,
                     });
@@ -993,7 +1384,7 @@ pub fn draw_list(
                         rect: text_rect,
                         size: font_size,
                         color: ink,
-                        align,
+                        align: Align::Start,
                         direction,
                     });
                 } else {
@@ -1003,6 +1394,204 @@ pub fn draw_list(
                         size: font_size,
                         color: ink,
                         align: Align::Center,
+                        direction,
+                    });
+                }
+            }
+            Widget::Slider {
+                value,
+                min,
+                max,
+                enabled,
+            } => {
+                let id = item.node.id.as_str();
+                let hot =
+                    state.hovered.as_deref() == Some(id) || state.focused.as_deref() == Some(id);
+                let pressed = state.pressed.as_deref() == Some(id);
+                let r = item.rect;
+                let ratio = slider_ratio(*value, *min, *max);
+
+                let track_h = (r.h * 0.22).clamp(4.0, 8.0).min(r.h.max(0.0));
+                let thumb_size = (r.h * 0.56)
+                    .clamp(12.0, 22.0)
+                    .min(r.h.max(0.0))
+                    .min(r.w.max(0.0));
+                let pad = thumb_size * 0.5;
+                let track_w = (r.w - thumb_size).max(0.0);
+                let track_x = r.x + pad;
+                let track_y = r.y + (r.h - track_h) * 0.5;
+                let track_radius = track_h * 0.5;
+
+                // Track background.
+                cmds.push(DrawCmd::simple_rect(
+                    Rect::new(track_x, track_y, track_w, track_h),
+                    if *enabled {
+                        theme.button
+                    } else {
+                        theme.button.with_alpha(130)
+                    },
+                    track_radius,
+                    Some((theme.button_border, 1.0)),
+                ));
+
+                // Active fill portion (left-to-right in LTR, right-to-left in RTL).
+                let fill_w = track_w * ratio;
+                if fill_w > 0.0 {
+                    let fill_x = if direction == Direction::Rtl {
+                        track_x + track_w - fill_w
+                    } else {
+                        track_x
+                    };
+                    let fill_color = if *enabled {
+                        theme.accent
+                    } else {
+                        theme.text_dim
+                    };
+                    cmds.push(DrawCmd::simple_rect(
+                        Rect::new(fill_x, track_y, fill_w, track_h),
+                        fill_color,
+                        track_radius,
+                        None,
+                    ));
+                }
+
+                // Thumb knob.
+                let thumb_cx = if direction == Direction::Rtl {
+                    track_x + track_w * (1.0 - ratio)
+                } else {
+                    track_x + track_w * ratio
+                };
+                let thumb_rect = Rect::new(
+                    thumb_cx - thumb_size * 0.5,
+                    r.y + (r.h - thumb_size) * 0.5,
+                    thumb_size,
+                    thumb_size,
+                );
+                let thumb_fill = if !*enabled {
+                    theme.text_dim
+                } else if pressed {
+                    theme.button_pressed
+                } else if hot {
+                    theme.accent
+                } else {
+                    theme.text
+                };
+                let thumb_border = if *enabled && (hot || pressed) {
+                    Some((theme.accent, 1.75))
+                } else {
+                    Some((theme.border, 1.25))
+                };
+                cmds.push(DrawCmd::simple_rect(
+                    thumb_rect,
+                    thumb_fill,
+                    thumb_size * 0.5,
+                    thumb_border,
+                ));
+            }
+            Widget::ProgressBar { progress, color } => {
+                let r = item.rect;
+                let ratio = clamp_unit(*progress);
+                let radius = (r.h * 0.5).min(r.w * 0.5);
+                cmds.push(DrawCmd::simple_rect(
+                    r,
+                    theme.button,
+                    radius,
+                    Some((theme.button_border, 1.0)),
+                ));
+                let fill_w = r.w * ratio;
+                if fill_w > 0.0 {
+                    let fill_x = if direction == Direction::Rtl {
+                        r.right() - fill_w
+                    } else {
+                        r.x
+                    };
+                    cmds.push(DrawCmd::simple_rect(
+                        Rect::new(fill_x, r.y, fill_w, r.h),
+                        color.unwrap_or(theme.accent),
+                        radius,
+                        None,
+                    ));
+                }
+            }
+            Widget::Toggle {
+                label,
+                checked,
+                enabled,
+            } => {
+                let id = item.node.id.as_str();
+                let hot =
+                    state.hovered.as_deref() == Some(id) || state.focused.as_deref() == Some(id);
+                let pressed = state.pressed.as_deref() == Some(id);
+                let r = item.rect;
+
+                let track_h = (r.h * 0.6).clamp(16.0, 28.0).min(r.h.max(0.0));
+                let track_w = (track_h * 1.85).min(r.w.max(0.0));
+                let knob_pad = (track_h * 0.14).max(2.0).min(track_h * 0.4);
+                let knob_size = (track_h - 2.0 * knob_pad).max(0.0);
+                let track_y = r.y + (r.h - track_h) * 0.5;
+
+                let (track_x, label_rect) = if label.is_empty() {
+                    (r.x + (r.w - track_w) * 0.5, None)
+                } else {
+                    let gap = (track_h * 0.4).min(r.w * 0.15);
+                    let label_w = (r.w - track_w - gap).max(0.0);
+                    if direction == Direction::Rtl {
+                        (r.x, Some(Rect::new(r.x + track_w + gap, r.y, label_w, r.h)))
+                    } else {
+                        (r.right() - track_w, Some(Rect::new(r.x, r.y, label_w, r.h)))
+                    }
+                };
+
+                let track_fill = if !*enabled {
+                    theme.button.with_alpha(130)
+                } else if *checked {
+                    theme.accent
+                } else if pressed {
+                    theme.button_pressed
+                } else if hot {
+                    theme.button_hot
+                } else {
+                    theme.button
+                };
+                let track_border = if *enabled && (hot || pressed || *checked) {
+                    Some((theme.accent, 1.5))
+                } else {
+                    Some((theme.button_border, 1.0))
+                };
+                cmds.push(DrawCmd::simple_rect(
+                    Rect::new(track_x, track_y, track_w, track_h),
+                    track_fill,
+                    track_h * 0.5,
+                    track_border,
+                ));
+
+                let knob_at_right = if direction == Direction::Rtl {
+                    !*checked
+                } else {
+                    *checked
+                };
+                let knob_x = if knob_at_right {
+                    track_x + track_w - knob_pad - knob_size
+                } else {
+                    track_x + knob_pad
+                };
+                let knob_y = track_y + knob_pad;
+                let knob_fill = if *enabled { theme.text } else { theme.text_dim };
+                cmds.push(DrawCmd::simple_rect(
+                    Rect::new(knob_x, knob_y, knob_size, knob_size),
+                    knob_fill,
+                    knob_size * 0.5,
+                    None,
+                ));
+
+                if let Some(lr) = label_rect {
+                    let font_size = (r.h * 0.45).clamp(12.0, theme.button_text_size);
+                    cmds.push(DrawCmd::Text {
+                        text: label.clone(),
+                        rect: lr,
+                        size: font_size,
+                        color: if *enabled { theme.text } else { theme.text_dim },
+                        align: Align::Start,
                         direction,
                     });
                 }
@@ -1019,23 +1608,33 @@ pub fn draw_list(
             }),
         }
     }
+
+    while clip_depths.pop().is_some() {
+        cmds.push(DrawCmd::PopClip);
+    }
+
     cmds
 }
 
-/// Topmost enabled button at point, if any.
+/// Topmost enabled interactive widget (button, slider, or toggle) at point,
+/// respecting ancestor [`Widget::ScrollView`] clip rects.
 pub fn hit_test(placed: &[Placed<'_>], px: f32, py: f32) -> Option<String> {
     placed
         .iter()
         .rev()
-        .find(|item| item.node.is_enabled_button() && item.rect.contains(px, py))
+        .find(|item| {
+            item.node.is_interactive()
+                && item.rect.contains(px, py)
+                && item.clip.is_none_or(|c| c.contains(px, py))
+        })
         .map(|item| item.node.id.clone())
 }
 
-/// Enabled button ids in tree order (focus order).
+/// Enabled interactive widget ids in tree order (focus order).
 pub fn focus_order(placed: &[Placed<'_>]) -> Vec<String> {
     placed
         .iter()
-        .filter(|item| item.node.is_enabled_button())
+        .filter(|item| item.node.is_interactive())
         .map(|item| item.node.id.clone())
         .collect()
 }
@@ -1057,6 +1656,13 @@ pub fn move_focus(order: &[String], current: Option<&str>, delta: i32) -> Option
 mod tests {
     use super::*;
 
+    const AR_TITLE: &str =
+        "\u{0645}\u{0642}\u{0647}\u{0649} \u{0622}\u{062E}\u{0631} \u{0627}\u{0644}\u{0644}\u{064A}\u{0644}";
+    const AR_NEW_GAME: &str =
+        "\u{0644}\u{0639}\u{0628}\u{0629} \u{062C}\u{062F}\u{064A}\u{062F}\u{0629}";
+    const AR_CONTINUE: &str = "\u{0645}\u{062A}\u{0627}\u{0628}\u{0639}\u{0629}";
+    const AR_QUIT: &str = "\u{062E}\u{0631}\u{0648}\u{062C}";
+
     fn menu() -> Node {
         Node::container(
             "root",
@@ -1067,10 +1673,10 @@ mod tests {
                     "menu",
                     Layout::Column,
                     vec![
-                        Node::label("title", "مقهى آخر الليل", 44.0, Align::Center),
-                        Node::button("new", "لعبة جديدة", true),
-                        Node::button("continue", "متابعة", false),
-                        Node::button("quit", "خروج", true),
+                        Node::label("title", AR_TITLE, 44.0, Align::Center),
+                        Node::button("new", AR_NEW_GAME, true),
+                        Node::button("continue", AR_CONTINUE, false),
+                        Node::button("quit", AR_QUIT, true),
                     ],
                 )
                 .with_padding(24.0)
@@ -1184,5 +1790,90 @@ mod tests {
         assert!((fit.h - 720.0).abs() < 0.01 && fit.w < 1280.0);
         let cover = view.cover_aspect(2720.0 / 1530.0);
         assert!(cover.w >= 1280.0 && cover.h >= 720.0);
+    }
+
+    #[test]
+    fn label_reveal_chars_utf8_safe() {
+        let lbl = Node::label("ar", AR_TITLE, 24.0, Align::Start).with_reveal_chars(Some(4));
+        let placed = resolve(&lbl, Rect::new(0.0, 0.0, 400.0, 60.0), Direction::Rtl);
+        let cmds = draw_list(
+            &placed,
+            &Theme::default(),
+            &UiState::default(),
+            Direction::Rtl,
+        );
+        match &cmds[0] {
+            DrawCmd::Text { text, .. } => {
+                assert_eq!(text.chars().count(), 4);
+                assert_eq!(text, "\u{0645}\u{0642}\u{0647}\u{0649}");
+            }
+            other => panic!("expected Text cmd, got {other:?}"),
+        }
+
+        let zero = Node::label("z", AR_TITLE, 24.0, Align::Start).with_reveal_chars(Some(0));
+        let placed_z = resolve(&zero, Rect::new(0.0, 0.0, 400.0, 60.0), Direction::Rtl);
+        let cmds_z = draw_list(
+            &placed_z,
+            &Theme::default(),
+            &UiState::default(),
+            Direction::Rtl,
+        );
+        assert!(matches!(&cmds_z[0], DrawCmd::Text { text, .. } if text.is_empty()));
+
+        let full = Node::label("f", AR_TITLE, 24.0, Align::Start).with_reveal_chars(Some(999));
+        let placed_f = resolve(&full, Rect::new(0.0, 0.0, 400.0, 60.0), Direction::Rtl);
+        let cmds_f = draw_list(
+            &placed_f,
+            &Theme::default(),
+            &UiState::default(),
+            Direction::Rtl,
+        );
+        assert!(matches!(&cmds_f[0], DrawCmd::Text { text, .. } if text == AR_TITLE));
+    }
+
+    #[test]
+    fn safe_area_insets_shrink_and_clamp() {
+        let view = Rect::new(0.0, 0.0, 1080.0, 2400.0);
+        let insets = SafeAreaInsets::new(48.0, 12.0, 34.0, 16.0);
+        let safe = view.inset_safe_area(insets);
+        assert_eq!(safe, Rect::new(16.0, 48.0, 1052.0, 2318.0));
+
+        let root = Node::container("root", Layout::Column, vec![]);
+        let placed = resolve_with_safe_area(&root, view, insets, Direction::Ltr);
+        assert_eq!(placed[0].rect, safe);
+
+        // Negative / NaN / oversize insets clamp cleanly.
+        let hostile = SafeAreaInsets::new(f32::NAN, -10.0, 5000.0, f32::INFINITY);
+        let applied = hostile.apply(view);
+        assert_eq!(applied, Rect::new(0.0, 0.0, 1080.0, 0.0));
+    }
+
+    #[test]
+    fn custom_icon_variant_renders_in_icon_and_button() {
+        let root = Node::container(
+            "root",
+            Layout::Row,
+            vec![
+                Node::icon("ic", Icon::Custom(42), 20.0, None),
+                Node::button("btn", "Custom", true)
+                    .with_icon(Icon::Custom(99))
+                    .with_size(Size::Fixed(140.0)),
+            ],
+        );
+        let placed = resolve(&root, Rect::new(0.0, 0.0, 200.0, 48.0), Direction::Ltr);
+        let cmds = draw_list(
+            &placed,
+            &Theme::default(),
+            &UiState::default(),
+            Direction::Ltr,
+        );
+        let icons: Vec<Icon> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Icon { icon, .. } => Some(*icon),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(icons, vec![Icon::Custom(42), Icon::Custom(99)]);
     }
 }

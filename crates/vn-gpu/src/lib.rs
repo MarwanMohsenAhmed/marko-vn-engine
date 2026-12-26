@@ -125,6 +125,7 @@ fn icon_id(icon: Icon) -> f32 {
         Icon::Auto => 9.0,
         Icon::Skip => 10.0,
         Icon::Menu => 11.0,
+        Icon::Custom(_) => 11.0,
     }
 }
 
@@ -789,6 +790,7 @@ impl GpuRenderer {
 
         for cmd in cmds {
             match cmd {
+                DrawCmd::PushClip { .. } | DrawCmd::PopClip => {}
                 DrawCmd::Rect {
                     rect,
                     fill_top,
