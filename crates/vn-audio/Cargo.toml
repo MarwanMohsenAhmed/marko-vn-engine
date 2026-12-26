@@ -1,0 +1,18 @@
+[package]
+name = "vn-audio"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic multi-channel audio mixer, voice ducking, crossfade, and pluggable backends for the Marko VN Engine"
+
+[features]
+default = []
+desktop = ["dep:rodio"]
+android = []
+
+[dependencies]
+vn-core = { path = "../vn-core" }
+vn-story = { path = "../vn-story" }
+rodio = { version = "0.20", optional = true }
+
+[dev-dependencies]
+vn-runtime = { path = "../vn-runtime" }

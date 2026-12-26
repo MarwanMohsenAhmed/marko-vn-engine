@@ -34,6 +34,9 @@ pub const MAX_MINIGAMES: usize = 256;
 /// Conventional autosave slot index (`slot-0.sav`).
 pub const AUTOSAVE_SLOT: u32 = 0;
 
+/// Canonical interned channel name used when emitting voice cues for `Say` frames.
+pub const VOICE_CHANNEL_NAME: &str = "voice";
+
 /// Controls which commands record a paired rollback checkpoint.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CheckpointPolicy {
@@ -117,6 +120,9 @@ pub struct EngineConfig {
     pub minigame_max_steps: u64,
     /// Optional global cap on cumulative logical tick duration (ms) per minigame session.
     pub minigame_max_duration_ms: Option<u64>,
+    /// When `true` (default), advancing past a voiced `Say` frame via `EngineCommand::Continue`
+    /// emits `Cue::StopAudio` on the `"voice"` channel without affecting BGM or other channels.
+    pub stop_voice_on_continue: bool,
 }
 
 impl Default for EngineConfig {
@@ -134,6 +140,7 @@ impl Default for EngineConfig {
             minigame_step_budget: DEFAULT_MINIGAME_STEP_BUDGET,
             minigame_max_steps: DEFAULT_MINIGAME_MAX_STEPS,
             minigame_max_duration_ms: None,
+            stop_voice_on_continue: true,
         }
     }
 }

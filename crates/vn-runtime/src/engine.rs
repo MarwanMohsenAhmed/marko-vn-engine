@@ -14,7 +14,7 @@ use vn_world::WorldCatalog;
 use crate::bundle::ContentBundle;
 use crate::config::{
     AchievementRewardPolicy, CheckpointPolicy, EngineConfig, LoadPolicy, PresencePolicy,
-    MAX_ACHIEVEMENTS,
+    MAX_ACHIEVEMENTS, VOICE_CHANNEL_NAME,
 };
 use crate::error::{
     ConditionOwner, MinigameBudgetKind, RuntimeError, StartupIssue, StepPhase, VarCatalogOwner,
@@ -100,6 +100,7 @@ pub struct Engine {
     run_generations: BTreeMap<u32, u64>,
     profile_generation: u64,
     profile_loaded: bool,
+    voice_channel: Id,
 }
 
 impl std::fmt::Debug for Engine {
@@ -179,6 +180,7 @@ impl Engine {
             StepPhase::Startup,
         )?;
 
+        let voice_channel = bundle.interner.intern(VOICE_CHANNEL_NAME);
         let backlog_capacity = config.backlog_capacity;
         Ok(Self {
             actors: bundle.actors,
@@ -203,6 +205,7 @@ impl Engine {
             run_generations: BTreeMap::new(),
             profile_generation: 0,
             profile_loaded: false,
+            voice_channel,
         })
     }
 
@@ -243,6 +246,12 @@ impl Engine {
     #[must_use]
     pub const fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// Interned channel [`Id`] used when emitting voice audio cues (`"voice"`).
+    #[must_use]
+    pub const fn voice_channel(&self) -> Id {
+        self.voice_channel
     }
 
     /// Read-only access to [`ActorCatalog`].
@@ -651,9 +660,45 @@ impl Engine {
                 None
             };
 
+            let prev_had_voice = pre_frame
+                .as_ref()
+                .is_some_and(|f| f.kind == FrameKind::Say && f.voice.is_some());
+            let mut cues = Vec::with_capacity(outcome.cues.len() + 2);
+            if matches!(input, Input::Continue)
+                && prev_had_voice
+                && self.config.stop_voice_on_continue
+            {
+                cues.push(Cue::StopAudio {
+                    channel: self.voice_channel,
+                });
+            }
+            cues.extend(outcome.cues);
+            if outcome.frame.kind == FrameKind::Say {
+                if let Some(voice_cue) = outcome.frame.voice {
+                    let already_emitted = cues
+                        .iter()
+                        .rev()
+                        .take_while(|c| {
+                            !matches!(c, Cue::StopAudio { channel } if *channel == self.voice_channel)
+                        })
+                        .any(|c| {
+                            *c == Cue::Audio {
+                                channel: self.voice_channel,
+                                cue: voice_cue,
+                            }
+                        });
+                    if !already_emitted {
+                        cues.push(Cue::Audio {
+                            channel: self.voice_channel,
+                            cue: voice_cue,
+                        });
+                    }
+                }
+            }
+
             Ok(StoryStepResult {
                 frame: outcome.frame,
-                cues: outcome.cues,
+                cues,
                 visited: outcome.visited,
                 events,
                 started_minigame,
