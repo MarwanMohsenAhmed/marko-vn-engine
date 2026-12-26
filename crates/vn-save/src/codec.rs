@@ -44,6 +44,23 @@ use crate::migrate::MigrationChain;
 /// Canonical RNG algorithm tag for `vn-core`'s `xoshiro256**` generator.
 pub const RNG_ALGO_XOSHIRO256SS_V1: &str = "xoshiro256ss-v1";
 
+/// One serialized dialogue or narration entry from the engine's backlog ring buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedBacklogEntry {
+    /// Stable story node [`Id`] of the `Say` frame.
+    pub node: Id,
+    /// Optional speaker [`Id`].
+    pub speaker: Option<Id>,
+    /// Optional portrait/face [`Id`].
+    pub face: Option<Id>,
+    /// Localization text key [`Id`].
+    pub text: Id,
+    /// Evaluated text interpolation arguments at the time the line was shown.
+    pub text_args: BTreeMap<Id, Value>,
+    /// Optional voice asset [`Id`].
+    pub voice: Option<Id>,
+}
+
 /// Validated data restored from a run save file.
 ///
 /// The caller pairs `state` and `story` with the active [`vn_story::Program`]
@@ -55,6 +72,8 @@ pub struct RunSaveData {
     pub state: GameState,
     /// Restored story snapshot (`program`, `program_hash`, `call_stack`, `ended`).
     pub story: StorySnapshot,
+    /// Restored dialogue backlog entries (oldest to newest), remapped into the caller's `Interner`.
+    pub backlog: Vec<SavedBacklogEntry>,
 }
 
 /// Output of deserializing a single save payload buffer.
@@ -110,6 +129,21 @@ pub fn serialize_run(
     story: &StorySnapshot,
     interner: &Interner,
 ) -> Result<Vec<u8>> {
+    serialize_run_with_backlog(generation, state, story, &[], interner)
+}
+
+/// Serializes a run save (`GameState` + `StorySnapshot` + dialogue backlog) into
+/// canonical v2 envelope bytes.
+///
+/// When `backlog` is empty, the optional `"backlog"` JSON field is omitted so output is
+/// byte-for-byte identical to [`serialize_run`].
+pub fn serialize_run_with_backlog(
+    generation: u64,
+    state: &GameState,
+    story: &StorySnapshot,
+    backlog: &[SavedBacklogEntry],
+    interner: &Interner,
+) -> Result<Vec<u8>> {
     if Id::from_raw(story.program).is_none() {
         return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
             field: "program",
@@ -152,6 +186,35 @@ pub fn serialize_run(
                 "call_stack.saved_stage",
                 &mut name_set,
             )?;
+        }
+    }
+
+    for entry in backlog {
+        if !entry.node.is_valid() {
+            return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                field: "backlog.node",
+            }));
+        }
+        collect_raw_id_name(entry.text.raw(), interner, "backlog.text", &mut name_set)?;
+        if let Some(speaker) = entry.speaker {
+            collect_raw_id_name(speaker.raw(), interner, "backlog.speaker", &mut name_set)?;
+        }
+        if let Some(face) = entry.face {
+            collect_raw_id_name(face.raw(), interner, "backlog.face", &mut name_set)?;
+        }
+        if let Some(voice) = entry.voice {
+            collect_raw_id_name(voice.raw(), interner, "backlog.voice", &mut name_set)?;
+        }
+        for (&arg_key, arg_val) in &entry.text_args {
+            collect_raw_id_name(arg_key.raw(), interner, "backlog.text_args", &mut name_set)?;
+            if let Value::Id(val_id) = arg_val {
+                collect_raw_id_name(
+                    val_id.raw(),
+                    interner,
+                    "backlog.text_args.value",
+                    &mut name_set,
+                )?;
+            }
         }
     }
 
@@ -233,6 +296,11 @@ pub fn serialize_run(
     if !state.stage().is_empty() {
         w.write_key("stage", true);
         write_stage_snapshot(&mut w, &snap.stage, &table, interner)?;
+    }
+
+    if !backlog.is_empty() {
+        w.write_key("backlog", true);
+        write_backlog_array(&mut w, backlog, &table, interner)?;
     }
 
     w.push_char('}');
@@ -431,6 +499,7 @@ pub fn deserialize_run_with_migrations(
     let remapped_vars = take_v2_vars(&mut obj, "vars", "vars.value", &index_to_id)?;
     let clues = take_v2_clues(&mut obj, &index_to_id)?;
     let stage = take_optional_v2_stage(&mut obj, "stage", &index_to_id)?;
+    let backlog = take_optional_v2_backlog(&mut obj, "backlog", &index_to_id)?;
 
     reject_unknown_fields(&obj)?;
 
@@ -458,7 +527,11 @@ pub fn deserialize_run_with_migrations(
     *interner = trial;
 
     Ok(ParsedSave {
-        data: RunSaveData { state, story },
+        data: RunSaveData {
+            state,
+            story,
+            backlog,
+        },
         generation,
         source_version: header.version,
     })
@@ -1482,4 +1555,135 @@ fn decode_v2_stage_object(
         actors,
         audio,
     })
+}
+
+fn write_backlog_array(
+    w: &mut JsonWriter,
+    backlog: &[SavedBacklogEntry],
+    table: &NameTable<'_>,
+    interner: &Interner,
+) -> Result<()> {
+    w.push_char('[');
+    for (i, entry) in backlog.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        w.push_char('{');
+        w.write_key("node", false);
+        w.write_u32(entry.node.raw());
+
+        if let Some(speaker) = entry.speaker {
+            w.write_key("speaker", true);
+            w.write_u32(table.index_of(speaker, interner)?);
+        }
+        if let Some(face) = entry.face {
+            w.write_key("face", true);
+            w.write_u32(table.index_of(face, interner)?);
+        }
+
+        w.write_key("text", true);
+        w.write_u32(table.index_of(entry.text, interner)?);
+
+        if !entry.text_args.is_empty() {
+            let mut sorted_args: Vec<(u32, &Value)> = Vec::with_capacity(entry.text_args.len());
+            for (&arg_key, arg_val) in &entry.text_args {
+                sorted_args.push((table.index_of(arg_key, interner)?, arg_val));
+            }
+            sorted_args.sort_by_key(|(idx, _)| *idx);
+            w.write_key("text_args", true);
+            write_indexed_vars_array(w, &sorted_args, table, interner)?;
+        }
+
+        if let Some(voice) = entry.voice {
+            w.write_key("voice", true);
+            w.write_u32(table.index_of(voice, interner)?);
+        }
+        w.push_char('}');
+    }
+    w.push_char(']');
+    Ok(())
+}
+
+fn take_optional_v2_backlog(
+    obj: &mut BTreeMap<String, JsonValue>,
+    field: &'static str,
+    index_to_id: &[Id],
+) -> Result<Vec<SavedBacklogEntry>> {
+    let Some(val) = obj.remove(field) else {
+        return Ok(Vec::new());
+    };
+    let JsonValue::Array(items) = val else {
+        return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+            field,
+            expected: "array",
+            found: val.type_name(),
+        }));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let mut map = expect_object(item, "backlog")?;
+        let node_raw = take_u32(&mut map, "node")?;
+        let node =
+            Id::from_raw(node_raw).ok_or(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                field: "backlog.node",
+            }))?;
+
+        let speaker = match map.remove("speaker") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => {
+                let idx = parse_u32_value(&v, "backlog.speaker")?;
+                Some(resolve_name_index(idx, index_to_id, "backlog.speaker")?)
+            }
+        };
+        let face = match map.remove("face") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => {
+                let idx = parse_u32_value(&v, "backlog.face")?;
+                Some(resolve_name_index(idx, index_to_id, "backlog.face")?)
+            }
+        };
+
+        let text_idx = take_u32(&mut map, "text")?;
+        let text = resolve_name_index(text_idx, index_to_id, "backlog.text")?;
+
+        let text_args = if map.contains_key("text_args") {
+            let pairs = take_v2_vars(
+                &mut map,
+                "text_args",
+                "backlog.text_args.value",
+                index_to_id,
+            )?;
+            let mut args_map = BTreeMap::new();
+            for (raw_id, val) in pairs {
+                let id = Id::from_raw(raw_id).ok_or(SaveError::Schema(
+                    SchemaErrorKind::InvalidZeroId {
+                        field: "backlog.text_args",
+                    },
+                ))?;
+                args_map.insert(id, val);
+            }
+            args_map
+        } else {
+            BTreeMap::new()
+        };
+
+        let voice = match map.remove("voice") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => {
+                let idx = parse_u32_value(&v, "backlog.voice")?;
+                Some(resolve_name_index(idx, index_to_id, "backlog.voice")?)
+            }
+        };
+
+        reject_unknown_fields(&map)?;
+        out.push(SavedBacklogEntry {
+            node,
+            speaker,
+            face,
+            text,
+            text_args,
+            voice,
+        });
+    }
+    Ok(out)
 }

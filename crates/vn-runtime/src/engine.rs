@@ -1616,8 +1616,27 @@ impl Engine {
         )?;
 
         let story_snap = self.story.to_snapshot();
+        let saved_backlog: Vec<vn_save::SavedBacklogEntry> = self
+            .backlog
+            .iter()
+            .map(|entry| vn_save::SavedBacklogEntry {
+                node: entry.node,
+                speaker: entry.speaker,
+                face: entry.face,
+                text: entry.text,
+                text_args: entry.text_args.clone(),
+                voice: entry.voice,
+            })
+            .collect();
         store
-            .save_run(slot, run_gen, &self.state, &story_snap, &self.interner)
+            .save_run_with_backlog(
+                slot,
+                run_gen,
+                &self.state,
+                &story_snap,
+                &saved_backlog,
+                &self.interner,
+            )
             .map_err(|source| RuntimeError::Save {
                 phase: StepPhase::Save,
                 source,
@@ -1663,6 +1682,7 @@ impl Engine {
 
         let loaded_state = outcome.data.state;
         let loaded_snap = outcome.data.story;
+        let loaded_backlog = outcome.data.backlog;
 
         // Every variable ID in the loaded state must belong to this game's known variable set.
         for (var_id, _) in loaded_state.iter() {
@@ -1727,6 +1747,20 @@ impl Engine {
         self.current_frame = restored_frame;
         self.rollback.clear();
         self.backlog.clear();
+        let cap = self.config.backlog_capacity;
+        if cap > 0 {
+            let skip = loaded_backlog.len().saturating_sub(cap);
+            for entry in loaded_backlog.into_iter().skip(skip) {
+                self.backlog.push_back(BacklogEntry {
+                    node: entry.node,
+                    speaker: entry.speaker,
+                    face: entry.face,
+                    text: entry.text,
+                    text_args: entry.text_args,
+                    voice: entry.voice,
+                });
+            }
+        }
 
         let entry = self.run_generations.entry(slot).or_insert(0);
         *entry = (*entry).max(outcome.generation);

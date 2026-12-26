@@ -59,6 +59,8 @@ pub struct ProjectSummary {
     pub default_locale: String,
     /// Relative path to `story.json` or `graph.json`.
     pub story_or_graph_file: String,
+    /// `true` when `project.json` declares `graph_file`, `false` for linear `story_file`.
+    pub is_graph_file: bool,
 }
 
 /// Result summary from exporting `.vnbundle` and `.vnpak` artifacts.
@@ -120,7 +122,9 @@ impl Workspace {
         let title_key = get_str("title_key").unwrap_or_default();
         let entry_label = get_str("entry_label").unwrap_or_default();
         let default_locale = get_str("default_locale").unwrap_or_else(|| "en".to_string());
-        let story_or_graph_file = get_str("graph_file")
+        let graph_file = get_str("graph_file");
+        let is_graph_file = graph_file.is_some();
+        let story_or_graph_file = graph_file
             .or_else(|| get_str("story_file"))
             .unwrap_or_else(|| "story.json".to_string());
         resolve_safe_relative_path(&root, &story_or_graph_file).map_err(|e| EditorError::Io {
@@ -179,6 +183,7 @@ impl Workspace {
                 entry_label,
                 default_locale,
                 story_or_graph_file,
+                is_graph_file,
             },
             i18n,
             graph,
@@ -341,6 +346,30 @@ impl Workspace {
         self.dirty_buffers.clear();
         self.diagnostics = validate_project(&self.root);
         Ok(written)
+    }
+
+    /// Atomically saves the visual [`GraphDoc`] back to the project's canonical
+    /// `story_file` or `graph_file` (never a side export file), updating the
+    /// cached text buffer and refreshing `vn-tools` validation diagnostics.
+    pub fn save_graph(&mut self) -> Result<PathBuf, EditorError> {
+        let rel = self.summary.story_or_graph_file.clone();
+        let target = resolve_safe_relative_path(&self.root, &rel).map_err(|e| EditorError::Io {
+            path: self.root.join(&rel),
+            message: format!("unsafe story/graph path '{rel}': {e}"),
+        })?;
+        let json = if self.summary.is_graph_file {
+            self.graph.to_graph_json()
+        } else {
+            self.graph.to_story_json()
+        };
+        write_atomic_bytes(&target, json.as_bytes()).map_err(|e| EditorError::Io {
+            path: target.clone(),
+            message: e.to_string(),
+        })?;
+        self.text_buffers.insert(rel.clone(), json);
+        self.dirty_buffers.remove(&rel);
+        self.diagnostics = validate_project(&self.root);
+        Ok(target)
     }
 
     /// Exports deterministic `.vnbundle` and `.vnpak` artifacts into `out_dir`.

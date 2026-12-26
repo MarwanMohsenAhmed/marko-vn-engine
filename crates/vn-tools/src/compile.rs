@@ -3019,12 +3019,16 @@ fn run_runtime_startup_check(
     // cross-catalog startup validation without duplicating its logic.
     let mut host_registry = HostRegistry::new();
     for decl in &raw.manifest.required_effects {
-        if decl.id.starts_with("std.") {
+        if decl.id.starts_with("std.") && decl.id != "std.run_rhai" {
             continue;
         }
         if let Some(eid) = interner.get(&decl.id) {
-            let _ =
-                host_registry.register_fn(eid, decl.arg_kind, |_ctx, _eff, _arg| Ok(Vec::new()));
+            if decl.arg_kind == vn_runtime::ArgKind::Named {
+                let _ = host_registry.register_named_fn(eid, |_ctx, _eff, _args| Ok(Vec::new()));
+            } else {
+                let _ = host_registry
+                    .register_fn(eid, decl.arg_kind, |_ctx, _eff, _arg| Ok(Vec::new()));
+            }
         }
     }
 

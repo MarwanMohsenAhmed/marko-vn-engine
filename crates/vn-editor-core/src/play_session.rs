@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use vn_core::{Id, Interner, Value};
 use vn_i18n::{Direction, Locale, Localizer};
-use vn_runtime::{Engine, EngineCommand, EngineConfig, EngineOutput, MinigameRegistry};
+use vn_runtime::{
+    ContentBundle, Engine, EngineCommand, EngineConfig, EngineOutput, MinigameRegistry,
+};
 use vn_story::{Frame, FrameKind};
 use vn_tools::{build_builtin_host_registry, CompiledProject};
 use vn_ui::{
@@ -39,14 +41,44 @@ pub struct PlaySession {
 
 impl PlaySession {
     /// Boots a live [`PlaySession`] from a compiled project and `localizer`.
+    ///
+    /// Automatically registers the sandboxed `std.run_rhai` host effect for inline
+    /// scripts. To also expose named project scripts from `scripts/*.rhai`, call
+    /// [`PlaySession::from_compiled_with_scripts`].
     pub fn from_compiled(
+        compiled: &CompiledProject,
+        localizer: Localizer,
+        locale: &str,
+        seed: u64,
+    ) -> Result<Self, PlayError> {
+        Self::from_compiled_with_scripts(compiled, localizer, locale, seed, BTreeMap::new())
+    }
+
+    /// Boots a live [`PlaySession`] from a compiled project, `localizer`, and named
+    /// Rhai `scripts` table, registering both standard built-in host effects and
+    /// `std.run_rhai` so editor preview and standalone `vn-app` share identical runtime
+    /// behavior.
+    pub fn from_compiled_with_scripts(
         compiled: &CompiledProject,
         mut localizer: Localizer,
         locale: &str,
         seed: u64,
+        scripts: BTreeMap<String, String>,
     ) -> Result<Self, PlayError> {
-        let hosts = build_builtin_host_registry(compiled);
-        let bundle = compiled.to_content_bundle(hosts, MinigameRegistry::new());
+        let mut hosts = build_builtin_host_registry(compiled);
+        let mut interner = compiled.interner.clone();
+        crate::rhai_host::register_rhai_host(&mut hosts, &mut interner, scripts)
+            .map_err(|e| PlayError(format!("rhai host init: {e}")))?;
+        let bundle = ContentBundle::builder(compiled.program.clone(), interner)
+            .actors(compiled.actors.clone())
+            .world(compiled.world.clone())
+            .sim(compiled.sim.clone())
+            .achievements(compiled.achievements.clone())
+            .external_vars(compiled.external_vars.clone())
+            .required_effects(compiled.required_effects.clone())
+            .host_registry(hosts)
+            .minigame_registry(MinigameRegistry::new())
+            .build();
         let mut engine = Engine::new(bundle, EngineConfig::default(), seed)
             .map_err(|e| PlayError(format!("engine init: {e}")))?;
         let active_locale = Locale::new(locale);
@@ -347,8 +379,9 @@ impl PlaySession {
         code: &str,
         commit: bool,
     ) -> Result<vn_script::ScriptOutput, PlayError> {
-        let snap = crate::rhai_host::build_script_snapshot(
+        let snap = crate::rhai_host::build_script_snapshot_with_sim(
             self.engine.state(),
+            self.engine.sim(),
             self.engine.interner(),
             self.engine.state_hash(),
         );
@@ -357,80 +390,29 @@ impl PlaySession {
             return Ok(output);
         }
 
-        // Pre-validate all target variable IDs before mutating any state so partial writes
-        // cannot occur on error.
-        let mut resolved: Vec<(Id, Value)> = Vec::with_capacity(output.mutations.len());
-        let interner = self.engine.interner();
-        for m in &output.mutations {
-            let (var_name, next_val) = match m {
-                vn_script::ScriptMutation::SetVar { name, value } => (
-                    name.clone(),
-                    crate::rhai_host::script_value_to_vn(value.clone()),
-                ),
-                vn_script::ScriptMutation::AddVar { name, delta } => {
-                    let id = interner
-                        .get(name)
-                        .ok_or_else(|| PlayError(format!("unknown variable '{name}'")))?;
-                    let cur = match self.engine.state().get(id) {
-                        Some(Value::Int(i)) => *i,
-                        None => 0,
-                        Some(other) => {
-                            return Err(PlayError(format!(
-                                "variable '{name}' is not an integer: {other:?}"
-                            )));
-                        }
-                    };
-                    let sum = cur
-                        .checked_add(*delta)
-                        .ok_or_else(|| PlayError(format!("overflow adding to '{name}'")))?;
-                    (name.clone(), Value::Int(sum))
-                }
-                vn_script::ScriptMutation::AddCurrency { currency, delta } => {
-                    let var_name = format!("{currency}_bal");
-                    let id = interner
-                        .get(&var_name)
-                        .ok_or_else(|| PlayError(format!("unknown currency var '{var_name}'")))?;
-                    let cur = match self.engine.state().get(id) {
-                        Some(Value::Int(i)) => *i,
-                        None => 0,
-                        Some(other) => {
-                            return Err(PlayError(format!(
-                                "currency var '{var_name}' is not an integer: {other:?}"
-                            )));
-                        }
-                    };
-                    let sum = cur
-                        .checked_add(*delta)
-                        .ok_or_else(|| PlayError(format!("overflow on '{var_name}'")))?;
-                    (var_name, Value::Int(sum))
-                }
-                vn_script::ScriptMutation::GiveItem { item, count } => {
-                    let var_name = format!("{item}_count");
-                    let id = interner
-                        .get(&var_name)
-                        .ok_or_else(|| PlayError(format!("unknown item var '{var_name}'")))?;
-                    let cur = match self.engine.state().get(id) {
-                        Some(Value::Int(i)) => *i,
-                        None => 0,
-                        Some(other) => {
-                            return Err(PlayError(format!(
-                                "item var '{var_name}' is not an integer: {other:?}"
-                            )));
-                        }
-                    };
-                    let sum = cur
-                        .checked_add(*count)
-                        .ok_or_else(|| PlayError(format!("overflow on '{var_name}'")))?;
-                    (var_name, Value::Int(sum))
-                }
-            };
-            let var_id = interner
-                .get(&var_name)
-                .ok_or_else(|| PlayError(format!("unknown variable '{var_name}'")))?;
-            resolved.push((var_id, next_val));
-        }
+        // Apply all buffered mutations sequentially on a trial GameState clone using the
+        // exact same SimCatalog + Interner rules as `std.run_rhai`, guaranteeing cumulative
+        // updates work and any failure leaves live state untouched.
+        let committed = crate::rhai_host::apply_script_mutations_transactional(
+            self.engine.state(),
+            self.engine.sim(),
+            self.engine.interner(),
+            &output.mutations,
+        )
+        .map_err(PlayError)?;
 
-        for (id, val) in resolved {
+        let changes: Vec<(Id, Value)> = committed
+            .iter()
+            .filter_map(|(id, val)| {
+                if self.engine.state().get(id) != Some(val) {
+                    Some((id, val.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for (id, val) in changes {
             self.engine
                 .set_var_override(id, val)
                 .map_err(|e| PlayError(e.to_string()))?;

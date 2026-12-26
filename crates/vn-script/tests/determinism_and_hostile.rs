@@ -99,3 +99,28 @@ fn rng_range_full_i64_and_extreme_bounds_never_div_zero_or_overflow() {
     let inv = eval_script("rng_range(10, 3)", &snap).expect("inverted bounds");
     assert_eq!(inv.value, ScriptValue::Int(10));
 }
+
+#[test]
+fn print_debug_are_noops_and_eval_is_disabled() {
+    let snap = ScriptSnapshot::default();
+
+    // `print` and `debug` are silenced no-ops (no stdout side effects).
+    let out = eval_script(
+        r#"
+        print("should_not_emit_stdout");
+        debug("should_not_emit_debug");
+        42
+    "#,
+        &snap,
+    )
+    .expect("print/debug no-ops should succeed cleanly");
+    assert_eq!(out.value, ScriptValue::Int(42));
+    assert!(out.mutations.is_empty());
+
+    // `eval` is disabled at compile time.
+    let eval_err = eval_script(r#"eval("1 + 1")"#, &snap).expect_err("eval must be disabled");
+    assert!(
+        matches!(eval_err, ScriptError::Compile(_)),
+        "expected compile error for disabled eval, got {eval_err:?}"
+    );
+}

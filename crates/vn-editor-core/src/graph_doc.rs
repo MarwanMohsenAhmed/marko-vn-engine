@@ -83,6 +83,8 @@ pub struct GraphDoc {
     pub edges: Vec<GraphEdge>,
     /// Graph validation issues detected locally for instant UI highlighting.
     pub warnings: Vec<String>,
+    /// Reasons recorded when menu options failed target resolution during parsing.
+    unresolved_menu_targets: BTreeMap<(String, usize), String>,
 }
 
 impl GraphDoc {
@@ -168,6 +170,7 @@ impl GraphDoc {
         // 2. Parse nodes.
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
+        let mut unresolved_menu_targets: BTreeMap<(String, usize), String> = BTreeMap::new();
         let mut node_has_coords = false;
 
         let raw_nodes = root
@@ -181,8 +184,15 @@ impl GraphDoc {
             };
             let id = obj_str(obj, "id").unwrap_or_else(|| format!("node_{idx}"));
             let kind = obj_str(obj, "kind").unwrap_or_else(|| "unknown".to_string());
-            let x = obj_f32(obj, "x");
-            let y = obj_f32(obj, "y");
+            let is_cue = kind == "cue";
+            // Editor canvas coordinates are namespaced as `editor_x`/`editor_y`.
+            // Legacy bare `x`/`y` are treated as canvas coords only on non-cue nodes;
+            // on `cue` nodes (`cue:show`), bare `x`/`y` are gameplay stage coordinates
+            // and must stay in `raw_fields` untouched and never suppress `auto_layout`.
+            let x =
+                obj_f32(obj, "editor_x").or_else(|| if is_cue { None } else { obj_f32(obj, "x") });
+            let y =
+                obj_f32(obj, "editor_y").or_else(|| if is_cue { None } else { obj_f32(obj, "y") });
             if x.is_some() || y.is_some() {
                 node_has_coords = true;
             }
@@ -191,9 +201,11 @@ impl GraphDoc {
             let (primary, secondary, text_key, option_keys) = extract_node_display(&kind, obj);
             let mut raw_fields = BTreeMap::new();
             for (k, entry) in obj {
-                if matches!(k.as_str(), "id" | "kind" | "x" | "y" | "comment")
-                    || (kind == "menu" && k == "options")
-                {
+                let is_editor_field = matches!(
+                    k.as_str(),
+                    "id" | "kind" | "editor_x" | "editor_y" | "comment"
+                ) || (!is_cue && matches!(k.as_str(), "x" | "y"));
+                if is_editor_field || (kind == "menu" && k == "options") {
                     continue;
                 }
                 raw_fields.insert(k.clone(), encode_json_value(&entry.value.value));
@@ -224,33 +236,43 @@ impl GraphDoc {
                             for (oi, opt) in opts.iter().enumerate() {
                                 if let Some(opt_obj) = opt.as_object() {
                                     let label = obj_str(opt_obj, "label_key").unwrap_or_default();
-                                    if let Some(target_lbl) = obj_str(opt_obj, "target") {
-                                        if let Some(to) = label_to_node.get(&target_lbl) {
-                                            let mut edge_raw = BTreeMap::new();
+                                    let mut edge_raw = BTreeMap::new();
+                                    let target_lbl_opt = obj_str(opt_obj, "target");
+                                    let resolved_to = if let Some(ref target_lbl) = target_lbl_opt {
+                                        edge_raw.insert(
+                                            "target_label".to_string(),
+                                            encode_json_str(target_lbl),
+                                        );
+                                        label_to_node.get(target_lbl).cloned()
+                                    } else {
+                                        next_node.clone()
+                                    };
+                                    if let Some(to) = resolved_to {
+                                        if let Some(c) = opt_obj.get("condition") {
                                             edge_raw.insert(
-                                                "target_label".to_string(),
-                                                encode_json_str(&target_lbl),
+                                                "condition".to_string(),
+                                                encode_json_value(&c.value.value),
                                             );
-                                            if let Some(c) = opt_obj.get("condition") {
-                                                edge_raw.insert(
-                                                    "condition".to_string(),
-                                                    encode_json_value(&c.value.value),
-                                                );
-                                            }
-                                            if let Some(ef) = opt_obj.get("effects") {
-                                                edge_raw.insert(
-                                                    "effects".to_string(),
-                                                    encode_json_value(&ef.value.value),
-                                                );
-                                            }
-                                            edges.push(GraphEdge {
-                                                from: id.clone(),
-                                                from_port: GraphPort::Option(oi),
-                                                to: to.clone(),
-                                                label,
-                                                raw_fields: edge_raw,
-                                            });
                                         }
+                                        if let Some(ef) = opt_obj.get("effects") {
+                                            edge_raw.insert(
+                                                "effects".to_string(),
+                                                encode_json_value(&ef.value.value),
+                                            );
+                                        }
+                                        edges.push(GraphEdge {
+                                            from: id.clone(),
+                                            from_port: GraphPort::Option(oi),
+                                            to,
+                                            label,
+                                            raw_fields: edge_raw,
+                                        });
+                                    } else {
+                                        let reason = match target_lbl_opt {
+                                            Some(lbl) => format!("unresolved target label '{lbl}'"),
+                                            None => "no fallthrough next node".to_string(),
+                                        };
+                                        unresolved_menu_targets.insert((id.clone(), oi), reason);
                                     }
                                 }
                             }
@@ -382,7 +404,7 @@ impl GraphDoc {
                         GraphPort::Branch(port_str)
                     };
                     let mut edge_raw = BTreeMap::new();
-                    for field in ["condition", "effects", "target_label"] {
+                    for field in ["condition", "effects", "target_label", "comment"] {
                         if let Some(entry) = eo.get(field) {
                             edge_raw
                                 .insert(field.to_string(), encode_json_value(&entry.value.value));
@@ -404,6 +426,7 @@ impl GraphDoc {
             nodes,
             edges,
             warnings: Vec::new(),
+            unresolved_menu_targets,
         };
         if !node_has_coords {
             doc.auto_layout(entry_label);
@@ -501,6 +524,30 @@ impl GraphDoc {
                 ));
             }
         }
+        for n in &self.nodes {
+            if n.kind != "menu" {
+                continue;
+            }
+            for (oi, label_key) in n.option_keys.iter().enumerate() {
+                let connected = self
+                    .edges
+                    .iter()
+                    .any(|e| e.from == n.id && e.from_port == GraphPort::Option(oi));
+                if !connected {
+                    if let Some(reason) = self.unresolved_menu_targets.get(&(n.id.clone(), oi)) {
+                        self.warnings.push(format!(
+                            "[GRAPH_UNRESOLVED_MENU_OPTION] menu node '{}' option {oi} ('{label_key}') has {reason} and will be omitted on export",
+                            n.id
+                        ));
+                    } else {
+                        self.warnings.push(format!(
+                            "[GRAPH_UNRESOLVED_MENU_OPTION] menu node '{}' option {oi} ('{label_key}') has no connected target and will be omitted on export",
+                            n.id
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     /// Returns the labels targeting `node_id`.
@@ -548,12 +595,24 @@ impl GraphDoc {
         }
         self.edges.retain(|e| e.from != node_id && e.to != node_id);
         self.labels.retain(|l| l.target != node_id);
+        self.unresolved_menu_targets
+            .retain(|(nid, _), _| nid != node_id);
         self.validate_local();
         true
     }
 
     /// Connects `(from, from_port) -> to`, replacing any existing edge on the same output port.
     pub fn connect_edge(&mut self, from: &str, from_port: GraphPort, to: &str, label: String) {
+        if let GraphPort::Option(idx) = from_port {
+            self.unresolved_menu_targets
+                .remove(&(from.to_string(), idx));
+            if let Some(node) = self.nodes.iter_mut().find(|n| n.id == from) {
+                if idx >= node.option_keys.len() {
+                    node.option_keys.resize(idx + 1, String::new());
+                }
+                node.option_keys[idx] = label.clone();
+            }
+        }
         self.edges
             .retain(|e| !(e.from == from && e.from_port == from_port));
         self.edges.push(GraphEdge {
@@ -579,12 +638,16 @@ impl GraphDoc {
     }
 
     /// Serializes the graph as deterministic `vn-tools`-compilable `graph.json`
-    /// (`labels` object, `nodes` preserving instruction fields + `x`/`y`/`comment`,
-    /// and `next`/`option` `edges` with `to_port: "in"`).
+    /// (`labels` object sorted by name, `nodes` preserving instruction fields +
+    /// `editor_x`/`editor_y`/`comment`, and deterministically ordered `next`/`option` `edges`
+    /// with `to_port: "in"`).
     #[must_use]
     pub fn to_graph_json(&self) -> String {
+        let mut sorted_labels: Vec<&GraphLabel> = self.labels.iter().collect();
+        sorted_labels.sort_by(|a, b| a.name.cmp(&b.name));
+
         let mut out = String::from("{\n  \"labels\": {\n");
-        for (i, l) in self.labels.iter().enumerate() {
+        for (i, l) in sorted_labels.iter().enumerate() {
             out.push_str("    ");
             write_json_str(&mut out, &l.name);
             out.push_str(": ");
@@ -602,12 +665,18 @@ impl GraphDoc {
                 }
                 out.push_str("]}");
             }
-            if i + 1 < self.labels.len() {
+            if i + 1 < sorted_labels.len() {
                 out.push(',');
             }
             out.push('\n');
         }
         out.push_str("  },\n  \"nodes\": [\n");
+        let node_order: BTreeMap<&str, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.as_str(), i))
+            .collect();
         for (i, n) in self.nodes.iter().enumerate() {
             out.push_str("    {\"id\": ");
             write_json_str(&mut out, &n.id);
@@ -615,7 +684,7 @@ impl GraphDoc {
             write_json_str(&mut out, &n.kind);
             if n.raw_fields.is_empty() {
                 if n.kind == "say" || n.kind == "menu" {
-                    if let Some(ref tk) = n.text_key {
+                    if let Some(tk) = n.text_key.as_deref().filter(|s| !s.is_empty()) {
                         out.push_str(", \"text\": ");
                         write_json_str(&mut out, tk);
                     }
@@ -632,7 +701,11 @@ impl GraphDoc {
                     out.push_str(encoded_val);
                 }
             }
-            out.push_str(&format!(", \"x\": {:.1}, \"y\": {:.1}", n.x, n.y));
+            out.push_str(&format!(
+                ", \"editor_x\": {}, \"editor_y\": {}",
+                finite_f32(n.x),
+                finite_f32(n.y)
+            ));
             if !n.comment.is_empty() {
                 out.push_str(", \"comment\": ");
                 write_json_str(&mut out, &n.comment);
@@ -644,11 +717,32 @@ impl GraphDoc {
             out.push('\n');
         }
         out.push_str("  ],\n  \"edges\": [\n");
-        let export_edges: Vec<&GraphEdge> = self
+        let mut export_edges: Vec<&GraphEdge> = self
             .edges
             .iter()
             .filter(|e| matches!(e.from_port, GraphPort::Next | GraphPort::Option(_)))
             .collect();
+        export_edges.sort_by(|a, b| {
+            let oa = node_order
+                .get(a.from.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let ob = node_order
+                .get(b.from.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let pa = match a.from_port {
+                GraphPort::Next => (0usize, 0usize),
+                GraphPort::Option(idx) => (1usize, idx),
+                GraphPort::Branch(_) => (2usize, 0usize),
+            };
+            let pb = match b.from_port {
+                GraphPort::Next => (0usize, 0usize),
+                GraphPort::Option(idx) => (1usize, idx),
+                GraphPort::Branch(_) => (2usize, 0usize),
+            };
+            (oa, a.from.as_str(), pa, a.to.as_str()).cmp(&(ob, b.from.as_str(), pb, b.to.as_str()))
+        });
         for (i, e) in export_edges.iter().enumerate() {
             out.push_str("    {\"from\": ");
             write_json_str(&mut out, &e.from);
@@ -681,15 +775,220 @@ impl GraphDoc {
         out
     }
 
-    /// Serializes layout metadata (`x`, `y`, `comment`) as deterministic JSON.
+    /// Serializes the graph as deterministic `vn-tools`-compilable linear `story.json`,
+    /// preserving `labels`, `menu` `options` (including `condition`, `effects`, `target`),
+    /// all instruction fields, and editor `editor_x`/`editor_y`/`comment` metadata.
+    #[must_use]
+    pub fn to_story_json(&self) -> String {
+        // 1. Linearize nodes along `Next` chains while preserving original order for
+        //    already-linear stories and honoring any rewired `Next` edges.
+        let mut next_edge: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut incoming_next: BTreeSet<&str> = BTreeSet::new();
+        for e in &self.edges {
+            if e.from_port == GraphPort::Next && !next_edge.contains_key(e.from.as_str()) {
+                next_edge.insert(e.from.as_str(), e.to.as_str());
+                incoming_next.insert(e.to.as_str());
+            }
+        }
+        let id_to_node: BTreeMap<&str, &GraphNode> =
+            self.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut ordered_nodes: Vec<&GraphNode> = Vec::with_capacity(self.nodes.len());
+        let mut emitted: BTreeSet<&str> = BTreeSet::new();
+
+        for node in &self.nodes {
+            if incoming_next.contains(node.id.as_str()) || emitted.contains(node.id.as_str()) {
+                continue;
+            }
+            let mut cur = Some(node.id.as_str());
+            while let Some(nid) = cur {
+                if !emitted.insert(nid) {
+                    break;
+                }
+                if let Some(n) = id_to_node.get(nid) {
+                    ordered_nodes.push(n);
+                }
+                cur = next_edge.get(nid).copied();
+            }
+        }
+        for node in &self.nodes {
+            if emitted.insert(node.id.as_str()) {
+                ordered_nodes.push(node);
+            }
+        }
+
+        // 2. Collect labels in a deterministic BTreeMap and index node -> label.
+        let mut labels_map: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+        for l in &self.labels {
+            labels_map.insert(l.name.clone(), (l.target.clone(), l.params.clone()));
+        }
+        let mut node_to_label: BTreeMap<String, String> = BTreeMap::new();
+        for (name, (target, _)) in &labels_map {
+            node_to_label
+                .entry(target.clone())
+                .or_insert_with(|| name.clone());
+        }
+
+        // 3. Reconstruct `menu` options in deterministic `Option(idx)` order and
+        //    synthesize a target label if an option was rewired to an unlabeled node.
+        type MenuOptionExport<'a> = (usize, &'a GraphEdge, Option<String>);
+        let mut menu_options: BTreeMap<&str, Vec<MenuOptionExport<'_>>> = BTreeMap::new();
+        for (pos, node) in ordered_nodes.iter().enumerate() {
+            if node.kind != "menu" {
+                continue;
+            }
+            let next_id = ordered_nodes.get(pos + 1).map(|n| n.id.as_str());
+            let mut opts: Vec<(usize, &GraphEdge)> = self
+                .edges
+                .iter()
+                .filter_map(|e| match e.from_port {
+                    GraphPort::Option(idx) if e.from == node.id => Some((idx, e)),
+                    _ => None,
+                })
+                .collect();
+            opts.sort_by_key(|(idx, _)| *idx);
+
+            let mut resolved = Vec::with_capacity(opts.len());
+            for (idx, edge) in opts {
+                let raw_target_lbl = edge
+                    .raw_fields
+                    .get("target_label")
+                    .and_then(|raw| parse_json_str("target_label", raw).ok())
+                    .and_then(|j| j.as_str().map(ToOwned::to_owned));
+
+                let target_lbl = if let Some(lbl) = raw_target_lbl {
+                    if labels_map.get(&lbl).is_some_and(|(t, _)| t == &edge.to) {
+                        Some(lbl)
+                    } else if let Some(existing) = node_to_label.get(&edge.to) {
+                        Some(existing.clone())
+                    } else {
+                        let synth = synthesize_label(&edge.to, &mut labels_map, &mut node_to_label);
+                        Some(synth)
+                    }
+                } else if next_id == Some(edge.to.as_str()) {
+                    None
+                } else if let Some(existing) = node_to_label.get(&edge.to) {
+                    Some(existing.clone())
+                } else {
+                    let synth = synthesize_label(&edge.to, &mut labels_map, &mut node_to_label);
+                    Some(synth)
+                };
+
+                resolved.push((idx, edge, target_lbl));
+            }
+            menu_options.insert(node.id.as_str(), resolved);
+        }
+
+        // 4. Emit deterministic story.json.
+        let mut out = String::from("{\n  \"labels\": {\n");
+        let label_len = labels_map.len();
+        for (i, (name, (target, params))) in labels_map.iter().enumerate() {
+            out.push_str("    ");
+            write_json_str(&mut out, name);
+            out.push_str(": ");
+            if params.is_empty() {
+                write_json_str(&mut out, target);
+            } else {
+                out.push_str("{\"target\": ");
+                write_json_str(&mut out, target);
+                out.push_str(", \"params\": [");
+                for (pi, p) in params.iter().enumerate() {
+                    if pi > 0 {
+                        out.push_str(", ");
+                    }
+                    write_json_str(&mut out, p);
+                }
+                out.push_str("]}");
+            }
+            if i + 1 < label_len {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  },\n  \"nodes\": [\n");
+        for (i, n) in ordered_nodes.iter().enumerate() {
+            out.push_str("    {\"id\": ");
+            write_json_str(&mut out, &n.id);
+            out.push_str(", \"kind\": ");
+            write_json_str(&mut out, &n.kind);
+            if n.raw_fields.is_empty() {
+                if n.kind == "say" || n.kind == "menu" {
+                    if let Some(tk) = n.text_key.as_deref().filter(|s| !s.is_empty()) {
+                        out.push_str(", \"text\": ");
+                        write_json_str(&mut out, tk);
+                    }
+                    if n.kind == "say" && !n.secondary.is_empty() {
+                        out.push_str(", \"speaker\": ");
+                        write_json_str(&mut out, &n.secondary);
+                    }
+                }
+            } else {
+                for (k, encoded_val) in &n.raw_fields {
+                    out.push_str(", ");
+                    write_json_str(&mut out, k);
+                    out.push_str(": ");
+                    out.push_str(encoded_val);
+                }
+            }
+            if n.kind == "menu" {
+                out.push_str(", \"options\": [");
+                if let Some(opts) = menu_options.get(n.id.as_str()) {
+                    for (oi, (_, edge, target_lbl)) in opts.iter().enumerate() {
+                        if oi > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str("{\"label_key\": ");
+                        write_json_str(&mut out, &edge.label);
+                        if let Some(cond) = edge.raw_fields.get("condition") {
+                            out.push_str(", \"condition\": ");
+                            out.push_str(cond);
+                        }
+                        if let Some(effs) = edge.raw_fields.get("effects") {
+                            out.push_str(", \"effects\": ");
+                            out.push_str(effs);
+                        }
+                        if let Some(tgt) = target_lbl {
+                            out.push_str(", \"target\": ");
+                            write_json_str(&mut out, tgt);
+                        }
+                        out.push('}');
+                    }
+                }
+                out.push(']');
+            }
+            out.push_str(&format!(
+                ", \"editor_x\": {}, \"editor_y\": {}",
+                finite_f32(n.x),
+                finite_f32(n.y)
+            ));
+            if !n.comment.is_empty() {
+                out.push_str(", \"comment\": ");
+                write_json_str(&mut out, &n.comment);
+            }
+            out.push('}');
+            if i + 1 < ordered_nodes.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  ]\n}\n");
+        out
+    }
+
+    /// Serializes layout metadata (`x`, `y`, `comment`) as deterministic JSON sorted by node ID.
     #[must_use]
     pub fn export_layout_json(&self) -> String {
+        let mut sorted: Vec<&GraphNode> = self.nodes.iter().collect();
+        sorted.sort_by(|a, b| a.id.cmp(&b.id));
         let mut out = String::from("{\n  \"nodes\": {\n");
-        let len = self.nodes.len();
-        for (i, n) in self.nodes.iter().enumerate() {
+        let len = sorted.len();
+        for (i, n) in sorted.iter().enumerate() {
             out.push_str("    ");
             write_json_str(&mut out, &n.id);
-            out.push_str(&format!(": {{\"x\": {:.1}, \"y\": {:.1}", n.x, n.y));
+            out.push_str(&format!(
+                ": {{\"x\": {}, \"y\": {}",
+                finite_f32(n.x),
+                finite_f32(n.y)
+            ));
             if !n.comment.is_empty() {
                 out.push_str(", \"comment\": ");
                 write_json_str(&mut out, &n.comment);
@@ -723,7 +1022,13 @@ fn write_json_value(out: &mut String, val: &JsonValue) {
         JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         JsonValue::Number(JsonNumber::Int(i)) => out.push_str(&i.to_string()),
         JsonValue::Number(JsonNumber::UInt(u)) => out.push_str(&u.to_string()),
-        JsonValue::Number(JsonNumber::Float(f)) => out.push_str(&format!("{f}")),
+        JsonValue::Number(JsonNumber::Float(f)) => {
+            if f.is_finite() {
+                out.push_str(&format!("{f}"));
+            } else {
+                out.push('0');
+            }
+        }
         JsonValue::Str(s) => write_json_str(out, s),
         JsonValue::Array(arr) => {
             out.push('[');
@@ -839,4 +1144,29 @@ fn extract_node_display(
         ),
         _ => (String::new(), kind.to_string(), None, Vec::new()),
     }
+}
+
+fn finite_f32(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn synthesize_label(
+    target_node: &str,
+    labels_map: &mut BTreeMap<String, (String, Vec<String>)>,
+    node_to_label: &mut BTreeMap<String, String>,
+) -> String {
+    let base = format!("__graph_target_{target_node}");
+    let mut candidate = base.clone();
+    let mut suffix = 1usize;
+    while labels_map.contains_key(&candidate) {
+        candidate = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    labels_map.insert(candidate.clone(), (target_node.to_string(), Vec::new()));
+    node_to_label.insert(target_node.to_string(), candidate.clone());
+    candidate
 }

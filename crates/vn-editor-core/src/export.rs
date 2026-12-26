@@ -253,20 +253,28 @@ pub fn audit_project_assets(project_root: &Path, limits: &BudgetLimits) -> Budge
     }
 
     // Check actor doll layer caps from catalogs/actors.json.
-    if let Ok(cats) = CatalogsDoc::load_from_project(project_root) {
-        for actor in &cats.actors {
-            for outfit in &actor.outfits {
-                if outfit.layers.len() > limits.max_doll_layers {
-                    report.violations.push(format!(
-                        "Actor '{}' outfit '{}' has {} layers (cap is {})",
-                        actor.id,
-                        outfit.id,
-                        outfit.layers.len(),
-                        limits.max_doll_layers
-                    ));
+    match CatalogsDoc::load_from_project(project_root) {
+        Ok(cats) => {
+            for actor in &cats.actors {
+                for outfit in &actor.outfits {
+                    if outfit.layers.len() > limits.max_doll_layers {
+                        report.violations.push(format!(
+                            "Actor '{}' outfit '{}' has {} layers (cap is {})",
+                            actor.id,
+                            outfit.id,
+                            outfit.layers.len(),
+                            limits.max_doll_layers
+                        ));
+                    }
                 }
             }
         }
+        Err(EditorError::Io { path, message }) => {
+            report
+                .violations
+                .push(format!("catalogs ({}): {message}", path.display()));
+        }
+        Err(_) => {}
     }
 
     report
@@ -324,9 +332,11 @@ pub fn export_windows_bundle(
         message: e.to_string(),
     })?;
     let bat_path = out_dir.join("launch.bat");
-    std::fs::write(&bat_path, "@echo off\r\nvn-app.exe .\r\n").map_err(|e| EditorError::Io {
-        path: bat_path,
-        message: e.to_string(),
+    vn_tools::write_atomic_bytes(&bat_path, b"@echo off\r\nvn-app.exe .\r\n").map_err(|e| {
+        EditorError::Io {
+            path: bat_path,
+            message: e.to_string(),
+        }
     })?;
 
     Ok(WindowsExportReport {
@@ -404,7 +414,7 @@ pub fn export_web_pack(
     let report = export_windows_bundle(ws, out_dir, None, limits)?;
     let html = format_web_index_html(&ws.summary().default_locale, &ws.summary().game_id);
     let html_path = out_dir.join("index.html");
-    std::fs::write(&html_path, html).map_err(|e| EditorError::Io {
+    vn_tools::write_atomic_bytes(&html_path, html.as_bytes()).map_err(|e| EditorError::Io {
         path: html_path,
         message: e.to_string(),
     })?;
@@ -428,7 +438,7 @@ pub fn export_android_pack(
     })?;
     let script = "# Requires Android SDK + cargo-ndk / gradle configured.\r\ncargo check --workspace --exclude vn-editor-app --exclude vn-app --target aarch64-linux-android\r\n";
     let ps_path = out_dir.join("build-apk.ps1");
-    std::fs::write(&ps_path, script).map_err(|e| EditorError::Io {
+    vn_tools::write_atomic_bytes(&ps_path, script.as_bytes()).map_err(|e| EditorError::Io {
         path: ps_path,
         message: e.to_string(),
     })?;

@@ -519,7 +519,7 @@ impl ThemeDoc {
             fmt(self.text),
             fmt(self.accent),
             fmt(self.button),
-            self.border_width
+            finite_f32(self.border_width)
         )
     }
 }
@@ -693,13 +693,22 @@ fn encode_node(out: &mut String, node: &UiNodeDoc, indent: usize) {
         },
     );
     out.push_str(",\n");
-    out.push_str(&format!("{inner}\"size\": {:.2},\n", node.size_val));
+    out.push_str(&format!(
+        "{inner}\"size\": {:.2},\n",
+        finite_f32(node.size_val)
+    ));
     if node.is_container() {
-        out.push_str(&format!("{inner}\"padding\": {:.1},\n", node.padding));
-        out.push_str(&format!("{inner}\"gap\": {:.1},\n", node.gap));
+        out.push_str(&format!(
+            "{inner}\"padding\": {:.1},\n",
+            finite_f32(node.padding)
+        ));
+        out.push_str(&format!("{inner}\"gap\": {:.1},\n", finite_f32(node.gap)));
     }
     if node.kind == "panel" {
-        out.push_str(&format!("{inner}\"radius\": {:.1},\n", node.radius));
+        out.push_str(&format!(
+            "{inner}\"radius\": {:.1},\n",
+            finite_f32(node.radius)
+        ));
     }
     if matches!(
         node.kind.as_str(),
@@ -717,7 +726,10 @@ fn encode_node(out: &mut String, node: &UiNodeDoc, indent: usize) {
         out.push_str(",\n");
     }
     if node.kind == "label" {
-        out.push_str(&format!("{inner}\"font_size\": {:.1},\n", node.font_size));
+        out.push_str(&format!(
+            "{inner}\"font_size\": {:.1},\n",
+            finite_f32(node.font_size)
+        ));
         out.push_str(&inner);
         out.push_str("\"align\": ");
         write_json_str(out, &node.align);
@@ -739,12 +751,16 @@ fn encode_node(out: &mut String, node: &UiNodeDoc, indent: usize) {
         out.push_str(&format!("{inner}\"checked\": {},\n", node.checked));
     }
     if matches!(node.kind.as_str(), "slider" | "progress_bar") {
-        out.push_str(&format!("{inner}\"value\": {:.3},\n", node.value));
+        out.push_str(&format!(
+            "{inner}\"value\": {:.3},\n",
+            finite_f32(node.value)
+        ));
     }
     if node.kind == "slider" {
         out.push_str(&format!(
             "{inner}\"min\": {:.2},\n{inner}\"max\": {:.2},\n",
-            node.min, node.max
+            finite_f32(node.min),
+            finite_f32(node.max)
         ));
     }
     out.push_str(&inner);
@@ -785,4 +801,12 @@ fn obj_f32(obj: &BTreeMap<String, SpannedEntry>, key: &str) -> Option<f32> {
         JsonValue::Number(JsonNumber::Float(f)) if f.is_finite() => Some(f as f32),
         _ => None,
     })
+}
+
+fn finite_f32(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
 }

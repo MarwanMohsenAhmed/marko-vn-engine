@@ -146,11 +146,13 @@ pub struct CatalogsDoc {
 
 impl CatalogsDoc {
     /// Loads all present catalog files from `<project_root>/catalogs/`.
+    ///
+    /// Every catalog path is validated through `vn_tools::resolve_safe_relative_path`
+    /// so symlinks or traversal segments cannot escape `root`.
     pub fn load_from_project(root: &Path) -> Result<Self, EditorError> {
         let mut doc = Self::default();
-        let cat = root.join("catalogs");
 
-        if let Ok(raw) = std::fs::read_to_string(cat.join("actors.json")) {
+        if let Some(raw) = read_optional_catalog(root, "catalogs/actors.json")? {
             let json = parse_json_str("catalogs/actors.json", &raw).map_err(|d| {
                 EditorError::Parse(format!("{}:{}: {}", d.line, d.column, d.message))
             })?;
@@ -239,7 +241,7 @@ impl CatalogsDoc {
             }
         }
 
-        if let Ok(raw) = std::fs::read_to_string(cat.join("world.json")) {
+        if let Some(raw) = read_optional_catalog(root, "catalogs/world.json")? {
             let json = parse_json_str("catalogs/world.json", &raw).map_err(|d| {
                 EditorError::Parse(format!("{}:{}: {}", d.line, d.column, d.message))
             })?;
@@ -285,7 +287,7 @@ impl CatalogsDoc {
             }
         }
 
-        if let Ok(raw) = std::fs::read_to_string(cat.join("sim.json")) {
+        if let Some(raw) = read_optional_catalog(root, "catalogs/sim.json")? {
             let json = parse_json_str("catalogs/sim.json", &raw).map_err(|d| {
                 EditorError::Parse(format!("{}:{}: {}", d.line, d.column, d.message))
             })?;
@@ -330,7 +332,7 @@ impl CatalogsDoc {
             }
         }
 
-        if let Ok(raw) = std::fs::read_to_string(cat.join("achievements.json")) {
+        if let Some(raw) = read_optional_catalog(root, "catalogs/achievements.json")? {
             let json = parse_json_str("catalogs/achievements.json", &raw).map_err(|d| {
                 EditorError::Parse(format!("{}:{}: {}", d.line, d.column, d.message))
             })?;
@@ -547,7 +549,13 @@ fn write_pretty_json(out: &mut String, val: &JsonValue, indent: usize) {
         JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         JsonValue::Number(JsonNumber::Int(i)) => out.push_str(&i.to_string()),
         JsonValue::Number(JsonNumber::UInt(u)) => out.push_str(&u.to_string()),
-        JsonValue::Number(JsonNumber::Float(f)) => out.push_str(&format!("{f}")),
+        JsonValue::Number(JsonNumber::Float(f)) => {
+            if f.is_finite() {
+                out.push_str(&format!("{f}"));
+            } else {
+                out.push('0');
+            }
+        }
         JsonValue::Str(s) => write_json_str(out, s),
         JsonValue::Array(arr) => {
             if arr.is_empty() {
@@ -589,5 +597,21 @@ fn write_pretty_json(out: &mut String, val: &JsonValue, indent: usize) {
             out.push_str(&pad);
             out.push('}');
         }
+    }
+}
+
+fn read_optional_catalog(root: &Path, rel: &str) -> Result<Option<String>, EditorError> {
+    let safe_path =
+        vn_tools::resolve_safe_relative_path(root, rel).map_err(|e| EditorError::Io {
+            path: root.join(rel),
+            message: e.to_string(),
+        })?;
+    match std::fs::read_to_string(&safe_path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(EditorError::Io {
+            path: safe_path,
+            message: e.to_string(),
+        }),
     }
 }

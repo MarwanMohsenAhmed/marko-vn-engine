@@ -285,7 +285,20 @@ impl EditorApp {
         match ws.compile() {
             Ok(compiled) => {
                 let locale = ws.summary().default_locale.clone();
-                match PlaySession::from_compiled(&compiled, ws.i18n().to_localizer(), &locale, 1) {
+                let scripts = match vn_editor_core::load_project_rhai_scripts(ws.root()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.status_msg = format!("Failed to load scripts: {e}");
+                        return;
+                    }
+                };
+                match PlaySession::from_compiled_with_scripts(
+                    &compiled,
+                    ws.i18n().to_localizer(),
+                    &locale,
+                    1,
+                    scripts,
+                ) {
                     Ok(mut session) => {
                         session.register_project_assets(ws.root());
                         self.audio.sync_stage(&session);

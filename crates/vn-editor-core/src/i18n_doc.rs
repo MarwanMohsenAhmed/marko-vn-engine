@@ -100,23 +100,16 @@ impl I18nDoc {
                     path: project_dir.join(&rel),
                     message: e.to_string(),
                 })?;
-            let mut entries = BTreeMap::new();
-            if path.is_file() {
+            let entries = if path.is_file() {
                 let bytes = std::fs::read(&path).map_err(|e| EditorError::Io {
                     path: path.clone(),
                     message: e.to_string(),
                 })?;
                 let label = format!("i18n/{trimmed}.json");
-                let parsed =
-                    parse_json_bytes(&label, &bytes).map_err(|d| EditorError::Parse(d.message))?;
-                if let JsonValue::Object(obj) = parsed.value {
-                    for (k, entry) in obj {
-                        if let JsonValue::Str(s) = entry.value.value {
-                            entries.insert(k, s);
-                        }
-                    }
-                }
-            }
+                parse_locale_table(&label, &bytes)?
+            } else {
+                BTreeMap::new()
+            };
             tables.insert(trimmed.to_string(), entries);
         }
 
@@ -141,31 +134,31 @@ impl I18nDoc {
                 extras.sort();
                 for code in extras {
                     let rel = format!("i18n/{code}.json");
-                    let Ok(path) = resolve_safe_relative_path(project_dir, &rel) else {
-                        continue;
-                    };
+                    let path = resolve_safe_relative_path(project_dir, &rel).map_err(|e| {
+                        EditorError::Io {
+                            path: project_dir.join(&rel),
+                            message: e.to_string(),
+                        }
+                    })?;
                     seen.insert(code.clone());
                     locales.push(code.clone());
-                    let mut entries = BTreeMap::new();
-                    if let Ok(bytes) = std::fs::read(&path) {
+                    let entries = if path.is_file() {
+                        let bytes = std::fs::read(&path).map_err(|e| EditorError::Io {
+                            path: path.clone(),
+                            message: e.to_string(),
+                        })?;
                         let label = format!("i18n/{code}.json");
-                        if let Ok(parsed) = parse_json_bytes(&label, &bytes) {
-                            if let JsonValue::Object(obj) = parsed.value {
-                                for (k, entry) in obj {
-                                    if let JsonValue::Str(s) = entry.value.value {
-                                        entries.insert(k, s);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                        parse_locale_table(&label, &bytes)?
+                    } else {
+                        BTreeMap::new()
+                    };
                     tables.insert(code, entries);
                 }
             }
         }
 
         let mut doc = Self {
-            default_locale: default_locale.to_string(),
+            default_locale: default_trimmed.to_string(),
             locales,
             tables,
             all_keys: Vec::new(),
@@ -248,6 +241,7 @@ impl I18nDoc {
 
     /// Sets or removes a single translation cell, returning the previous value.
     pub fn set(&mut self, key: &str, locale: &str, value: Option<String>) -> Option<String> {
+        let locale = locale.trim();
         if !self.tables.contains_key(locale) {
             self.add_locale(locale);
         }
@@ -279,11 +273,16 @@ impl I18nDoc {
     /// Bulk-inserts `(key, locale, value)` cells and rebuilds the sorted key index once.
     pub fn set_many(&mut self, entries: impl IntoIterator<Item = (String, String, String)>) {
         for (key, locale, value) in entries {
-            if !self.tables.contains_key(&locale) {
-                self.add_locale(&locale);
+            let trimmed = locale.trim();
+            if !is_valid_locale_tag(trimmed) {
+                continue;
             }
-            self.dirty_locales.insert(locale.clone());
-            self.tables.entry(locale).or_default().insert(key, value);
+            let loc = trimmed.to_string();
+            if !self.tables.contains_key(&loc) {
+                self.add_locale(&loc);
+            }
+            self.dirty_locales.insert(loc.clone());
+            self.tables.entry(loc).or_default().insert(key, value);
         }
         self.rebuild_key_index();
     }
@@ -392,13 +391,17 @@ impl I18nDoc {
     }
 
     /// Atomically writes all dirty locale files to `<project_dir>/i18n/<locale>.json`.
+    ///
+    /// Validates every dirty locale tag and target path before writing any file so
+    /// an invalid locale cannot partially flush other dirty locales.
     pub fn save_dirty(&mut self, project_dir: &Path) -> Result<usize, EditorError> {
-        let i18n_dir = project_dir.join("i18n");
-        std::fs::create_dir_all(&i18n_dir).map_err(|e| EditorError::Io {
-            path: i18n_dir.clone(),
-            message: e.to_string(),
-        })?;
         let dirty: Vec<String> = self.dirty_locales.iter().cloned().collect();
+        if dirty.is_empty() {
+            return Ok(0);
+        }
+
+        // Pre-validate all dirty locale tags and safe target paths before any disk write.
+        let mut planned = Vec::with_capacity(dirty.len());
         for code in &dirty {
             if !is_valid_locale_tag(code) {
                 return Err(EditorError::InvalidLocale(code.clone()));
@@ -410,13 +413,25 @@ impl I18nDoc {
                     message: e.to_string(),
                 })?;
             let json = self.serialize_locale_json(code);
+            planned.push((code.clone(), path, json));
+        }
+
+        let i18n_dir = project_dir.join("i18n");
+        std::fs::create_dir_all(&i18n_dir).map_err(|e| EditorError::Io {
+            path: i18n_dir.clone(),
+            message: e.to_string(),
+        })?;
+
+        let mut written = 0usize;
+        for (code, path, json) in planned {
             write_atomic_bytes(&path, json.as_bytes()).map_err(|e| EditorError::Io {
                 path,
                 message: e.to_string(),
             })?;
+            self.dirty_locales.remove(&code);
+            written += 1;
         }
-        self.dirty_locales.clear();
-        Ok(dirty.len())
+        Ok(written)
     }
 
     /// Serializes a single locale table to deterministic pretty UTF-8 JSON.
@@ -449,4 +464,28 @@ impl I18nDoc {
         }
         self.all_keys = set.into_iter().collect();
     }
+}
+
+fn parse_locale_table(label: &str, bytes: &[u8]) -> Result<BTreeMap<String, String>, EditorError> {
+    let parsed = parse_json_bytes(label, bytes).map_err(|d| EditorError::Parse(d.message))?;
+    let JsonValue::Object(obj) = parsed.value else {
+        return Err(EditorError::Parse(format!(
+            "{label}: locale file root must be a JSON object"
+        )));
+    };
+    let mut entries = BTreeMap::new();
+    for (k, entry) in obj {
+        match entry.value.value {
+            JsonValue::Str(s) => {
+                entries.insert(k, s);
+            }
+            _ => {
+                return Err(EditorError::Parse(format!(
+                    "{label}:{}:{}: locale value for key `{k}` must be a string",
+                    entry.value.pos.line, entry.value.pos.column
+                )));
+            }
+        }
+    }
+    Ok(entries)
 }

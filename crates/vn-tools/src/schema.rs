@@ -2204,27 +2204,37 @@ fn parse_story_node(
     let (id, id_loc) = require_nonempty_str(obj, "id", val.pos, file, path, diags)?;
     let (kind, kloc) = require_nonempty_str(obj, "kind", val.pos, file, path, diags)?;
 
-    if allow_editor_fields {
+    // Optional editor layout/annotation metadata (`editor_x`, `editor_y`, `comment`,
+    // plus legacy bare `x`/`y` on non-cue nodes) is permitted on both `story.json` and
+    // `graph.json` nodes so graph round-trips stay lossless; these fields are ignored
+    // during compilation and never affect `Program::content_hash` or `state_hash`.
+    // On `cue` nodes (`cue:show`), bare `x`/`y` are integer gameplay stage coordinates
+    // and must never be conflated with editor canvas coordinates.
+    let is_cue_show =
+        kind == "cue" && obj.get("cue_kind").and_then(|e| e.value.as_str()) == Some("show");
+    check_editor_coord(obj, "editor_x", file, path, diags);
+    check_editor_coord(obj, "editor_y", file, path, diags);
+    if !is_cue_show {
         check_editor_coord(obj, "x", file, path, diags);
         check_editor_coord(obj, "y", file, path, diags);
-        if let Some(c) = obj.get("comment") {
-            if !matches!(c.value.value, JsonValue::Str(_) | JsonValue::Null) {
-                diags.push(Diagnostic::error(
-                    code::SCHEMA_TYPE_MISMATCH,
-                    file,
-                    c.value.pos.line,
-                    c.value.pos.column,
-                    format!("{path}.comment"),
-                    "editor `comment` must be a string",
-                ));
-            }
+    }
+    if let Some(c) = obj.get("comment") {
+        if !matches!(c.value.value, JsonValue::Str(_) | JsonValue::Null) {
+            diags.push(Diagnostic::error(
+                code::SCHEMA_TYPE_MISMATCH,
+                file,
+                c.value.pos.line,
+                c.value.pos.column,
+                format!("{path}.comment"),
+                "editor `comment` must be a string",
+            ));
         }
     }
 
-    let extra: &[&str] = if allow_editor_fields {
-        &["x", "y", "comment"]
+    let extra: &[&str] = if is_cue_show {
+        &["editor_x", "editor_y", "comment"]
     } else {
-        &[]
+        &["editor_x", "editor_y", "x", "y", "comment"]
     };
     let check_fields = |base: &[&str], d: &mut Diagnostics| {
         let mut allowed: Vec<&str> = base.to_vec();

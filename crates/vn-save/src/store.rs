@@ -38,7 +38,7 @@ use vn_story::StorySnapshot;
 
 use crate::codec::{
     deserialize_profile_with_migrations, deserialize_run_with_migrations, serialize_profile,
-    serialize_run, ParsedSave, RunSaveData,
+    serialize_run, serialize_run_with_backlog, ParsedSave, RunSaveData, SavedBacklogEntry,
 };
 use crate::envelope::{
     parse_envelope, parse_envelope_header, SaveKind, CURRENT_FORMAT_VERSION, MAX_SAVE_BYTES,
@@ -308,6 +308,33 @@ impl SaveStore {
         interner: &Interner,
     ) -> Result<()> {
         let bytes = serialize_run(generation, state, story, interner)?;
+        let primary = self.slot_path(slot);
+        let backup = self.slot_backup_path(slot);
+        self.atomic_save(
+            SlotTarget::Run(slot),
+            SaveKind::Run,
+            generation,
+            &primary,
+            &backup,
+            &bytes,
+        )
+    }
+
+    /// Atomically saves a run (`GameState` + `StorySnapshot` + dialogue backlog) to `slot`
+    /// with explicit `generation`.
+    ///
+    /// Rejects `generation <= newest_valid_existing_generation` with
+    /// [`SaveError::GenerationRegression`].
+    pub fn save_run_with_backlog(
+        &self,
+        slot: u32,
+        generation: u64,
+        state: &GameState,
+        story: &StorySnapshot,
+        backlog: &[SavedBacklogEntry],
+        interner: &Interner,
+    ) -> Result<()> {
+        let bytes = serialize_run_with_backlog(generation, state, story, backlog, interner)?;
         let primary = self.slot_path(slot);
         let backup = self.slot_backup_path(slot);
         self.atomic_save(

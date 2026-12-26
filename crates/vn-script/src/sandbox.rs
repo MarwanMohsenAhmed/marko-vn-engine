@@ -230,6 +230,10 @@ impl ScriptSandbox {
         engine.register_global_module(BasicArrayPackage::new().as_shared_module());
         engine.register_global_module(BasicStringPackage::new().as_shared_module());
 
+        engine.on_print(|_| {});
+        engine.on_debug(|_, _, _| {});
+        engine.disable_symbol("eval");
+
         engine.set_max_operations(self.limits.max_operations);
         engine.set_max_call_levels(self.limits.max_call_levels);
         engine.set_max_expr_depths(32, 16);

@@ -247,31 +247,49 @@ impl<'a> Reader<'a> {
 }
 
 /// Atomically writes `bytes` to `path` via a sibling temporary file and rename.
+static BUNDLE_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), BundleError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|source| BundleError::Io {
-                path: Some(parent.to_path_buf()),
-                operation: "create_dir_all",
-                source,
-            })?;
-        }
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        std::fs::create_dir_all(parent).map_err(|source| BundleError::Io {
+            path: Some(parent.to_path_buf()),
+            operation: "create_dir_all",
+            source,
+        })?;
     }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("bundle");
     let pid = std::process::id();
-    let tmp_name = format!(".{file_name}.{pid}.tmp");
-    let tmp_path = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => Path::new(&tmp_name).to_path_buf(),
-    };
-    std::fs::write(&tmp_path, bytes).map_err(|source| BundleError::Io {
-        path: Some(tmp_path.clone()),
-        operation: "write_temp",
-        source,
-    })?;
+    let seq = BUNDLE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(source) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(BundleError::Io {
+            path: Some(tmp_path),
+            operation: "write_temp",
+            source,
+        });
+    }
     if let Err(source) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(BundleError::Io {
@@ -279,6 +297,12 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), BundleError>
             operation: "rename_atomic",
             source,
         });
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
     Ok(())
 }

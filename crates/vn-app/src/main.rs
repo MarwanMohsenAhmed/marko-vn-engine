@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use vn_audio::desktop::{AudioAssetLoader, FileAssetLoader, RodioBackend};
 use vn_audio::{AudioError, AudioMixer};
-use vn_editor_core::{PlaySession, Workspace};
+use vn_editor_core::{load_project_rhai_scripts, PlaySession, Workspace};
 use vn_gpu::GpuRenderer;
 use vn_story::FrameKind;
 use winit::application::ApplicationHandler;
@@ -64,9 +64,15 @@ impl PlayerApp {
             .locale_override
             .clone()
             .unwrap_or_else(|| ws.summary().default_locale.clone());
-        let mut session =
-            PlaySession::from_compiled(&compiled, ws.i18n().to_localizer(), &locale, 1)
-                .map_err(|e| e.to_string())?;
+        let scripts = load_project_rhai_scripts(&self.project_dir).map_err(|e| e.to_string())?;
+        let mut session = PlaySession::from_compiled_with_scripts(
+            &compiled,
+            ws.i18n().to_localizer(),
+            &locale,
+            1,
+            scripts,
+        )
+        .map_err(|e| e.to_string())?;
         session.register_project_assets(&self.project_dir);
 
         // Best-effort live desktop audio playback (runs silently if no output device).

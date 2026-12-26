@@ -313,11 +313,9 @@ impl StoryGraphPanel {
             if ui.button("Refresh").clicked() {
                 self.rebuild_from_workspace(ws, &active_locale);
             }
-            if ui.button("Save graph.json").clicked() {
-                let path = ws.root().join(".vn-editor").join("graph-export.json");
-                let json = ws.graph().to_graph_json();
-                match vn_tools::write_json_atomic(&path, &json) {
-                    Ok(()) => *status_msg = format!("Saved graph.json to {}", path.display()),
+            if ui.button("Save Story Graph").clicked() {
+                match ws.save_graph() {
+                    Ok(path) => *status_msg = format!("Saved story graph to {}", path.display()),
                     Err(e) => *status_msg = format!("Save failed: {e}"),
                 }
             }

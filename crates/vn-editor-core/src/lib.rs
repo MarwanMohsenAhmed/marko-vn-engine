@@ -39,7 +39,8 @@ pub use crate::presentation::{
     speaker_dim_opacity, PlaybackAssist, TransitionKind, TransitionPlayer, TransitionSample,
 };
 pub use crate::rhai_host::{
-    build_script_snapshot, register_rhai_host, script_value_to_vn, STD_RUN_RHAI,
+    apply_script_mutations_transactional, build_script_snapshot, build_script_snapshot_with_sim,
+    load_project_rhai_scripts, register_rhai_host, script_value_to_vn, STD_RUN_RHAI,
 };
 pub use crate::ui_doc::{ThemeDoc, UiDoc, UiNodeDoc, UiPlacedRect, UiSizeMode, WIDGET_KINDS};
 pub use crate::undo::{EditorCommand, UndoStack, DEFAULT_UNDO_CAPACITY};

@@ -1,22 +1,35 @@
 //! Deterministic `std.run_rhai` host handler bridging `vn-script` into `vn-runtime`.
 //!
 //! Guarantees:
-//! - Uses `ctx.state_mut().rng_mut().next_u64()` for seeded deterministic RNG.
-//! - Applies buffered [`ScriptMutation`]s only after the script finishes cleanly within
-//!   all sandbox limits; any script or sim error returns `Err(RuntimeError)` so
-//!   `vn-runtime::Engine` rolls back the step atomically.
+//! - Uses a trial clone of `GameState` (including its seeded deterministic RNG) so any
+//!   compile, sandbox-limit, runtime, or mutation error leaves `GameState` 100% untouched.
+//! - Populates `vars`, `currencies`, `items`, `day`, and `time_slot` consistently from
+//!   `GameState`, `SimCatalog`, and `Clock` for both story-node execution and editor REPL.
+//! - Loads project `scripts/*.rhai` files through `vn_tools::resolve_safe_relative_path`
+//!   so symlinks or traversal outside the project root are rejected.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
 
 use vn_core::{Id, Interner, Value};
 use vn_runtime::{EngineEvent, HostContext, HostRegistry, RegistryError, RuntimeError};
 use vn_script::{eval_script, ScriptMutation, ScriptSnapshot, ScriptValue};
+use vn_sim::SimCatalog;
 use vn_state::GameState;
+use vn_tools::resolve_safe_relative_path;
+
+use crate::workspace::EditorError;
 
 /// Canonical host effect name for running a sandboxed Rhai script inside a story node.
 pub const STD_RUN_RHAI: &str = "std.run_rhai";
 
 /// Builds a read-only [`ScriptSnapshot`] from a live [`GameState`] and [`Interner`].
+///
+/// Populates `vars`, `day`, and `time_slot` from `state.clock()`. For snapshots that
+/// also include `currencies` and `items` from [`SimCatalog`], use
+/// [`build_script_snapshot_with_sim`].
 #[must_use]
 pub fn build_script_snapshot(
     state: &GameState,
@@ -46,10 +59,36 @@ pub fn build_script_snapshot(
         vars,
         currencies: BTreeMap::new(),
         items: BTreeMap::new(),
-        day: 0,
-        time_slot: 0,
+        day: i64::try_from(state.clock().day()).unwrap_or(i64::MAX),
+        time_slot: i64::from(state.clock().minute_of_day()),
         rng_seed,
     }
+}
+
+/// Builds a full read-only [`ScriptSnapshot`] including `currencies` and `items` from `sim`.
+#[must_use]
+pub fn build_script_snapshot_with_sim(
+    state: &GameState,
+    sim: &SimCatalog,
+    interner: &Interner,
+    rng_seed: u64,
+) -> ScriptSnapshot {
+    let mut snap = build_script_snapshot(state, interner, rng_seed);
+    for cdef in sim.currencies() {
+        if let Some(name) = interner.resolve(cdef.id) {
+            if let Ok(bal) = sim.balance(state, cdef.id) {
+                snap.currencies.insert(name.to_string(), bal);
+            }
+        }
+    }
+    for idef in sim.items() {
+        if let Some(name) = interner.resolve(idef.id) {
+            if let Ok(cnt) = sim.count(state, idef.id) {
+                snap.items.insert(name.to_string(), i64::from(cnt));
+            }
+        }
+    }
+    snap
 }
 
 /// Converts a [`ScriptValue`] back into a [`vn_core::Value`].
@@ -61,6 +100,142 @@ pub fn script_value_to_vn(v: ScriptValue) -> Value {
         ScriptValue::Int(i) => Value::Int(i),
         ScriptValue::Str(s) => Value::Str(s),
     }
+}
+
+/// Applies `mutations` sequentially to a trial clone of `state` using `sim` and `interner`.
+///
+/// Returns the updated [`GameState`] only if every mutation succeeds; on any error,
+/// the caller's `state` is never mutated (zero partial mutation).
+pub fn apply_script_mutations_transactional(
+    state: &GameState,
+    sim: &SimCatalog,
+    interner: &Interner,
+    mutations: &[ScriptMutation],
+) -> Result<GameState, String> {
+    let mut trial = state.clone();
+    for mutation in mutations {
+        match mutation {
+            ScriptMutation::SetVar { name, value } => {
+                let var_id = interner.get(name).ok_or_else(|| {
+                    format!("Rhai set_var references uninterned variable '{name}'")
+                })?;
+                trial
+                    .set(var_id, script_value_to_vn(value.clone()))
+                    .map_err(|e| format!("Rhai set_var('{name}') failed: {e}"))?;
+            }
+            ScriptMutation::AddVar { name, delta } => {
+                let var_id = interner.get(name).ok_or_else(|| {
+                    format!("Rhai add_var references uninterned variable '{name}'")
+                })?;
+                let cur = match trial.get(var_id) {
+                    Some(Value::Int(i)) => *i,
+                    None => 0,
+                    Some(other) => {
+                        return Err(format!(
+                            "Rhai add_var('{name}') expected integer, found {other:?}"
+                        ));
+                    }
+                };
+                let next = cur
+                    .checked_add(*delta)
+                    .ok_or_else(|| format!("Rhai add_var('{name}') overflowed i64"))?;
+                trial
+                    .set(var_id, Value::Int(next))
+                    .map_err(|e| format!("Rhai add_var('{name}') failed: {e}"))?;
+            }
+            ScriptMutation::AddCurrency { currency, delta } => {
+                let cid = interner
+                    .get(currency)
+                    .ok_or_else(|| format!("Rhai add_currency unknown currency '{currency}'"))?;
+                let res = if *delta >= 0 {
+                    sim.add_currency(&mut trial, cid, *delta)
+                } else {
+                    let abs = delta
+                        .checked_abs()
+                        .ok_or_else(|| "Rhai add_currency delta overflow".to_string())?;
+                    sim.remove_currency(&mut trial, cid, abs)
+                };
+                res.map_err(|e| format!("Rhai add_currency('{currency}', {delta}) failed: {e}"))?;
+            }
+            ScriptMutation::GiveItem { item, count } => {
+                let iid = interner
+                    .get(item)
+                    .ok_or_else(|| format!("Rhai give_item unknown item '{item}'"))?;
+                if *count >= 0 {
+                    let qty = u32::try_from(*count)
+                        .map_err(|_| format!("Rhai give_item count out of u32 range: {count}"))?;
+                    sim.add_item(&mut trial, iid, qty)
+                        .map_err(|e| format!("Rhai give_item('{item}', {count}) failed: {e}"))?;
+                } else {
+                    let qty = u32::try_from(count.unsigned_abs())
+                        .map_err(|_| format!("Rhai give_item removal out of u32 range: {count}"))?;
+                    sim.remove_item(&mut trial, iid, qty)
+                        .map_err(|e| format!("Rhai give_item('{item}', {count}) failed: {e}"))?;
+                }
+            }
+        }
+    }
+    Ok(trial)
+}
+
+/// Safely loads all `scripts/*.rhai` files from `project_root` into a deterministic map
+/// keyed by file stem (e.g. `scripts/bonus.rhai` -> `"bonus"`).
+///
+/// Missing `scripts/` directory returns an empty map; symlink or path traversal escapes
+/// outside `project_root` return [`EditorError::Io`].
+pub fn load_project_rhai_scripts(
+    project_root: &Path,
+) -> Result<BTreeMap<String, String>, EditorError> {
+    let mut scripts = BTreeMap::new();
+    let scripts_rel = "scripts";
+    let scripts_dir =
+        resolve_safe_relative_path(project_root, scripts_rel).map_err(|e| EditorError::Io {
+            path: project_root.join(scripts_rel),
+            message: format!("unsafe scripts directory '{scripts_rel}': {e}"),
+        })?;
+    let entries = match fs::read_dir(&scripts_dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(scripts),
+        Err(err) => {
+            return Err(EditorError::Io {
+                path: scripts_dir,
+                message: err.to_string(),
+            });
+        }
+    };
+
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| EditorError::Io {
+            path: scripts_dir.clone(),
+            message: e.to_string(),
+        })?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.ends_with(".rhai") {
+            names.push(name_str.to_string());
+        }
+    }
+    names.sort();
+
+    for name in names {
+        let rel = format!("scripts/{name}");
+        let safe_path =
+            resolve_safe_relative_path(project_root, &rel).map_err(|e| EditorError::Io {
+                path: project_root.join(&rel),
+                message: format!("unsafe script path '{rel}': {e}"),
+            })?;
+        let text = fs::read_to_string(&safe_path).map_err(|e| EditorError::Io {
+            path: safe_path,
+            message: e.to_string(),
+        })?;
+        let stem = name.trim_end_matches(".rhai").to_string();
+        scripts.insert(stem, text);
+    }
+
+    Ok(scripts)
 }
 
 /// Registers the deterministic [`STD_RUN_RHAI`] handler on `hosts`.
@@ -111,139 +286,25 @@ fn execute_rhai_effect(
         });
     };
 
-    let seed = ctx.state_mut().rng_mut().next_u64();
-    let snap = build_script_snapshot(ctx.state(), ctx.interner(), seed);
+    // Clone state before advancing RNG or applying mutations so any failure leaves
+    // GameState (including RNG) 100% untouched.
+    let mut trial = ctx.state().clone();
+    let seed = trial.rng_mut().next_u64();
+    let snap = build_script_snapshot_with_sim(&trial, ctx.sim(), ctx.interner(), seed);
     let output = eval_script(source, &snap).map_err(|e| RuntimeError::InvalidArgument {
         phase,
         effect: Some(effect),
         reason: format!("Rhai script error: {e}"),
     })?;
 
-    for mutation in output.mutations {
-        match mutation {
-            ScriptMutation::SetVar { name, value } => {
-                let var_id =
-                    ctx.interner()
-                        .get(&name)
-                        .ok_or_else(|| RuntimeError::InvalidArgument {
-                            phase,
-                            effect: Some(effect),
-                            reason: format!("Rhai set_var references uninterned variable '{name}'"),
-                        })?;
-                ctx.state_mut()
-                    .set(var_id, script_value_to_vn(value))
-                    .map_err(|e| RuntimeError::InvalidArgument {
-                        phase,
-                        effect: Some(effect),
-                        reason: format!("Rhai set_var('{name}') failed: {e}"),
-                    })?;
-            }
-            ScriptMutation::AddVar { name, delta } => {
-                let var_id =
-                    ctx.interner()
-                        .get(&name)
-                        .ok_or_else(|| RuntimeError::InvalidArgument {
-                            phase,
-                            effect: Some(effect),
-                            reason: format!("Rhai add_var references uninterned variable '{name}'"),
-                        })?;
-                let cur = match ctx.state().get(var_id) {
-                    Some(Value::Int(i)) => *i,
-                    None => 0,
-                    Some(other) => {
-                        return Err(RuntimeError::InvalidArgument {
-                            phase,
-                            effect: Some(effect),
-                            reason: format!(
-                                "Rhai add_var('{name}') expected integer, found {other:?}"
-                            ),
-                        });
-                    }
-                };
-                let next = cur
-                    .checked_add(delta)
-                    .ok_or_else(|| RuntimeError::InvalidArgument {
-                        phase,
-                        effect: Some(effect),
-                        reason: format!("Rhai add_var('{name}') overflowed i64"),
-                    })?;
-                ctx.state_mut().set(var_id, Value::Int(next)).map_err(|e| {
-                    RuntimeError::InvalidArgument {
-                        phase,
-                        effect: Some(effect),
-                        reason: format!("Rhai add_var('{name}') failed: {e}"),
-                    }
-                })?;
-            }
-            ScriptMutation::AddCurrency { currency, delta } => {
-                let cid =
-                    ctx.interner()
-                        .get(&currency)
-                        .ok_or_else(|| RuntimeError::InvalidArgument {
-                            phase,
-                            effect: Some(effect),
-                            reason: format!("Rhai add_currency unknown currency '{currency}'"),
-                        })?;
-                let (sim, state) = ctx.sim_and_state_mut();
-                let res = if delta >= 0 {
-                    sim.add_currency(state, cid, delta)
-                } else {
-                    let abs = delta
-                        .checked_abs()
-                        .ok_or_else(|| RuntimeError::InvalidArgument {
-                            phase,
-                            effect: Some(effect),
-                            reason: "Rhai add_currency delta overflow".to_string(),
-                        })?;
-                    sim.remove_currency(state, cid, abs)
-                };
-                res.map_err(|e| RuntimeError::InvalidArgument {
-                    phase,
-                    effect: Some(effect),
-                    reason: format!("Rhai add_currency('{currency}', {delta}) failed: {e}"),
-                })?;
-            }
-            ScriptMutation::GiveItem { item, count } => {
-                let iid =
-                    ctx.interner()
-                        .get(&item)
-                        .ok_or_else(|| RuntimeError::InvalidArgument {
-                            phase,
-                            effect: Some(effect),
-                            reason: format!("Rhai give_item unknown item '{item}'"),
-                        })?;
-                let (sim, state) = ctx.sim_and_state_mut();
-                if count >= 0 {
-                    let qty = u32::try_from(count).map_err(|_| RuntimeError::InvalidArgument {
-                        phase,
-                        effect: Some(effect),
-                        reason: format!("Rhai give_item count out of u32 range: {count}"),
-                    })?;
-                    sim.add_item(state, iid, qty)
-                        .map_err(|e| RuntimeError::InvalidArgument {
-                            phase,
-                            effect: Some(effect),
-                            reason: format!("Rhai give_item('{item}', {count}) failed: {e}"),
-                        })?;
-                } else {
-                    let qty = u32::try_from(count.unsigned_abs()).map_err(|_| {
-                        RuntimeError::InvalidArgument {
-                            phase,
-                            effect: Some(effect),
-                            reason: format!("Rhai give_item removal out of u32 range: {count}"),
-                        }
-                    })?;
-                    sim.remove_item(state, iid, qty).map_err(|e| {
-                        RuntimeError::InvalidArgument {
-                            phase,
-                            effect: Some(effect),
-                            reason: format!("Rhai give_item('{item}', {count}) failed: {e}"),
-                        }
-                    })?;
-                }
-            }
-        }
-    }
+    let committed =
+        apply_script_mutations_transactional(&trial, ctx.sim(), ctx.interner(), &output.mutations)
+            .map_err(|reason| RuntimeError::InvalidArgument {
+                phase,
+                effect: Some(effect),
+                reason,
+            })?;
 
+    *ctx.state_mut() = committed;
     Ok(Vec::new())
 }

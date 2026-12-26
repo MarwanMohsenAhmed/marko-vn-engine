@@ -42,8 +42,8 @@ pub mod store;
 pub use crate::checksum::{fnv1a64, FNV1A64_OFFSET_BASIS, FNV1A64_PRIME};
 pub use crate::codec::{
     deserialize_profile, deserialize_profile_with_migrations, deserialize_run,
-    deserialize_run_with_migrations, serialize_profile, serialize_run, ParsedSave, RunSaveData,
-    RNG_ALGO_XOSHIRO256SS_V1,
+    deserialize_run_with_migrations, serialize_profile, serialize_run, serialize_run_with_backlog,
+    ParsedSave, RunSaveData, SavedBacklogEntry, RNG_ALGO_XOSHIRO256SS_V1,
 };
 pub use crate::envelope::{
     format_envelope, parse_envelope, parse_envelope_header, EnvelopeHeader, SaveKind,
