@@ -1304,6 +1304,7 @@ fn cli_argument_parser_handles_valid_and_invalid_invocations() {
         CliCommand::Compile {
             project_dir: PathBuf::from("proj"),
             out: Some(PathBuf::from("rep.json")),
+            bundle: None,
             json: false,
         }
     );

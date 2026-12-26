@@ -14,3 +14,4 @@ vn-actor = { path = "../vn-actor" }
 vn-world = { path = "../vn-world" }
 vn-sim = { path = "../vn-sim" }
 vn-runtime = { path = "../vn-runtime" }
+vn-bundle = { path = "../vn-bundle" }

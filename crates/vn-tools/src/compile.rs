@@ -8,6 +8,10 @@ use std::path::Path;
 use vn_actor::{
     ActorCatalog, ActorCatalogBuilder, ActorDef, LayerDef, OutfitDef, PoseDef, StatDef,
 };
+use vn_bundle::{
+    encode_bundle, write_bundle_file, BundleSpec, BundleWriteSummary, PakBuilder, PakSummary,
+    ProgramSource,
+};
 use vn_core::{
     BinOp, BuiltinFn, Expr, Id, Interner, NodeKind, StateHasher, UnaryOp, Value, VarLookup,
 };
@@ -20,7 +24,9 @@ use vn_sim::{
     CurrencyDef, Grant, ItemDef, LootEntry, LootReward, LootTableDef, RecipeCurrencyCost,
     RecipeDef, RecipeItem, ShopDef, ShopEntry, SimCatalog, SimCatalogBuilder, Stock,
 };
-use vn_story::{Cue, Effect, Instruction, MenuOption, Program, ProgramBuilder, SwitchCase};
+use vn_story::{
+    Cue, Effect, Instruction, LabelDef, MenuOption, Node, Program, ProgramBuilder, SwitchCase,
+};
 use vn_world::{
     ClueDef, DayMask, ExitDef, LocationDef, QuestDef, QuestStage, ScheduleEntry, TriggerDef,
     WorldCatalog, WorldCatalogBuilder,
@@ -168,6 +174,8 @@ pub struct CompiledProject {
     pub interner: Interner,
     /// Compiled story [`Program`].
     pub program: Program,
+    /// Serializable authored story program source for `.vnbundle` packaging.
+    pub program_source: ProgramSource,
     /// Validated [`ActorCatalog`].
     pub actors: ActorCatalog,
     /// Validated [`WorldCatalog`].
@@ -217,13 +225,43 @@ impl CompiledProject {
             .minigame_registry(minigame_registry)
             .build()
     }
+
+    /// Borrows a [`BundleSpec`] view over this compiled project for `.vnbundle` encoding.
+    #[must_use]
+    pub fn as_bundle_spec(&self) -> BundleSpec<'_> {
+        BundleSpec {
+            game_id: &self.game_id,
+            default_locale: &self.default_locale,
+            interner: &self.interner,
+            program: &self.program_source,
+            actors: &self.actors,
+            world: &self.world,
+            sim: &self.sim,
+            achievements: &self.achievements,
+            external_vars: &self.external_vars,
+            required_effects: &self.required_effects,
+            i18n: Some(&self.i18n),
+        }
+    }
+
+    /// Encodes this compiled project into deterministic `.vnbundle` bytes.
+    pub fn to_bundle_bytes(&self) -> Result<Vec<u8>, ToolError> {
+        Ok(encode_bundle(&self.as_bundle_spec())?)
+    }
+
+    /// Encodes and atomically writes this compiled project to a `.vnbundle` file.
+    pub fn write_bundle(&self, path: &Path) -> Result<BundleWriteSummary, ToolError> {
+        Ok(write_bundle_file(path, &self.as_bundle_spec())?)
+    }
 }
 
-/// Output of [`pack_assets`].
+/// Output of [`pack_assets`] and [`pack_assets_archive`].
 #[derive(Debug, Clone)]
 pub struct PackOutput {
     /// Packed deterministic asset manifest.
     pub manifest: AssetManifest,
+    /// Summary of the written `.vnpak` archive when `--archive` was requested.
+    pub archive: Option<PakSummary>,
     /// Non-fatal warnings (e.g. duplicate content, unused assets, warning-level budgets).
     pub warnings: Diagnostics,
 }
@@ -270,13 +308,34 @@ pub fn pack_assets(
     project_dir: &Path,
     output_manifest: Option<&Path>,
 ) -> Result<PackOutput, ToolError> {
+    pack_assets_archive(project_dir, output_manifest, None)
+}
+
+/// Validates assets in `project_dir`, optionally writes the JSON manifest to `output_manifest`,
+/// and optionally writes a deterministic indexed `.vnpak` archive to `output_archive`.
+pub fn pack_assets_archive(
+    project_dir: &Path,
+    output_manifest: Option<&Path>,
+    output_archive: Option<&Path>,
+) -> Result<PackOutput, ToolError> {
     let compiled = compile_project(project_dir).map_err(ToolError::Diagnostics)?;
     if let Some(out_path) = output_manifest {
         let json = compiled.assets.to_json();
         write_atomic_bytes(out_path, json.as_bytes())?;
     }
+    let archive = if let Some(archive_path) = output_archive {
+        let mut pak = PakBuilder::new();
+        for asset in &compiled.assets.assets {
+            let disk_path = project_dir.join(&asset.path);
+            pak.add_file(&asset.id, &asset.path, &disk_path)?;
+        }
+        Some(pak.write_file(archive_path)?)
+    } else {
+        None
+    };
     Ok(PackOutput {
         manifest: compiled.assets,
+        archive,
         warnings: compiled.warnings,
     })
 }
@@ -396,7 +455,7 @@ fn compile_loaded_project(
     // 8. CFG presentation staging scanner (warnings only).
     scan_story_staging(&story, &raw.manifest.entry_label, diags);
 
-    let program = program_opt?;
+    let (program, program_source) = program_opt?;
 
     // 9. Reuse `vn-runtime::Engine::new` startup validation!
     let mut external_vars: Vec<Id> = raw
@@ -499,6 +558,7 @@ fn compile_loaded_project(
         game_id: raw.manifest.game_id.clone(),
         interner,
         program,
+        program_source,
         actors,
         world,
         sim,
@@ -1587,7 +1647,7 @@ fn build_story_program(
     interner: &mut Interner,
     diags: &mut Diagnostics,
 ) -> (
-    Option<Program>,
+    Option<(Program, ProgramSource)>,
     BTreeSet<String>,
     BTreeSet<String>,
     BTreeSet<String>,
@@ -1691,23 +1751,29 @@ fn build_story_program(
         raw.manifest.entry_label.as_str()
     };
 
-    let mut builder = ProgramBuilder::new(id_of(interner, &raw.manifest.game_id))
-        .entry_label(id_of(interner, entry_label_name));
+    let program_id = id_of(interner, &raw.manifest.game_id);
+    let entry_label_id = id_of(interner, entry_label_name);
+    let mut builder = ProgramBuilder::new(program_id).entry_label(entry_label_id);
+    let mut source_labels: Vec<LabelDef> = Vec::new();
+    let mut source_nodes: Vec<Node> = Vec::new();
 
     if has_var_defaults {
-        builder = builder.label(
-            id_of(interner, VAR_DEFAULTS_ENTRY_LABEL),
-            id_of(interner, "__vn_var_default_0"),
-        );
+        let lbl = id_of(interner, VAR_DEFAULTS_ENTRY_LABEL);
+        let tgt = id_of(interner, "__vn_var_default_0");
+        builder = builder.label(lbl, tgt);
+        source_labels.push(LabelDef::new(lbl, tgt));
     }
 
     for (lbl, (target, params)) in &valid_labels {
+        let lid = id_of(interner, lbl);
+        let tid = id_of(interner, target);
         if params.is_empty() {
-            builder = builder.label(id_of(interner, lbl), id_of(interner, target));
+            builder = builder.label(lid, tid);
+            source_labels.push(LabelDef::new(lid, tid));
         } else {
-            let pids = params.iter().map(|p| id_of(interner, p)).collect();
-            builder =
-                builder.label_with_params(id_of(interner, lbl), id_of(interner, target), pids);
+            let pids: Vec<Id> = params.iter().map(|p| id_of(interner, p)).collect();
+            builder = builder.label_with_params(lid, tid, pids.clone());
+            source_labels.push(LabelDef::with_params(lid, tid, pids));
         }
     }
 
@@ -1720,25 +1786,25 @@ fn build_story_program(
             let expr_src = value_to_expr_source(val, interner);
             match Expr::parse(&expr_src, interner) {
                 Ok(e) => {
-                    builder = builder.node(
-                        id_of(interner, &format!("__vn_var_default_{idx}")),
-                        Instruction::Set {
-                            name: id_of(interner, vname),
-                            expr: e,
-                        },
-                    );
+                    let synth_id = id_of(interner, &format!("__vn_var_default_{idx}"));
+                    let synth_instr = Instruction::Set {
+                        name: id_of(interner, vname),
+                        expr: e,
+                    };
+                    source_nodes.push(Node::new(synth_id, synth_instr.clone()));
+                    builder = builder.node(synth_id, synth_instr);
                 }
                 Err(_) => {
                     structural_error = true;
                 }
             }
         }
-        builder = builder.node(
-            id_of(interner, "__vn_var_default_jump"),
-            Instruction::Jump {
-                target: id_of(interner, &raw.manifest.entry_label),
-            },
-        );
+        let jump_id = id_of(interner, "__vn_var_default_jump");
+        let jump_instr = Instruction::Jump {
+            target: id_of(interner, &raw.manifest.entry_label),
+        };
+        source_nodes.push(Node::new(jump_id, jump_instr.clone()));
+        builder = builder.node(jump_id, jump_instr);
     }
 
     for node in &story.nodes {
@@ -2200,6 +2266,7 @@ fn build_story_program(
             RawInstruction::Return => Instruction::Return,
             RawInstruction::End => Instruction::End,
         };
+        source_nodes.push(Node::new(nid, instr.clone()));
         builder = builder.node(nid, instr);
     }
 
@@ -2233,8 +2300,14 @@ fn build_story_program(
                     ),
                 ));
             }
+            let program_source = ProgramSource {
+                program_id,
+                entry_label: Some(entry_label_id),
+                labels: source_labels,
+                nodes: source_nodes,
+            };
             (
-                Some(program),
+                Some((program, program_source)),
                 written_vars,
                 local_vars,
                 used_effects,

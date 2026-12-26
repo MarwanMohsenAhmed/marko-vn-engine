@@ -5,8 +5,9 @@
 //! - [`json`]: Strict span-tracking JSON parser (exact line/column, duplicate-key rejection,
 //!   unknown-field checking, depth/size caps, exact `i64`/`u64` decoding).
 //! - [`diagnostic`]: Machine-readable [`Diagnostic`]s and deterministically sorted [`Diagnostics`].
-//! - [`compile`]: [`validate_project`], [`compile_project`], [`pack_assets`], [`CompiledProject`],
-//!   and deterministic [`BundleReport`].
+//! - [`compile`]: [`validate_project`], [`compile_project`], [`pack_assets`],
+//!   [`pack_assets_archive`], [`CompiledProject`], and deterministic [`BundleReport`].
+//! - [`vn_bundle`]: Versioned, checksummed, deterministic `.vnbundle` and `.vnpak` binary packaging.
 //! - [`vn_i18n`]: Localization catalogs, placeholder extraction, and cross-locale parity checks.
 //! - [`assets`]: Path-contained asset validation, auto-discovery, image dimension & decoded RGBA
 //!   RAM budget inspection, FNV-1a64 hashing, duplicate detection, and atomic manifest writing.
@@ -36,7 +37,8 @@ pub use crate::assets::{
     ASSET_HASH_ALGORITHM,
 };
 pub use crate::compile::{
-    compile_project, pack_assets, validate_project, BundleReport, CompiledProject, PackOutput,
+    compile_project, pack_assets, pack_assets_archive, validate_project, BundleReport,
+    CompiledProject, PackOutput,
 };
 pub use crate::diagnostic::{code, Diagnostic, Diagnostics, Severity};
 pub use crate::error::ToolError;
@@ -48,4 +50,5 @@ pub use crate::schema::{BuiltinEffectSpec, HostEffectDecl, RawGrant, PROJECT_FOR
 pub use crate::voice::{
     export_voice_csv, export_voice_csv_compiled, VoiceExportReport, VoiceLineRow, VoiceLineSpec,
 };
+pub use vn_bundle::{BundleWriteSummary, PakSummary, ProgramSource};
 pub use vn_i18n::{extract_placeholders, Catalog, Direction, Gender, Locale, Localizer, Plural};

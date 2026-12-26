@@ -1223,6 +1223,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vn-bundle"
+version = "0.1.0"
+dependencies = [
+ "vn-actor",
+ "vn-core",
+ "vn-i18n",
+ "vn-runtime",
+ "vn-sim",
+ "vn-story",
+ "vn-world",
+]
+
+[[package]]
 name = "vn-core"
 version = "0.1.0"
 
@@ -1247,6 +1260,7 @@ name = "vn-media"
 version = "0.1.0"
 dependencies = [
  "image",
+ "vn-bundle",
 ]
 
 [[package]]
@@ -1299,6 +1313,7 @@ name = "vn-tools"
 version = "0.1.0"
 dependencies = [
  "vn-actor",
+ "vn-bundle",
  "vn-core",
  "vn-i18n",
  "vn-runtime",

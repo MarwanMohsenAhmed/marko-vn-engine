@@ -8,9 +8,9 @@
 use std::path::PathBuf;
 
 use crate::assets::write_atomic_bytes;
-use crate::compile::{compile_project, pack_assets, validate_project};
+use crate::compile::{compile_project, pack_assets_archive, validate_project};
 use crate::error::ToolError;
-use crate::json::write_json_str;
+use crate::json::{write_json_hash, write_json_str};
 use crate::play::{run_playthrough, run_playthrough_update_hashes};
 use crate::voice::export_voice_csv;
 
@@ -33,21 +33,25 @@ pub enum CliCommand {
         /// Emit machine-readable JSON output.
         json: bool,
     },
-    /// `vn-tools compile <project_dir> [--out <report_path>] [--json]`
+    /// `vn-tools compile <project_dir> [--out <report_path>] [--bundle <vnbundle_path>] [--json]`
     Compile {
         /// Project directory path.
         project_dir: PathBuf,
         /// Optional path to write the deterministic bundle report JSON atomically.
         out: Option<PathBuf>,
+        /// Optional path to write the deterministic binary `.vnbundle` file atomically.
+        bundle: Option<PathBuf>,
         /// Emit machine-readable JSON output.
         json: bool,
     },
-    /// `vn-tools pack <project_dir> [--out <manifest_path>] [--json]`
+    /// `vn-tools pack <project_dir> [--out <manifest_path>] [--archive <vnpak_path>] [--json]`
     Pack {
         /// Project directory path.
         project_dir: PathBuf,
         /// Optional path to write the deterministic asset manifest JSON atomically.
         out: Option<PathBuf>,
+        /// Optional path to write the deterministic indexed `.vnpak` archive atomically.
+        archive: Option<PathBuf>,
         /// Emit machine-readable JSON output.
         json: bool,
     },
@@ -104,6 +108,8 @@ where
     let mut json = false;
     let mut update_hashes = false;
     let mut out: Option<PathBuf> = None;
+    let mut bundle: Option<PathBuf> = None;
+    let mut archive: Option<PathBuf> = None;
     let mut script: Option<PathBuf> = None;
     let mut locale: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
@@ -126,6 +132,24 @@ where
                     });
                 };
                 out = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--bundle" => {
+                let Some(val) = tokens.get(i + 1) else {
+                    return Err(ToolError::Usage {
+                        message: "missing value after `--bundle`".to_string(),
+                    });
+                };
+                bundle = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--archive" => {
+                let Some(val) = tokens.get(i + 1) else {
+                    return Err(ToolError::Usage {
+                        message: "missing value after `--archive`".to_string(),
+                    });
+                };
+                archive = Some(PathBuf::from(val));
                 i += 2;
             }
             "--script" => {
@@ -160,9 +184,15 @@ where
 
     match sub {
         "validate" => {
-            if out.is_some() || script.is_some() || locale.is_some() || update_hashes {
+            if out.is_some()
+                || bundle.is_some()
+                || archive.is_some()
+                || script.is_some()
+                || locale.is_some()
+                || update_hashes
+            {
                 return Err(ToolError::Usage {
-                    message: "`validate` does not accept `--out`, `--script`, `--locale`, or `--update-hashes`".to_string(),
+                    message: "`validate` does not accept `--out`, `--bundle`, `--archive`, `--script`, `--locale`, or `--update-hashes`".to_string(),
                 });
             }
             if positionals.len() != 1 {
@@ -176,48 +206,49 @@ where
             })
         }
         "compile" => {
-            if script.is_some() || locale.is_some() || update_hashes {
+            if archive.is_some() || script.is_some() || locale.is_some() || update_hashes {
                 return Err(ToolError::Usage {
-                    message:
-                        "`compile` does not accept `--script`, `--locale`, or `--update-hashes`"
-                            .to_string(),
+                    message: "`compile` does not accept `--archive`, `--script`, `--locale`, or `--update-hashes`".to_string(),
                 });
             }
             if positionals.len() != 1 {
                 return Err(ToolError::Usage {
-                    message: "expected `vn-tools compile <project_dir> [--out <path>] [--json]`"
+                    message: "expected `vn-tools compile <project_dir> [--out <path>] [--bundle <path>] [--json]`"
                         .to_string(),
                 });
             }
             Ok(CliCommand::Compile {
                 project_dir: PathBuf::from(&positionals[0]),
                 out,
+                bundle,
                 json,
             })
         }
         "pack" => {
-            if script.is_some() || locale.is_some() || update_hashes {
+            if bundle.is_some() || script.is_some() || locale.is_some() || update_hashes {
                 return Err(ToolError::Usage {
-                    message: "`pack` does not accept `--script`, `--locale`, or `--update-hashes`"
+                    message: "`pack` does not accept `--bundle`, `--script`, `--locale`, or `--update-hashes`"
                         .to_string(),
                 });
             }
             if positionals.len() != 1 {
                 return Err(ToolError::Usage {
-                    message: "expected `vn-tools pack <project_dir> [--out <path>] [--json]`"
+                    message: "expected `vn-tools pack <project_dir> [--out <path>] [--archive <path>] [--json]`"
                         .to_string(),
                 });
             }
             Ok(CliCommand::Pack {
                 project_dir: PathBuf::from(&positionals[0]),
                 out,
+                archive,
                 json,
             })
         }
         "play" => {
-            if locale.is_some() {
+            if bundle.is_some() || archive.is_some() || locale.is_some() {
                 return Err(ToolError::Usage {
-                    message: "`play` does not accept `--locale`".to_string(),
+                    message: "`play` does not accept `--bundle`, `--archive`, or `--locale`"
+                        .to_string(),
                 });
             }
             if positionals.len() != 1 {
@@ -240,9 +271,9 @@ where
             })
         }
         "voice-export" => {
-            if script.is_some() || update_hashes {
+            if bundle.is_some() || archive.is_some() || script.is_some() || update_hashes {
                 return Err(ToolError::Usage {
-                    message: "`voice-export` does not accept `--script` or `--update-hashes`"
+                    message: "`voice-export` does not accept `--bundle`, `--archive`, `--script`, or `--update-hashes`"
                         .to_string(),
                 });
             }
@@ -266,7 +297,7 @@ where
 }
 
 fn usage_text() -> String {
-    "usage: vn-tools <validate|compile|pack|play|voice-export> <project_dir> [--script <path>] [--locale <loc>] [--out <path>] [--update-hashes] [--json]"
+    "usage: vn-tools <validate|compile|pack|play|voice-export> <project_dir> [--script <path>] [--locale <loc>] [--out <path>] [--bundle <path>] [--archive <path>] [--update-hashes] [--json]"
         .to_string()
 }
 
@@ -339,6 +370,7 @@ pub fn execute_cli(cmd: &CliCommand) -> CliOutcome {
         CliCommand::Compile {
             project_dir,
             out,
+            bundle,
             json,
         } => match compile_project(project_dir) {
             Ok(compiled) => {
@@ -348,10 +380,25 @@ pub fn execute_cli(cmd: &CliCommand) -> CliOutcome {
                         return format_error_outcome(err, *json);
                     }
                 }
+                let bundle_summary = if let Some(bundle_path) = bundle {
+                    match compiled.write_bundle(bundle_path) {
+                        Ok(summary) => Some(summary),
+                        Err(err) => return format_error_outcome(err, *json),
+                    }
+                } else {
+                    None
+                };
                 if *json {
                     let mut s = String::new();
                     s.push_str("{\"ok\":true,\"report\":");
                     s.push_str(&report_json);
+                    if let Some(ref b) = bundle_summary {
+                        s.push_str(",\"bundle\":{\"bytes\":");
+                        s.push_str(&b.total_bytes.to_string());
+                        s.push_str(",\"checksum\":");
+                        write_json_hash(&mut s, b.checksum);
+                        s.push('}');
+                    }
                     s.push_str(",\"warnings\":");
                     s.push_str(&compiled.warnings.to_json_array());
                     s.push_str("}\n");
@@ -363,7 +410,7 @@ pub fn execute_cli(cmd: &CliCommand) -> CliOutcome {
                 } else {
                     let mut s = compiled.warnings.to_human_string();
                     s.push_str(&format!(
-                        "compiled `{}`: bundle_hash=0x{:016x} nodes={} actors={} locations={} items={} assets={} ({} warning(s))\n",
+                        "compiled `{}`: bundle_hash=0x{:016x} nodes={} actors={} locations={} items={} assets={} ({} warning(s))",
                         compiled.report.game_id,
                         compiled.report.bundle_hash,
                         compiled.report.node_count,
@@ -373,6 +420,13 @@ pub fn execute_cli(cmd: &CliCommand) -> CliOutcome {
                         compiled.report.asset_count,
                         compiled.warnings.warning_count()
                     ));
+                    if let Some(ref b) = bundle_summary {
+                        s.push_str(&format!(
+                            " [vnbundle={} byte(s), checksum=0x{:016x}]",
+                            b.total_bytes, b.checksum
+                        ));
+                    }
+                    s.push('\n');
                     CliOutcome {
                         exit_code: EXIT_SUCCESS,
                         stdout: s,
@@ -385,13 +439,23 @@ pub fn execute_cli(cmd: &CliCommand) -> CliOutcome {
         CliCommand::Pack {
             project_dir,
             out,
+            archive,
             json,
-        } => match pack_assets(project_dir, out.as_deref()) {
+        } => match pack_assets_archive(project_dir, out.as_deref(), archive.as_deref()) {
             Ok(packed) => {
                 if *json {
                     let mut s = String::new();
                     s.push_str("{\"ok\":true,\"manifest\":");
                     s.push_str(&packed.manifest.to_json());
+                    if let Some(ref a) = packed.archive {
+                        s.push_str(",\"archive\":{\"entries\":");
+                        s.push_str(&a.entry_count.to_string());
+                        s.push_str(",\"bytes\":");
+                        s.push_str(&a.total_bytes.to_string());
+                        s.push_str(",\"checksum\":");
+                        write_json_hash(&mut s, a.archive_checksum);
+                        s.push('}');
+                    }
                     s.push_str(",\"warnings\":");
                     s.push_str(&packed.warnings.to_json_array());
                     s.push_str("}\n");
@@ -403,12 +467,19 @@ pub fn execute_cli(cmd: &CliCommand) -> CliOutcome {
                 } else {
                     let mut s = packed.warnings.to_human_string();
                     s.push_str(&format!(
-                        "packed {} asset(s), {} total byte(s), {} decoded RAM byte(s), manifest_hash=0x{:016x}\n",
+                        "packed {} asset(s), {} total byte(s), {} decoded RAM byte(s), manifest_hash=0x{:016x}",
                         packed.manifest.assets.len(),
                         packed.manifest.total_bytes,
                         packed.manifest.total_decoded_ram_bytes,
                         packed.manifest.manifest_hash
                     ));
+                    if let Some(ref a) = packed.archive {
+                        s.push_str(&format!(
+                            " [vnpak={} entry(s), {} byte(s), checksum=0x{:016x}]",
+                            a.entry_count, a.total_bytes, a.archive_checksum
+                        ));
+                    }
+                    s.push('\n');
                     CliOutcome {
                         exit_code: EXIT_SUCCESS,
                         stdout: s,
@@ -522,7 +593,12 @@ pub fn execute_cli(cmd: &CliCommand) -> CliOutcome {
 fn format_error_outcome(err: ToolError, json: bool) -> CliOutcome {
     let exit_code = match &err {
         ToolError::Usage { .. } | ToolError::Io { .. } | ToolError::Save { .. } => EXIT_USAGE_OR_IO,
-        ToolError::Diagnostics(_) | ToolError::Runtime { .. } => EXIT_VALIDATION_FAILURE,
+        ToolError::Bundle {
+            source: vn_bundle::BundleError::Io { .. },
+        } => EXIT_USAGE_OR_IO,
+        ToolError::Diagnostics(_) | ToolError::Runtime { .. } | ToolError::Bundle { .. } => {
+            EXIT_VALIDATION_FAILURE
+        }
     };
 
     if json {

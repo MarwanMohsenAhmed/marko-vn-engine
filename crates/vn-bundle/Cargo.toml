@@ -1,0 +1,14 @@
+[package]
+name = "vn-bundle"
+version = "0.1.0"
+edition = "2021"
+description = "Versioned, checksummed, deterministic binary content bundles (.vnbundle) and indexed asset archives (.vnpak) for the Marko VN Engine."
+
+[dependencies]
+vn-actor = { path = "../vn-actor" }
+vn-core = { path = "../vn-core" }
+vn-i18n = { path = "../vn-i18n" }
+vn-runtime = { path = "../vn-runtime" }
+vn-sim = { path = "../vn-sim" }
+vn-story = { path = "../vn-story" }
+vn-world = { path = "../vn-world" }

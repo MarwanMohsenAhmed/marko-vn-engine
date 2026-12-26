@@ -36,6 +36,11 @@ pub enum ToolError {
         /// Underlying save store error.
         source: vn_save::SaveError,
     },
+    /// Underlying `vn-bundle` failure while writing `.vnbundle` or `.vnpak` outputs.
+    Bundle {
+        /// Underlying bundle/archive error.
+        source: vn_bundle::BundleError,
+    },
 }
 
 impl fmt::Display for ToolError {
@@ -63,6 +68,7 @@ impl fmt::Display for ToolError {
             } => write!(f, "runtime error at playthrough step {step}: {source}"),
             Self::Runtime { step: None, source } => write!(f, "runtime error: {source}"),
             Self::Save { source } => write!(f, "save store error: {source}"),
+            Self::Bundle { source } => write!(f, "bundle error: {source}"),
         }
     }
 }
@@ -73,6 +79,7 @@ impl std::error::Error for ToolError {
             Self::Io { source, .. } => Some(source),
             Self::Runtime { source, .. } => Some(source.as_ref()),
             Self::Save { source } => Some(source),
+            Self::Bundle { source } => Some(source),
             Self::Diagnostics(_) | Self::Usage { .. } => None,
         }
     }
@@ -81,5 +88,11 @@ impl std::error::Error for ToolError {
 impl From<Diagnostics> for ToolError {
     fn from(diags: Diagnostics) -> Self {
         Self::Diagnostics(diags)
+    }
+}
+
+impl From<vn_bundle::BundleError> for ToolError {
+    fn from(source: vn_bundle::BundleError) -> Self {
+        Self::Bundle { source }
     }
 }
