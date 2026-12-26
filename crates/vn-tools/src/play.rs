@@ -16,12 +16,13 @@ use vn_save::SaveStore;
 use vn_sim::{Grant, TradeKind, TradeLine};
 use vn_story::FrameKind;
 
+use crate::assets::write_atomic_bytes;
 use crate::compile::{compile_project, CompiledProject};
 use crate::diagnostic::{code, Diagnostic, Diagnostics};
 use crate::error::ToolError;
 use crate::json::{
-    check_known_fields, parse_json_bytes, write_json_hash, write_json_str, JsonValue, SourcePos,
-    SpannedEntry, SpannedJson,
+    check_known_fields, parse_json_bytes, write_json_hash, write_json_str, JsonNumber, JsonValue,
+    SourcePos, SpannedEntry, SpannedJson,
 };
 use crate::schema::{parse_single_grant, BuiltinEffectSpec, RawGrant};
 
@@ -60,6 +61,9 @@ impl Drop for TempSaveDir {
 pub struct PlayOptions {
     /// Custom host handlers keyed by logical host effect name.
     custom_handlers: BTreeMap<String, Box<dyn HostHandler>>,
+    /// When `true`, skip `expect.state_hash` mismatch failures and atomically rewrite
+    /// `expect.state_hash` values in the script JSON if all other expectations pass.
+    update_hashes: bool,
 }
 
 impl PlayOptions {
@@ -79,6 +83,16 @@ impl PlayOptions {
             .insert(effect_name.into(), Box::new(handler));
         self
     }
+
+    /// Enables or disables `--update-hashes` mode.
+    ///
+    /// In update-hashes mode, all non-hash expectations (`mode`, `frame_kind`, `frame_node`,
+    /// `events`) are still strictly enforced; if every step succeeds, existing
+    /// `expect.state_hash` entries in the script JSON are updated atomically on disk.
+    pub fn with_update_hashes(&mut self, update: bool) -> &mut Self {
+        self.update_hashes = update;
+        self
+    }
 }
 
 /// Summary of a single executed playthrough step.
@@ -90,7 +104,7 @@ pub struct TraceStep {
     pub command: String,
     /// Active engine mode after the step (`"story"`, `"screen:<id>"`, or `"minigame:<id>"`).
     pub mode: String,
-    /// Resting frame kind (`"none"`, `"say"`, `"menu"`, `"screen"`, `"end"`).
+    /// Resting frame kind (`"none"`, `"say"`, `"menu"`, `"screen"`, `"minigame_request"`, `"end"`).
     pub frame_kind: String,
     /// Resting frame node ID, if any.
     pub frame_node: Option<String>,
@@ -166,6 +180,18 @@ pub fn run_playthrough(project_dir: &Path, script_path: &Path) -> Result<PlayTra
     run_playthrough_compiled(&compiled, script_path, PlayOptions::new())
 }
 
+/// Compiles `project_dir`, executes `script_path` verifying all non-hash expectations, and
+/// atomically updates stale `expect.state_hash` values in `script_path` on success.
+pub fn run_playthrough_update_hashes(
+    project_dir: &Path,
+    script_path: &Path,
+) -> Result<PlayTrace, ToolError> {
+    let compiled = compile_project(project_dir).map_err(ToolError::Diagnostics)?;
+    let mut opts = PlayOptions::new();
+    opts.with_update_hashes(true);
+    run_playthrough_compiled(&compiled, script_path, opts)
+}
+
 /// Compiles `project_dir` and executes `script_path` with caller-supplied [`PlayOptions`].
 pub fn run_playthrough_with_options(
     project_dir: &Path,
@@ -182,6 +208,7 @@ pub fn run_playthrough_compiled(
     script_path: &Path,
     options: PlayOptions,
 ) -> Result<PlayTrace, ToolError> {
+    let update_hashes = options.update_hashes;
     let script_label = script_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -192,13 +219,136 @@ pub fn run_playthrough_compiled(
         operation: "read_playthrough_script",
         source,
     })?;
-    let json = parse_json_bytes(&script_label, &raw_bytes).map_err(|d| {
+    let mut json = parse_json_bytes(&script_label, &raw_bytes).map_err(|d| {
         let mut ds = Diagnostics::new();
         ds.push(d);
         ToolError::Diagnostics(ds)
     })?;
     let script = parse_script(&script_label, &json).map_err(ToolError::Diagnostics)?;
-    execute_script(compiled, &script_label, &script, options)
+    let trace = execute_script(compiled, &script_label, &script, options)?;
+
+    if update_hashes {
+        let updated = apply_updated_hashes(&mut json, &trace);
+        if updated {
+            let mut rendered = String::new();
+            write_pretty_json(&mut rendered, &json, 0);
+            rendered.push('\n');
+            write_atomic_bytes(script_path, rendered.as_bytes())?;
+        }
+    }
+
+    Ok(trace)
+}
+
+/// Updates existing `steps[i].expect.state_hash` fields in `root` to match `trace`.
+/// Returns `true` if at least one hash value was updated.
+fn apply_updated_hashes(root: &mut SpannedJson, trace: &PlayTrace) -> bool {
+    let JsonValue::Object(ref mut map) = root.value else {
+        return false;
+    };
+    let Some(steps_entry) = map.get_mut("steps") else {
+        return false;
+    };
+    let JsonValue::Array(ref mut steps_arr) = steps_entry.value.value else {
+        return false;
+    };
+
+    let mut changed = false;
+    for (idx, step_json) in steps_arr.iter_mut().enumerate() {
+        let Some(trace_step) = trace.steps.get(idx) else {
+            break;
+        };
+        let JsonValue::Object(ref mut step_obj) = step_json.value else {
+            continue;
+        };
+        let Some(exp_entry) = step_obj.get_mut("expect") else {
+            continue;
+        };
+        let JsonValue::Object(ref mut exp_obj) = exp_entry.value.value else {
+            continue;
+        };
+        if let Some(hash_entry) = exp_obj.get_mut("state_hash") {
+            let new_hex = format!("0x{:016x}", trace_step.state_hash);
+            let same = matches!(&hash_entry.value.value, JsonValue::Str(s) if s == &new_hex);
+            if !same {
+                hash_entry.value.value = JsonValue::Str(new_hex);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn write_pretty_json(out: &mut String, val: &SpannedJson, indent: usize) {
+    match &val.value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonValue::Number(n) => match n {
+            JsonNumber::Int(i) => out.push_str(&i.to_string()),
+            JsonNumber::UInt(u) => out.push_str(&u.to_string()),
+            JsonNumber::Float(f) => out.push_str(&format!("{f:?}")),
+        },
+        JsonValue::Str(s) => write_json_str(out, s),
+        JsonValue::Array(arr) => {
+            if arr.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            let all_scalars = arr.iter().all(|v| {
+                matches!(
+                    v.value,
+                    JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::Str(_)
+                )
+            });
+            if all_scalars {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_pretty_json(out, item, indent);
+                }
+                out.push(']');
+                return;
+            }
+            out.push_str("[\n");
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(",\n");
+                }
+                push_indent(out, indent + 2);
+                write_pretty_json(out, item, indent + 2);
+            }
+            out.push('\n');
+            push_indent(out, indent);
+            out.push(']');
+        }
+        JsonValue::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            for (i, (k, entry)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(",\n");
+                }
+                push_indent(out, indent + 2);
+                write_json_str(out, k);
+                out.push_str(": ");
+                write_pretty_json(out, &entry.value, indent + 2);
+            }
+            out.push('\n');
+            push_indent(out, indent);
+            out.push('}');
+        }
+    }
+}
+
+fn push_indent(out: &mut String, spaces: usize) {
+    for _ in 0..spaces {
+        out.push(' ');
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +410,9 @@ enum RawCommand {
         screen: String,
     },
     CloseScreen,
+    Tick {
+        dt_ms: u32,
+    },
     Save {
         slot: u32,
     },
@@ -639,6 +792,11 @@ fn parse_step(
             check_known_fields(obj, &["command", "expect"], file, path, diags);
             RawCommand::CloseScreen
         }
+        "tick" => {
+            check_known_fields(obj, &["command", "dt_ms", "expect"], file, path, diags);
+            let dt_ms = req_u32(obj, "dt_ms", val.pos, file, path, diags)?;
+            RawCommand::Tick { dt_ms }
+        }
         "save" => {
             check_known_fields(obj, &["command", "slot", "expect"], file, path, diags);
             let slot = req_u32(obj, "slot", val.pos, file, path, diags)?;
@@ -817,6 +975,8 @@ fn execute_script(
             let _ = host_registry.register(effect_id, BoxedHandler(custom));
         } else if let Some(ref spec) = decl.builtin {
             register_builtin(&mut host_registry, effect_id, spec, interner);
+        } else if decl.id.starts_with("std.") {
+            // Canonical `std.*` effects are auto-registered by `vn_runtime::Engine::new`.
         } else {
             diags.push(Diagnostic::error(
                 code::PLAY_UNBOUND_HOST_EFFECT,
@@ -858,7 +1018,7 @@ fn execute_script(
         let summary = summarize_step(idx, cmd_label, &output, engine.interner());
 
         if let Some(ref exp) = step.expect {
-            verify_expectation(script_file, step.pos, &summary, exp)?;
+            verify_expectation(script_file, step.pos, &summary, exp, options.update_hashes)?;
         }
 
         trace_steps.push(summary);
@@ -887,6 +1047,15 @@ impl HostHandler for BoxedHandler {
         arg: Option<vn_core::Value>,
     ) -> Result<Vec<EngineEvent>, vn_runtime::RuntimeError> {
         self.0.execute(ctx, effect, arg)
+    }
+
+    fn execute_named(
+        &self,
+        ctx: &mut vn_runtime::HostContext<'_>,
+        effect: Id,
+        args: &BTreeMap<Id, vn_core::Value>,
+    ) -> Result<Vec<EngineEvent>, vn_runtime::RuntimeError> {
+        self.0.execute_named(ctx, effect, args)
     }
 }
 
@@ -1110,6 +1279,7 @@ fn resolve_command(
             screen: get(screen)?,
         },
         RawCommand::CloseScreen => EngineCommand::CloseScreen,
+        RawCommand::Tick { dt_ms } => EngineCommand::Tick { dt_ms: *dt_ms },
         RawCommand::Save { slot } => EngineCommand::Save { slot: *slot },
         RawCommand::Load { slot } => EngineCommand::Load { slot: *slot },
         RawCommand::Undo => EngineCommand::Undo,
@@ -1200,6 +1370,7 @@ fn verify_expectation(
     pos: SourcePos,
     actual: &TraceStep,
     expected: &StepExpectation,
+    skip_state_hash: bool,
 ) -> Result<(), ToolError> {
     let fail = |field: &str, exp: String, act: String| -> ToolError {
         let mut ds = Diagnostics::new();
@@ -1251,13 +1422,15 @@ fn verify_expectation(
             }
         }
     }
-    if let Some(sh) = expected.state_hash {
-        if actual.state_hash != sh {
-            return Err(fail(
-                "state_hash",
-                format!("0x{sh:016x}"),
-                format!("0x{:016x}", actual.state_hash),
-            ));
+    if !skip_state_hash {
+        if let Some(sh) = expected.state_hash {
+            if actual.state_hash != sh {
+                return Err(fail(
+                    "state_hash",
+                    format!("0x{sh:016x}"),
+                    format!("0x{:016x}", actual.state_hash),
+                ));
+            }
         }
     }
     Ok(())

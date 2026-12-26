@@ -4,11 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use vn_core::Value;
 use vn_runtime::ArgKind;
 
-use crate::assets::{AssetBudgets, AssetKind, BudgetPolicy, RawAssetEntry};
+use crate::assets::{discover_assets, AssetBudgets, AssetKind, BudgetPolicy, RawAssetEntry};
 use crate::diagnostic::{code, Diagnostic, Diagnostics};
-use crate::i18n::RawLocaleTable;
+
+/// Raw parsed locale file with per-key source positions for diagnostics.
+#[derive(Debug, Clone)]
+pub(crate) struct RawLocaleTable {
+    pub file: String,
+    pub entries: BTreeMap<String, (SourcePos, String)>,
+}
 use crate::json::{
     check_known_fields, parse_json_bytes, JsonNumber, JsonValue, SourceLoc, SourcePos,
     SpannedEntry, SpannedJson,
@@ -249,7 +256,9 @@ pub(crate) struct RawProjectManifest {
     pub locales: Vec<String>,
     pub default_locale: String,
     pub asset_root: String,
+    pub auto_assets: bool,
     pub asset_budgets: AssetBudgets,
+    pub var_defaults: BTreeMap<String, (Value, SourceLoc)>,
 }
 
 /// Whether the project's story is authored as a linear story file or a node graph file.
@@ -263,6 +272,10 @@ pub(crate) enum StorySource {
 #[derive(Debug, Clone)]
 pub(crate) enum RawCue {
     Background {
+        asset: String,
+        asset_loc: SourceLoc,
+    },
+    Scene {
         asset: String,
         asset_loc: SourceLoc,
     },
@@ -296,9 +309,15 @@ pub(crate) enum RawEffect {
         expr: String,
         loc: SourceLoc,
     },
+    AddVar {
+        name: String,
+        delta: String,
+        loc: SourceLoc,
+    },
     Host {
         effect: String,
-        arg: Option<String>,
+        args: BTreeMap<String, (String, SourceLoc)>,
+        is_named_args: bool,
         loc: SourceLoc,
     },
 }
@@ -313,6 +332,24 @@ pub(crate) struct RawMenuOption {
     pub target: Option<(String, SourceLoc)>,
 }
 
+/// Raw switch match arm.
+#[derive(Debug, Clone)]
+pub(crate) struct RawSwitchCase {
+    pub value: String,
+    pub value_loc: SourceLoc,
+    pub target: String,
+    pub target_loc: SourceLoc,
+}
+
+/// Raw label definition with optional formal parameters for parameterized `Call`.
+#[derive(Debug, Clone)]
+pub(crate) struct RawLabelDef {
+    pub name: String,
+    pub target: String,
+    pub params: Vec<String>,
+    pub loc: SourceLoc,
+}
+
 /// Raw story instruction.
 #[derive(Debug, Clone)]
 pub(crate) enum RawInstruction {
@@ -321,6 +358,8 @@ pub(crate) enum RawInstruction {
         face: Option<String>,
         text: String,
         text_loc: SourceLoc,
+        args: BTreeMap<String, (String, SourceLoc)>,
+        voice: Option<(String, SourceLoc)>,
     },
     Menu {
         text: Option<(String, SourceLoc)>,
@@ -329,14 +368,29 @@ pub(crate) enum RawInstruction {
     Screen {
         screen: String,
     },
+    StartMinigame {
+        minigame: String,
+        params: BTreeMap<String, (String, SourceLoc)>,
+    },
     Set {
         name: String,
         expr: String,
         expr_loc: SourceLoc,
     },
+    Let {
+        name: String,
+        expr: String,
+        expr_loc: SourceLoc,
+    },
+    AddVar {
+        name: String,
+        delta: String,
+        delta_loc: SourceLoc,
+    },
     Host {
         effect: String,
-        arg: Option<(String, SourceLoc)>,
+        args: BTreeMap<String, (String, SourceLoc)>,
+        is_named_args: bool,
     },
     Cue(RawCue),
     Jump {
@@ -349,9 +403,17 @@ pub(crate) enum RawInstruction {
         target: String,
         target_loc: SourceLoc,
     },
+    Switch {
+        expr: String,
+        expr_loc: SourceLoc,
+        cases: Vec<RawSwitchCase>,
+        default: Option<(String, SourceLoc)>,
+    },
     Call {
         target: String,
         target_loc: SourceLoc,
+        args: Vec<(String, SourceLoc)>,
+        preserve_stage: bool,
     },
     Return,
     End,
@@ -369,7 +431,7 @@ pub(crate) struct RawStoryNode {
 #[derive(Debug, Clone)]
 pub(crate) struct RawStory {
     pub file: String,
-    pub labels: Vec<(String, String, SourceLoc)>,
+    pub labels: Vec<RawLabelDef>,
     pub nodes: Vec<RawStoryNode>,
 }
 
@@ -397,7 +459,7 @@ pub(crate) struct RawGraphEdge {
 #[derive(Debug, Clone)]
 pub(crate) struct RawGraph {
     pub file: String,
-    pub labels: Vec<(String, String, SourceLoc)>,
+    pub labels: Vec<RawLabelDef>,
     pub nodes: Vec<RawStoryNode>,
     pub edges: Vec<RawGraphEdge>,
 }
@@ -531,6 +593,17 @@ pub(crate) struct RawTrigger {
     pub loc: SourceLoc,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RawClue {
+    pub id: String,
+    pub title_key: String,
+    pub title_key_loc: SourceLoc,
+    pub body_key: String,
+    pub body_key_loc: SourceLoc,
+    pub tags: Vec<String>,
+    pub loc: SourceLoc,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RawWorld {
     pub location_var: Option<String>,
@@ -539,6 +612,7 @@ pub(crate) struct RawWorld {
     pub schedules: Vec<RawSchedule>,
     pub quests: Vec<RawQuest>,
     pub triggers: Vec<RawTrigger>,
+    pub clues: Vec<RawClue>,
 }
 
 /// Raw sim catalog types.
@@ -623,12 +697,36 @@ pub(crate) struct RawLootTable {
     pub loc: SourceLoc,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RawRecipeItem {
+    pub item: String,
+    pub qty: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RawRecipeCurrencyCost {
+    pub currency: String,
+    pub amount: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RawRecipe {
+    pub id: String,
+    pub inputs: Vec<RawRecipeItem>,
+    pub currency_costs: Vec<RawRecipeCurrencyCost>,
+    pub outputs: Vec<RawRecipeItem>,
+    pub time_cost: u32,
+    pub condition: Option<(String, SourceLoc)>,
+    pub loc: SourceLoc,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RawSim {
     pub currencies: Vec<RawCurrency>,
     pub items: Vec<RawItem>,
     pub shops: Vec<RawShop>,
     pub loot_tables: Vec<RawLootTable>,
+    pub recipes: Vec<RawRecipe>,
 }
 
 /// Raw achievement definition.
@@ -654,6 +752,7 @@ pub(crate) struct RawProject {
     pub sim: RawSim,
     pub achievements: Vec<RawAchievement>,
     pub assets: Vec<RawAssetEntry>,
+    pub auto_assets_used: bool,
     pub locales: BTreeMap<String, RawLocaleTable>,
 }
 
@@ -970,6 +1069,7 @@ fn parse_arg_kind(s: &str) -> Option<ArgKind> {
         "id" => Some(ArgKind::Id),
         "optional_id" => Some(ArgKind::OptionalId),
         "any" => Some(ArgKind::Any),
+        "named" => Some(ArgKind::Named),
         _ => None,
     }
 }
@@ -982,7 +1082,11 @@ fn parse_arg_kind(s: &str) -> Option<ArgKind> {
 /// schema diagnostics without panicking.
 pub(crate) fn load_raw_project(project_root: &Path, diags: &mut Diagnostics) -> Option<RawProject> {
     let manifest_json = read_and_parse_json(project_root, "project.json", true, diags)?;
-    let manifest = parse_manifest(&manifest_json, diags)?;
+    let mut manifest = parse_manifest(&manifest_json, diags)?;
+
+    if let Some(vj) = read_and_parse_json(project_root, "vars.json", false, diags) {
+        parse_vars_object("vars.json", "vars", &vj, &mut manifest.var_defaults, diags);
+    }
 
     let (story, graph) = match &manifest.story_source {
         StorySource::StoryFile(f) => {
@@ -1014,9 +1118,18 @@ pub(crate) fn load_raw_project(project_root: &Path, diags: &mut Diagnostics) -> 
             .map(|j| parse_achievements("catalogs/achievements.json", &j, diags))
             .unwrap_or_default();
 
-    let assets = read_and_parse_json(project_root, "assets/assets.json", false, diags)
-        .map(|j| parse_assets("assets/assets.json", &j, diags))
-        .unwrap_or_default();
+    let assets_json_exists = project_root.join("assets/assets.json").exists();
+    let (assets, auto_assets_used) = if manifest.auto_assets || !assets_json_exists {
+        (
+            discover_assets(project_root, &manifest.asset_root, diags),
+            true,
+        )
+    } else {
+        let list = read_and_parse_json(project_root, "assets/assets.json", false, diags)
+            .map(|j| parse_assets("assets/assets.json", &j, diags))
+            .unwrap_or_default();
+        (list, false)
+    };
 
     let mut locales = BTreeMap::new();
     for locale in &manifest.locales {
@@ -1037,6 +1150,7 @@ pub(crate) fn load_raw_project(project_root: &Path, diags: &mut Diagnostics) -> 
         sim,
         achievements,
         assets,
+        auto_assets_used,
         locales,
     })
 }
@@ -1059,7 +1173,9 @@ fn parse_manifest(root: &SpannedJson, diags: &mut Diagnostics) -> Option<RawProj
             "locales",
             "default_locale",
             "asset_root",
+            "auto_assets",
             "asset_budgets",
+            "vars",
         ],
         file,
         path,
@@ -1254,11 +1370,35 @@ fn parse_manifest(root: &SpannedJson, diags: &mut Diagnostics) -> Option<RawProj
     let asset_root = opt_nonempty_str(obj, "asset_root", file, path, diags)
         .map_or_else(|| ".".to_string(), |(s, _)| s);
 
+    let auto_assets = if let Some(entry) = obj.get("auto_assets") {
+        match entry.value.as_bool() {
+            Some(b) => b,
+            None => {
+                diags.push(Diagnostic::error(
+                    code::SCHEMA_TYPE_MISMATCH,
+                    file,
+                    entry.value.pos.line,
+                    entry.value.pos.column,
+                    "project.auto_assets",
+                    "expected boolean for `auto_assets`",
+                ));
+                false
+            }
+        }
+    } else {
+        false
+    };
+
     let asset_budgets = if let Some(entry) = obj.get("asset_budgets") {
         parse_asset_budgets(&entry.value, file, "project.asset_budgets", diags)
     } else {
         AssetBudgets::default()
     };
+
+    let mut var_defaults = BTreeMap::new();
+    if let Some(entry) = obj.get("vars") {
+        parse_vars_object(file, "project.vars", &entry.value, &mut var_defaults, diags);
+    }
 
     Some(RawProjectManifest {
         format_version,
@@ -1273,7 +1413,9 @@ fn parse_manifest(root: &SpannedJson, diags: &mut Diagnostics) -> Option<RawProj
         locales,
         default_locale,
         asset_root,
+        auto_assets,
         asset_budgets,
+        var_defaults,
     })
 }
 
@@ -1289,7 +1431,14 @@ fn parse_asset_budgets(
     };
     check_known_fields(
         obj,
-        &["policy", "total_max_bytes", "per_kind_max_bytes"],
+        &[
+            "policy",
+            "total_max_bytes",
+            "per_kind_max_bytes",
+            "total_max_decoded_ram_bytes",
+            "per_kind_max_decoded_ram_bytes",
+            "max_texture_dim",
+        ],
         file,
         path,
         diags,
@@ -1353,7 +1502,161 @@ fn parse_asset_budgets(
             }
         }
     }
+    if let Some(entry) = obj.get("total_max_decoded_ram_bytes") {
+        match entry.value.decode_u64() {
+            Ok(v) => budgets.total_max_decoded_ram_bytes = Some(v),
+            Err(msg) => diags.push(Diagnostic::error(
+                code::JSON_NUMBER_INVALID,
+                file,
+                entry.value.pos.line,
+                entry.value.pos.column,
+                format!("{path}.total_max_decoded_ram_bytes"),
+                msg,
+            )),
+        }
+    }
+    if let Some(entry) = obj.get("per_kind_max_decoded_ram_bytes") {
+        let p = format!("{path}.per_kind_max_decoded_ram_bytes");
+        if let Some(map) = require_obj(&entry.value, file, &p, diags) {
+            for (k, e) in map {
+                let kp = format!("{p}.{k}");
+                let Some(kind) = AssetKind::parse(k) else {
+                    diags.push(Diagnostic::error(
+                        code::SCHEMA_UNKNOWN_FIELD,
+                        file,
+                        e.key_pos.line,
+                        e.key_pos.column,
+                        kp,
+                        format!("unknown asset kind `{k}` in per_kind_max_decoded_ram_bytes"),
+                    ));
+                    continue;
+                };
+                match e.value.decode_u64() {
+                    Ok(v) => {
+                        budgets.per_kind_max_decoded_ram_bytes.insert(kind, v);
+                    }
+                    Err(msg) => diags.push(Diagnostic::error(
+                        code::JSON_NUMBER_INVALID,
+                        file,
+                        e.value.pos.line,
+                        e.value.pos.column,
+                        kp,
+                        msg,
+                    )),
+                }
+            }
+        }
+    }
+    if let Some(entry) = obj.get("max_texture_dim") {
+        match entry.value.decode_u32() {
+            Ok(v) if v > 0 => budgets.max_texture_dim = Some(v),
+            Ok(_) => diags.push(Diagnostic::error(
+                code::SCHEMA_INVALID_VALUE,
+                file,
+                entry.value.pos.line,
+                entry.value.pos.column,
+                format!("{path}.max_texture_dim"),
+                "max_texture_dim must be >= 1",
+            )),
+            Err(msg) => diags.push(Diagnostic::error(
+                code::JSON_NUMBER_INVALID,
+                file,
+                entry.value.pos.line,
+                entry.value.pos.column,
+                format!("{path}.max_texture_dim"),
+                msg,
+            )),
+        }
+    }
     budgets
+}
+
+fn parse_vars_object(
+    file: &str,
+    path: &str,
+    val: &SpannedJson,
+    out: &mut BTreeMap<String, (Value, SourceLoc)>,
+    diags: &mut Diagnostics,
+) {
+    let Some(map) = require_obj(val, file, path, diags) else {
+        return;
+    };
+    for (name, e) in map {
+        let kp = format!("{path}.{name}");
+        if name.is_empty() {
+            diags.push(Diagnostic::error(
+                code::SCHEMA_INVALID_VALUE,
+                file,
+                e.key_pos.line,
+                e.key_pos.column,
+                kp,
+                "variable default name must not be empty",
+            ));
+            continue;
+        }
+        if out.contains_key(name) {
+            diags.push(Diagnostic::error(
+                code::MANIFEST_DUPLICATE_ENTRY,
+                file,
+                e.key_pos.line,
+                e.key_pos.column,
+                kp,
+                format!("duplicate default variable `{name}`"),
+            ));
+            continue;
+        }
+        let parsed = match &e.value.value {
+            JsonValue::Null => Some(Value::Null),
+            JsonValue::Bool(b) => Some(Value::Bool(*b)),
+            JsonValue::Str(s) => Some(Value::Str(s.clone())),
+            JsonValue::Number(JsonNumber::Int(n)) => Some(Value::Int(*n)),
+            JsonValue::Number(JsonNumber::UInt(u)) => match i64::try_from(*u) {
+                Ok(n) => Some(Value::Int(n)),
+                Err(_) => {
+                    diags.push(Diagnostic::error(
+                        code::JSON_NUMBER_INVALID,
+                        file,
+                        e.value.pos.line,
+                        e.value.pos.column,
+                        kp.clone(),
+                        format!("integer default `{u}` overflows i64"),
+                    ));
+                    None
+                }
+            },
+            JsonValue::Number(JsonNumber::Float(f)) => match Value::float(*f) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    diags.push(Diagnostic::error(
+                        code::JSON_NUMBER_INVALID,
+                        file,
+                        e.value.pos.line,
+                        e.value.pos.column,
+                        kp.clone(),
+                        "float default must be finite",
+                    ));
+                    None
+                }
+            },
+            _ => {
+                diags.push(Diagnostic::error(
+                    code::SCHEMA_TYPE_MISMATCH,
+                    file,
+                    e.value.pos.line,
+                    e.value.pos.column,
+                    kp.clone(),
+                    format!(
+                        "variable default for `{name}` must be null, bool, int, float, or string; found {}",
+                        e.value.value.type_name()
+                    ),
+                ));
+                None
+            }
+        };
+        if let Some(v) = parsed {
+            out.insert(name.clone(), (v, SourceLoc::new(file, e.value.pos, kp)));
+        }
+    }
 }
 
 fn parse_host_effect_decl(
@@ -1664,7 +1967,7 @@ fn parse_labels_map(
     file: &str,
     path: &str,
     diags: &mut Diagnostics,
-) -> Vec<(String, String, SourceLoc)> {
+) -> Vec<RawLabelDef> {
     let mut labels = Vec::new();
     let Some(entry) = obj.get("labels") else {
         return labels;
@@ -1686,22 +1989,87 @@ fn parse_labels_map(
             ));
             continue;
         }
-        match e.value.as_str() {
-            Some(target) if !target.is_empty() => {
-                labels.push((
-                    label_name.clone(),
-                    target.to_string(),
-                    SourceLoc::new(file, e.value.pos, kp),
+        if let Some(target) = e.value.as_str() {
+            if target.is_empty() {
+                diags.push(Diagnostic::error(
+                    code::SCHEMA_INVALID_VALUE,
+                    file,
+                    e.value.pos.line,
+                    e.value.pos.column,
+                    kp,
+                    "label target must be a non-empty node ID string",
                 ));
+            } else {
+                labels.push(RawLabelDef {
+                    name: label_name.clone(),
+                    target: target.to_string(),
+                    params: Vec::new(),
+                    loc: SourceLoc::new(file, e.value.pos, kp),
+                });
             }
-            _ => diags.push(Diagnostic::error(
+        } else if let Some(lobj) = e.value.as_object() {
+            check_known_fields(lobj, &["target", "params"], file, &kp, diags);
+            if let Some((target, _)) =
+                require_nonempty_str(lobj, "target", e.value.pos, file, &kp, diags)
+            {
+                let mut params = Vec::new();
+                let mut seen = BTreeSet::new();
+                if let Some(pe) = lobj.get("params") {
+                    if let Some(arr) = pe.value.as_array() {
+                        for (pi, pitem) in arr.iter().enumerate() {
+                            let pp = format!("{kp}.params[{pi}]");
+                            match pitem.as_str() {
+                                Some(s) if !s.is_empty() => {
+                                    if !seen.insert(s.to_string()) {
+                                        diags.push(Diagnostic::error(
+                                            code::SCHEMA_INVALID_VALUE,
+                                            file,
+                                            pitem.pos.line,
+                                            pitem.pos.column,
+                                            pp,
+                                            format!("duplicate label parameter `{s}`"),
+                                        ));
+                                    } else {
+                                        params.push(s.to_string());
+                                    }
+                                }
+                                _ => diags.push(Diagnostic::error(
+                                    code::SCHEMA_INVALID_VALUE,
+                                    file,
+                                    pitem.pos.line,
+                                    pitem.pos.column,
+                                    pp,
+                                    "label parameter must be a non-empty string",
+                                )),
+                            }
+                        }
+                    } else {
+                        diags.push(Diagnostic::error(
+                            code::SCHEMA_TYPE_MISMATCH,
+                            file,
+                            pe.value.pos.line,
+                            pe.value.pos.column,
+                            format!("{kp}.params"),
+                            "expected array for label `params`",
+                        ));
+                    }
+                }
+                labels.push(RawLabelDef {
+                    name: label_name.clone(),
+                    target,
+                    params,
+                    loc: SourceLoc::new(file, e.value.pos, kp),
+                });
+            }
+        } else {
+            diags.push(Diagnostic::error(
                 code::SCHEMA_INVALID_VALUE,
                 file,
                 e.value.pos.line,
                 e.value.pos.column,
                 kp,
-                "label target must be a non-empty node ID string",
-            )),
+                "label target must be a non-empty node ID string or `{target, params}` object",
+            ));
         }
     }
     labels
@@ -1858,15 +2226,22 @@ fn parse_story_node(
 
     let instruction = match kind.as_str() {
         "say" => {
-            check_fields(&["id", "kind", "speaker", "face", "text"], diags);
+            check_fields(
+                &["id", "kind", "speaker", "face", "text", "args", "voice"],
+                diags,
+            );
             let speaker = opt_nonempty_str(obj, "speaker", file, path, diags);
             let face = opt_nonempty_str(obj, "face", file, path, diags).map(|(s, _)| s);
             let (text, text_loc) = require_nonempty_str(obj, "text", val.pos, file, path, diags)?;
+            let args = parse_expr_map_field(obj, "args", file, path, diags);
+            let voice = opt_nonempty_str(obj, "voice", file, path, diags);
             RawInstruction::Say {
                 speaker,
                 face,
                 text,
                 text_loc,
+                args,
+                voice,
             }
         }
         "menu" => {
@@ -1908,6 +2283,12 @@ fn parse_story_node(
             let (screen, _) = require_nonempty_str(obj, "screen", val.pos, file, path, diags)?;
             RawInstruction::Screen { screen }
         }
+        "minigame" | "start_minigame" => {
+            check_fields(&["id", "kind", "minigame", "params"], diags);
+            let (minigame, _) = require_nonempty_str(obj, "minigame", val.pos, file, path, diags)?;
+            let params = parse_expr_map_field(obj, "params", file, path, diags);
+            RawInstruction::StartMinigame { minigame, params }
+        }
         "set" => {
             check_fields(&["id", "kind", "name", "expr"], diags);
             let (name, _) = require_nonempty_str(obj, "name", val.pos, file, path, diags)?;
@@ -1918,11 +2299,36 @@ fn parse_story_node(
                 expr_loc,
             }
         }
+        "let" => {
+            check_fields(&["id", "kind", "name", "expr"], diags);
+            let (name, _) = require_nonempty_str(obj, "name", val.pos, file, path, diags)?;
+            let (expr, expr_loc) = require_nonempty_str(obj, "expr", val.pos, file, path, diags)?;
+            RawInstruction::Let {
+                name,
+                expr,
+                expr_loc,
+            }
+        }
+        "add_var" => {
+            check_fields(&["id", "kind", "name", "delta"], diags);
+            let (name, _) = require_nonempty_str(obj, "name", val.pos, file, path, diags)?;
+            let (delta, delta_loc) =
+                require_nonempty_str(obj, "delta", val.pos, file, path, diags)?;
+            RawInstruction::AddVar {
+                name,
+                delta,
+                delta_loc,
+            }
+        }
         "host" => {
-            check_fields(&["id", "kind", "effect", "arg"], diags);
+            check_fields(&["id", "kind", "effect", "arg", "args"], diags);
             let (effect, _) = require_nonempty_str(obj, "effect", val.pos, file, path, diags)?;
-            let arg = opt_nonempty_str(obj, "arg", file, path, diags);
-            RawInstruction::Host { effect, arg }
+            let (args, is_named_args) = parse_host_args(obj, file, path, diags);
+            RawInstruction::Host {
+                effect,
+                args,
+                is_named_args,
+            }
         }
         "cue" => {
             let cue = parse_cue_fields(obj, val.pos, file, path, extra, diags)?;
@@ -1947,11 +2353,106 @@ fn parse_story_node(
                 target_loc,
             }
         }
+        "switch" => {
+            check_fields(&["id", "kind", "expr", "cases", "default"], diags);
+            let (expr, expr_loc) = require_nonempty_str(obj, "expr", val.pos, file, path, diags)?;
+            let mut cases = Vec::new();
+            if let Some(cval) = require_field(obj, "cases", val.pos, file, path, diags) {
+                if let Some(arr) = cval.as_array() {
+                    for (ci, citem) in arr.iter().enumerate() {
+                        let cp = format!("{path}.cases[{ci}]");
+                        if let Some(cobj) = require_obj(citem, file, &cp, diags) {
+                            check_known_fields(cobj, &["value", "target"], file, &cp, diags);
+                            if let (Some((value, value_loc)), Some((target, target_loc))) = (
+                                require_nonempty_str(cobj, "value", citem.pos, file, &cp, diags),
+                                require_nonempty_str(cobj, "target", citem.pos, file, &cp, diags),
+                            ) {
+                                cases.push(RawSwitchCase {
+                                    value,
+                                    value_loc,
+                                    target,
+                                    target_loc,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    diags.push(Diagnostic::error(
+                        code::SCHEMA_TYPE_MISMATCH,
+                        file,
+                        cval.pos.line,
+                        cval.pos.column,
+                        format!("{path}.cases"),
+                        "expected array for `cases`",
+                    ));
+                }
+            }
+            let default = opt_nonempty_str(obj, "default", file, path, diags);
+            RawInstruction::Switch {
+                expr,
+                expr_loc,
+                cases,
+                default,
+            }
+        }
         "call" => {
-            check_fields(&["id", "kind", "target"], diags);
+            check_fields(&["id", "kind", "target", "args", "preserve_stage"], diags);
             let (target, target_loc) =
                 require_nonempty_str(obj, "target", val.pos, file, path, diags)?;
-            RawInstruction::Call { target, target_loc }
+            let mut args = Vec::new();
+            if let Some(ae) = obj.get("args") {
+                if let Some(arr) = ae.value.as_array() {
+                    for (ai, aitem) in arr.iter().enumerate() {
+                        let ap = format!("{path}.args[{ai}]");
+                        match aitem.as_str() {
+                            Some(s) if !s.is_empty() => {
+                                args.push((s.to_string(), SourceLoc::new(file, aitem.pos, ap)));
+                            }
+                            _ => diags.push(Diagnostic::error(
+                                code::SCHEMA_INVALID_VALUE,
+                                file,
+                                aitem.pos.line,
+                                aitem.pos.column,
+                                ap,
+                                "call argument must be a non-empty expression string",
+                            )),
+                        }
+                    }
+                } else {
+                    diags.push(Diagnostic::error(
+                        code::SCHEMA_TYPE_MISMATCH,
+                        file,
+                        ae.value.pos.line,
+                        ae.value.pos.column,
+                        format!("{path}.args"),
+                        "expected array for call `args`",
+                    ));
+                }
+            }
+            let preserve_stage = if let Some(pe) = obj.get("preserve_stage") {
+                match pe.value.as_bool() {
+                    Some(b) => b,
+                    None => {
+                        diags.push(Diagnostic::error(
+                            code::SCHEMA_TYPE_MISMATCH,
+                            file,
+                            pe.value.pos.line,
+                            pe.value.pos.column,
+                            format!("{path}.preserve_stage"),
+                            "expected boolean for `preserve_stage`",
+                        ));
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            RawInstruction::Call {
+                target,
+                target_loc,
+                args,
+                preserve_stage,
+            }
         }
         "return" => {
             check_fields(&["id", "kind"], diags);
@@ -2001,6 +2502,12 @@ fn parse_cue_fields(
             let (asset, asset_loc) =
                 require_nonempty_str(obj, "asset", parent_pos, file, path, diags)?;
             Some(RawCue::Background { asset, asset_loc })
+        }
+        "scene" => {
+            check_fields(&["id", "kind", "cue_kind", "asset"], diags);
+            let (asset, asset_loc) =
+                require_nonempty_str(obj, "asset", parent_pos, file, path, diags)?;
+            Some(RawCue::Scene { asset, asset_loc })
         }
         "show" => {
             check_fields(
@@ -2103,13 +2610,27 @@ fn parse_effects_array(
                     out.push(RawEffect::Set { name, expr, loc });
                 }
             }
+            "add_var" => {
+                check_known_fields(eobj, &["kind", "name", "delta"], file, &p, diags);
+                if let (Some((name, _)), Some((delta, loc))) = (
+                    require_nonempty_str(eobj, "name", item.pos, file, &p, diags),
+                    require_nonempty_str(eobj, "delta", item.pos, file, &p, diags),
+                ) {
+                    out.push(RawEffect::AddVar { name, delta, loc });
+                }
+            }
             "host" => {
-                check_known_fields(eobj, &["kind", "effect", "arg"], file, &p, diags);
+                check_known_fields(eobj, &["kind", "effect", "arg", "args"], file, &p, diags);
                 if let Some((effect, loc)) =
                     require_nonempty_str(eobj, "effect", item.pos, file, &p, diags)
                 {
-                    let arg = opt_nonempty_str(eobj, "arg", file, &p, diags).map(|(s, _)| s);
-                    out.push(RawEffect::Host { effect, arg, loc });
+                    let (args, is_named_args) = parse_host_args(eobj, file, &p, diags);
+                    out.push(RawEffect::Host {
+                        effect,
+                        args,
+                        is_named_args,
+                        loc,
+                    });
                 }
             }
             _ => diags.push(Diagnostic::error(
@@ -2118,11 +2639,90 @@ fn parse_effects_array(
                 kloc.pos.line,
                 kloc.pos.column,
                 kloc.path,
-                format!("unknown effect kind `{kind}`; expected `set` or `host`"),
+                format!("unknown effect kind `{kind}`; expected `set`, `add_var`, or `host`"),
             )),
         }
     }
     out
+}
+
+fn parse_expr_map_field(
+    obj: &BTreeMap<String, SpannedEntry>,
+    field: &str,
+    file: &str,
+    path: &str,
+    diags: &mut Diagnostics,
+) -> BTreeMap<String, (String, SourceLoc)> {
+    let mut out = BTreeMap::new();
+    let Some(entry) = obj.get(field) else {
+        return out;
+    };
+    let fp = format!("{path}.{field}");
+    let Some(map) = require_obj(&entry.value, file, &fp, diags) else {
+        return out;
+    };
+    for (k, e) in map {
+        let kp = format!("{fp}.{k}");
+        if k.is_empty() {
+            diags.push(Diagnostic::error(
+                code::SCHEMA_INVALID_VALUE,
+                file,
+                e.key_pos.line,
+                e.key_pos.column,
+                kp,
+                format!("`{field}` key must not be empty"),
+            ));
+            continue;
+        }
+        match e.value.as_str() {
+            Some(s) if !s.is_empty() => {
+                out.insert(
+                    k.clone(),
+                    (s.to_string(), SourceLoc::new(file, e.value.pos, kp)),
+                );
+            }
+            _ => diags.push(Diagnostic::error(
+                code::SCHEMA_INVALID_VALUE,
+                file,
+                e.value.pos.line,
+                e.value.pos.column,
+                kp,
+                format!("`{field}.{k}` must be a non-empty expression string"),
+            )),
+        }
+    }
+    out
+}
+
+fn parse_host_args(
+    obj: &BTreeMap<String, SpannedEntry>,
+    file: &str,
+    path: &str,
+    diags: &mut Diagnostics,
+) -> (BTreeMap<String, (String, SourceLoc)>, bool) {
+    let has_arg = obj.contains_key("arg");
+    let has_args = obj.contains_key("args");
+    if has_arg && has_args {
+        let pos = obj.get("args").map_or(SourcePos::ZERO, |e| e.value.pos);
+        diags.push(Diagnostic::error(
+            code::SCHEMA_INVALID_VALUE,
+            file,
+            pos.line,
+            pos.column,
+            format!("{path}.args"),
+            "host invocation cannot specify both `arg` and `args`",
+        ));
+        return (BTreeMap::new(), true);
+    }
+    if has_args {
+        (parse_expr_map_field(obj, "args", file, path, diags), true)
+    } else if let Some((expr, loc)) = opt_nonempty_str(obj, "arg", file, path, diags) {
+        let mut map = BTreeMap::new();
+        map.insert("arg".to_string(), (expr, loc));
+        (map, false)
+    } else {
+        (BTreeMap::new(), false)
+    }
 }
 
 fn parse_menu_option(
@@ -2235,7 +2835,8 @@ fn parse_actors(file: &str, root: &SpannedJson, diags: &mut Diagnostics) -> Vec<
     let Some(obj) = require_obj(root, file, "actors", diags) else {
         return out;
     };
-    check_known_fields(obj, &["actors"], file, "actors", diags);
+    check_known_fields(obj, &["actors", "pose_templates"], file, "actors", diags);
+    let pose_templates = parse_pose_templates(obj, file, diags);
     let Some(arr_val) = require_field(obj, "actors", root.pos, file, "actors", diags) else {
         return out;
     };
@@ -2267,6 +2868,7 @@ fn parse_actors(file: &str, root: &SpannedJson, diags: &mut Diagnostics) -> Vec<
                 "default_pose",
                 "default_location",
                 "outfits",
+                "pose_template",
                 "poses",
                 "stats",
             ],
@@ -2353,8 +2955,44 @@ fn parse_actors(file: &str, root: &SpannedJson, diags: &mut Diagnostics) -> Vec<
         }
 
         let mut poses = Vec::new();
-        if let Some(pv) = require_field(aobj, "poses", item.pos, file, &ap, diags) {
-            if let Some(parr) = pv.as_array() {
+        let template_name = opt_nonempty_str(aobj, "pose_template", file, &ap, diags);
+        if let Some((ref tname, ref tloc)) = template_name {
+            if let Some(entries) = pose_templates.get(tname) {
+                for (pid, pattern) in entries {
+                    let expanded = pattern.replace("{actor}", &id).replace("{pose}", pid);
+                    if expanded.is_empty() || expanded.contains('{') || expanded.contains('}') {
+                        diags.push(Diagnostic::error(
+                            code::SCHEMA_INVALID_VALUE,
+                            file,
+                            tloc.pos.line,
+                            tloc.pos.column,
+                            &tloc.path,
+                            format!(
+                                "pose template `{tname}` produced invalid asset ID `{expanded}` for actor `{id}` pose `{pid}`"
+                            ),
+                        ));
+                    } else {
+                        poses.push(RawPose {
+                            id: pid.clone(),
+                            asset: expanded,
+                            asset_loc: tloc.clone(),
+                        });
+                    }
+                }
+            } else {
+                diags.push(Diagnostic::error(
+                    code::SCHEMA_INVALID_VALUE,
+                    file,
+                    tloc.pos.line,
+                    tloc.pos.column,
+                    &tloc.path,
+                    format!("unknown pose_template `{tname}`"),
+                ));
+            }
+        }
+
+        if let Some(pe) = aobj.get("poses") {
+            if let Some(parr) = pe.value.as_array() {
                 for (pi, pitem) in parr.iter().enumerate() {
                     let pp = format!("{ap}.poses[{pi}]");
                     if let Some(pobj) = require_obj(pitem, file, &pp, diags) {
@@ -2363,15 +3001,38 @@ fn parse_actors(file: &str, root: &SpannedJson, diags: &mut Diagnostics) -> Vec<
                             require_nonempty_str(pobj, "id", pitem.pos, file, &pp, diags),
                             require_nonempty_str(pobj, "asset", pitem.pos, file, &pp, diags),
                         ) {
-                            poses.push(RawPose {
-                                id: pid,
-                                asset,
-                                asset_loc,
-                            });
+                            if let Some(existing) = poses.iter_mut().find(|p| p.id == pid) {
+                                existing.asset = asset;
+                                existing.asset_loc = asset_loc;
+                            } else {
+                                poses.push(RawPose {
+                                    id: pid,
+                                    asset,
+                                    asset_loc,
+                                });
+                            }
                         }
                     }
                 }
+            } else {
+                diags.push(Diagnostic::error(
+                    code::SCHEMA_TYPE_MISMATCH,
+                    file,
+                    pe.value.pos.line,
+                    pe.value.pos.column,
+                    format!("{ap}.poses"),
+                    "expected array for `poses`",
+                ));
             }
+        } else if template_name.is_none() {
+            diags.push(Diagnostic::error(
+                code::SCHEMA_MISSING_FIELD,
+                file,
+                item.pos.line,
+                item.pos.column,
+                format!("{ap}.poses"),
+                "missing required field `poses` (or `pose_template`)",
+            ));
         }
 
         let mut stats = Vec::new();
@@ -2432,6 +3093,114 @@ fn parse_actors(file: &str, root: &SpannedJson, diags: &mut Diagnostics) -> Vec<
     out
 }
 
+fn parse_pose_templates(
+    obj: &BTreeMap<String, SpannedEntry>,
+    file: &str,
+    diags: &mut Diagnostics,
+) -> BTreeMap<String, Vec<(String, String)>> {
+    let mut templates = BTreeMap::new();
+    let Some(entry) = obj.get("pose_templates") else {
+        return templates;
+    };
+    let tp = "actors.pose_templates";
+    let Some(map) = require_obj(&entry.value, file, tp, diags) else {
+        return templates;
+    };
+    for (tname, te) in map {
+        let p = format!("{tp}.{tname}");
+        let Some(tobj) = require_obj(&te.value, file, &p, diags) else {
+            continue;
+        };
+        check_known_fields(tobj, &["asset_pattern", "poses"], file, &p, diags);
+        let default_pattern =
+            opt_nonempty_str(tobj, "asset_pattern", file, &p, diags).map(|(s, _)| s);
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
+        if let Some(pv) = require_field(tobj, "poses", te.value.pos, file, &p, diags) {
+            if let Some(arr) = pv.as_array() {
+                for (pi, pitem) in arr.iter().enumerate() {
+                    let pp = format!("{p}.poses[{pi}]");
+                    if let Some(pid) = pitem.as_str() {
+                        if pid.is_empty() {
+                            diags.push(Diagnostic::error(
+                                code::SCHEMA_INVALID_VALUE,
+                                file,
+                                pitem.pos.line,
+                                pitem.pos.column,
+                                pp,
+                                "pose ID in template must not be empty",
+                            ));
+                            continue;
+                        }
+                        let Some(ref pat) = default_pattern else {
+                            diags.push(Diagnostic::error(
+                                code::SCHEMA_MISSING_FIELD,
+                                file,
+                                pitem.pos.line,
+                                pitem.pos.column,
+                                format!("{p}.asset_pattern"),
+                                "string pose entries in pose_template require `asset_pattern`",
+                            ));
+                            continue;
+                        };
+                        if !seen.insert(pid.to_string()) {
+                            diags.push(Diagnostic::error(
+                                code::SCHEMA_INVALID_VALUE,
+                                file,
+                                pitem.pos.line,
+                                pitem.pos.column,
+                                pp,
+                                format!("duplicate pose `{pid}` in pose_template `{tname}`"),
+                            ));
+                        } else {
+                            entries.push((pid.to_string(), pat.clone()));
+                        }
+                    } else if let Some(pobj) = pitem.as_object() {
+                        check_known_fields(pobj, &["id", "asset"], file, &pp, diags);
+                        if let (Some((pid, _)), Some((asset, _))) = (
+                            require_nonempty_str(pobj, "id", pitem.pos, file, &pp, diags),
+                            require_nonempty_str(pobj, "asset", pitem.pos, file, &pp, diags),
+                        ) {
+                            if !seen.insert(pid.clone()) {
+                                diags.push(Diagnostic::error(
+                                    code::SCHEMA_INVALID_VALUE,
+                                    file,
+                                    pitem.pos.line,
+                                    pitem.pos.column,
+                                    pp,
+                                    format!("duplicate pose `{pid}` in pose_template `{tname}`"),
+                                ));
+                            } else {
+                                entries.push((pid, asset));
+                            }
+                        }
+                    } else {
+                        diags.push(Diagnostic::error(
+                            code::SCHEMA_TYPE_MISMATCH,
+                            file,
+                            pitem.pos.line,
+                            pitem.pos.column,
+                            pp,
+                            "pose template entry must be a string or `{id, asset}` object",
+                        ));
+                    }
+                }
+            } else {
+                diags.push(Diagnostic::error(
+                    code::SCHEMA_TYPE_MISMATCH,
+                    file,
+                    pv.pos.line,
+                    pv.pos.column,
+                    format!("{p}.poses"),
+                    "expected array for pose_template `poses`",
+                ));
+            }
+        }
+        templates.insert(tname.clone(), entries);
+    }
+    templates
+}
+
 fn parse_world(file: &str, root: &SpannedJson, diags: &mut Diagnostics) -> RawWorld {
     let mut world = RawWorld::default();
     let Some(obj) = require_obj(root, file, "world", diags) else {
@@ -2446,6 +3215,7 @@ fn parse_world(file: &str, root: &SpannedJson, diags: &mut Diagnostics) -> RawWo
             "schedules",
             "quests",
             "triggers",
+            "clues",
         ],
         file,
         "world",
@@ -2737,6 +3507,82 @@ fn parse_world(file: &str, root: &SpannedJson, diags: &mut Diagnostics) -> RawWo
         }
     }
 
+    if let Some(ce) = obj.get("clues") {
+        if let Some(arr) = ce.value.as_array() {
+            for (i, item) in arr.iter().enumerate() {
+                let cp = format!("world.clues[{i}]");
+                let Some(cobj) = require_obj(item, file, &cp, diags) else {
+                    continue;
+                };
+                check_known_fields(
+                    cobj,
+                    &["id", "title_key", "body_key", "tags"],
+                    file,
+                    &cp,
+                    diags,
+                );
+                let (
+                    Some((id, loc)),
+                    Some((title_key, title_key_loc)),
+                    Some((body_key, body_key_loc)),
+                ) = (
+                    require_nonempty_str(cobj, "id", item.pos, file, &cp, diags),
+                    require_nonempty_str(cobj, "title_key", item.pos, file, &cp, diags),
+                    require_nonempty_str(cobj, "body_key", item.pos, file, &cp, diags),
+                )
+                else {
+                    continue;
+                };
+                let mut tags = Vec::new();
+                if let Some(te) = cobj.get("tags") {
+                    if let Some(tarr) = te.value.as_array() {
+                        for (ti, titem) in tarr.iter().enumerate() {
+                            let tp = format!("{cp}.tags[{ti}]");
+                            match titem.as_str() {
+                                Some(s) if !s.is_empty() => tags.push(s.to_string()),
+                                _ => diags.push(Diagnostic::error(
+                                    code::SCHEMA_INVALID_VALUE,
+                                    file,
+                                    titem.pos.line,
+                                    titem.pos.column,
+                                    tp,
+                                    "clue tag must be a non-empty string",
+                                )),
+                            }
+                        }
+                    } else {
+                        diags.push(Diagnostic::error(
+                            code::SCHEMA_TYPE_MISMATCH,
+                            file,
+                            te.value.pos.line,
+                            te.value.pos.column,
+                            format!("{cp}.tags"),
+                            "expected array for clue `tags`",
+                        ));
+                    }
+                }
+                world.clues.push(RawClue {
+                    id,
+                    title_key,
+                    title_key_loc,
+                    body_key,
+                    body_key_loc,
+                    tags,
+                    loc,
+                });
+            }
+        } else {
+            diags.push(Diagnostic::error(
+                code::SCHEMA_TYPE_MISMATCH,
+                file,
+                ce.value.pos.line,
+                ce.value.pos.column,
+                "world.clues",
+                "expected array for `clues`",
+            ));
+        }
+    }
+
     world
 }
 
@@ -2747,7 +3593,7 @@ fn parse_sim(file: &str, root: &SpannedJson, diags: &mut Diagnostics) -> RawSim 
     };
     check_known_fields(
         obj,
-        &["currencies", "items", "shops", "loot_tables"],
+        &["currencies", "items", "shops", "loot_tables", "recipes"],
         file,
         "sim",
         diags,
@@ -3079,6 +3925,155 @@ fn parse_sim(file: &str, root: &SpannedJson, diags: &mut Diagnostics) -> RawSim 
                 }
                 sim.loot_tables.push(RawLootTable { id, entries, loc });
             }
+        }
+    }
+
+    if let Some(re) = obj.get("recipes") {
+        if let Some(arr) = re.value.as_array() {
+            for (i, item) in arr.iter().enumerate() {
+                let rp = format!("sim.recipes[{i}]");
+                let Some(robj) = require_obj(item, file, &rp, diags) else {
+                    continue;
+                };
+                check_known_fields(
+                    robj,
+                    &[
+                        "id",
+                        "inputs",
+                        "currency_costs",
+                        "outputs",
+                        "time_cost",
+                        "condition",
+                    ],
+                    file,
+                    &rp,
+                    diags,
+                );
+                let Some((id, loc)) = require_nonempty_str(robj, "id", item.pos, file, &rp, diags)
+                else {
+                    continue;
+                };
+                let mut inputs = Vec::new();
+                if let Some(ie) = robj.get("inputs") {
+                    if let Some(iarr) = ie.value.as_array() {
+                        for (ii, iitem) in iarr.iter().enumerate() {
+                            let ip = format!("{rp}.inputs[{ii}]");
+                            if let Some(iobj) = require_obj(iitem, file, &ip, diags) {
+                                check_known_fields(iobj, &["item", "qty"], file, &ip, diags);
+                                if let (Some((it, _)), Some(qty)) = (
+                                    require_nonempty_str(iobj, "item", iitem.pos, file, &ip, diags),
+                                    require_u32(iobj, "qty", iitem.pos, file, &ip, diags),
+                                ) {
+                                    inputs.push(RawRecipeItem { item: it, qty });
+                                }
+                            }
+                        }
+                    } else {
+                        diags.push(Diagnostic::error(
+                            code::SCHEMA_TYPE_MISMATCH,
+                            file,
+                            ie.value.pos.line,
+                            ie.value.pos.column,
+                            format!("{rp}.inputs"),
+                            "expected array for recipe `inputs`",
+                        ));
+                    }
+                }
+                let mut currency_costs = Vec::new();
+                if let Some(ce) = robj.get("currency_costs") {
+                    if let Some(carr) = ce.value.as_array() {
+                        for (ci, citem) in carr.iter().enumerate() {
+                            let cp = format!("{rp}.currency_costs[{ci}]");
+                            if let Some(cobj) = require_obj(citem, file, &cp, diags) {
+                                check_known_fields(cobj, &["currency", "amount"], file, &cp, diags);
+                                if let (Some((cur, _)), Some(amount)) = (
+                                    require_nonempty_str(
+                                        cobj, "currency", citem.pos, file, &cp, diags,
+                                    ),
+                                    require_i64(cobj, "amount", citem.pos, file, &cp, diags),
+                                ) {
+                                    currency_costs.push(RawRecipeCurrencyCost {
+                                        currency: cur,
+                                        amount,
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        diags.push(Diagnostic::error(
+                            code::SCHEMA_TYPE_MISMATCH,
+                            file,
+                            ce.value.pos.line,
+                            ce.value.pos.column,
+                            format!("{rp}.currency_costs"),
+                            "expected array for recipe `currency_costs`",
+                        ));
+                    }
+                }
+                let mut outputs = Vec::new();
+                if let Some(ov) = require_field(robj, "outputs", item.pos, file, &rp, diags) {
+                    if let Some(oarr) = ov.as_array() {
+                        for (oi, oitem) in oarr.iter().enumerate() {
+                            let op = format!("{rp}.outputs[{oi}]");
+                            if let Some(oobj) = require_obj(oitem, file, &op, diags) {
+                                check_known_fields(oobj, &["item", "qty"], file, &op, diags);
+                                if let (Some((it, _)), Some(qty)) = (
+                                    require_nonempty_str(oobj, "item", oitem.pos, file, &op, diags),
+                                    require_u32(oobj, "qty", oitem.pos, file, &op, diags),
+                                ) {
+                                    outputs.push(RawRecipeItem { item: it, qty });
+                                }
+                            }
+                        }
+                    } else {
+                        diags.push(Diagnostic::error(
+                            code::SCHEMA_TYPE_MISMATCH,
+                            file,
+                            ov.pos.line,
+                            ov.pos.column,
+                            format!("{rp}.outputs"),
+                            "expected array for recipe `outputs`",
+                        ));
+                    }
+                }
+                let time_cost = if let Some(te) = robj.get("time_cost") {
+                    match te.value.decode_u32() {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            diags.push(Diagnostic::error(
+                                code::JSON_NUMBER_INVALID,
+                                file,
+                                te.value.pos.line,
+                                te.value.pos.column,
+                                format!("{rp}.time_cost"),
+                                msg,
+                            ));
+                            0
+                        }
+                    }
+                } else {
+                    0
+                };
+                let condition = opt_nonempty_str(robj, "condition", file, &rp, diags);
+                sim.recipes.push(RawRecipe {
+                    id,
+                    inputs,
+                    currency_costs,
+                    outputs,
+                    time_cost,
+                    condition,
+                    loc,
+                });
+            }
+        } else {
+            diags.push(Diagnostic::error(
+                code::SCHEMA_TYPE_MISMATCH,
+                file,
+                re.value.pos.line,
+                re.value.pos.column,
+                "sim.recipes",
+                "expected array for `recipes`",
+            ));
         }
     }
 

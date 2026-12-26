@@ -157,7 +157,8 @@ fn build_rich_fixture(root: &Path) {
       "kind": "say",
       "speaker": "actor.maya.name",
       "face": "neutral",
-      "text": "story.intro.greeting"
+      "text": "story.intro.greeting",
+      "args": { "player": "\"Hero\"" }
     },
     {
       "id": "n_intro_menu",
@@ -204,7 +205,8 @@ fn build_rich_fixture(root: &Path) {
       "id": "n_market_say",
       "kind": "say",
       "speaker": "actor.maya.name",
-      "text": "story.market.welcome"
+      "text": "story.market.welcome",
+      "args": { "player": "\"Hero\"", "count": "1" }
     },
     {
       "id": "n_end",
@@ -482,27 +484,27 @@ fn build_rich_fixture(root: &Path) {
         root,
         "i18n/ar.json",
         "{\n\
-  \"game.title\": \"بيت الشاي النيون\",\n\
-  \"actor.maya.name\": \"مايا\",\n\
-  \"story.intro.greeting\": \"مرحباً {player}، أهلاً بك في الساحة!\",\n\
-  \"story.intro.prompt\": \"إلى أين تريد الذهاب؟\",\n\
-  \"story.intro.opt_market\": \"زيارة السوق\",\n\
-  \"story.intro.opt_stay\": \"البقاء هنا\",\n\
-  \"story.market.welcome\": \"شاي طازج بانتظارك يا {player}! ({count} أكواب)\",\n\
-  \"loc.plaza.name\": \"الساحة المركزية\",\n\
-  \"loc.market.name\": \"سوق الشاي\",\n\
-  \"quest.welcome.title\": \"ترحيب حار\",\n\
-  \"quest.welcome.start.title\": \"استكشف السوق\",\n\
-  \"quest.welcome.start.obj\": \"توجّه إلى سوق الشاي.\",\n\
-  \"quest.welcome.done.title\": \"استقرار\",\n\
-  \"quest.welcome.done.obj\": \"لقد وجدت سوق الشاي.\",\n\
-  \"cur.gold.name\": \"ذهب\",\n\
-  \"item.tea.name\": \"شاي بالنعناع\",\n\
-  \"item.tea.desc\": \"كوب منعش من الشاي بالنعناع.\",\n\
-  \"item.badge.name\": \"شارة الترحيب\",\n\
-  \"item.badge.desc\": \"رمز للصداقة.\",\n\
-  \"shop.tea_shop.name\": \"كشك شاي مايا\",\n\
-  \"ach.first_cup.title\": \"الكوب الأول\"\n\
+  \"game.title\": \"\u{0628}\u{064a}\u{062a} \u{0627}\u{0644}\u{0634}\u{0627}\u{064a} \u{0627}\u{0644}\u{0646}\u{064a}\u{0648}\u{0646}\",\n\
+  \"actor.maya.name\": \"\u{0645}\u{0627}\u{064a}\u{0627}\",\n\
+  \"story.intro.greeting\": \"\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}\u{064b} {player}\u{060c} \u{0623}\u{0647}\u{0644}\u{0627}\u{064b} \u{0628}\u{0643} \u{0641}\u{064a} \u{0627}\u{0644}\u{0633}\u{0627}\u{062d}\u{0629}!\",\n\
+  \"story.intro.prompt\": \"\u{0625}\u{0644}\u{0649} \u{0623}\u{064a}\u{0646} \u{062a}\u{0631}\u{064a}\u{062f} \u{0627}\u{0644}\u{0630}\u{0647}\u{0627}\u{0628}\u{061f}\",\n\
+  \"story.intro.opt_market\": \"\u{0632}\u{064a}\u{0627}\u{0631}\u{0629} \u{0627}\u{0644}\u{0633}\u{0648}\u{0642}\",\n\
+  \"story.intro.opt_stay\": \"\u{0627}\u{0644}\u{0628}\u{0642}\u{0627}\u{0621} \u{0647}\u{0646}\u{0627}\",\n\
+  \"story.market.welcome\": \"\u{0634}\u{0627}\u{064a} \u{0637}\u{0627}\u{0632}\u{062c} \u{0628}\u{0627}\u{0646}\u{062a}\u{0638}\u{0627}\u{0631}\u{0643} \u{064a}\u{0627} {player}! ({count} \u{0623}\u{0643}\u{0648}\u{0627}\u{0628})\",\n\
+  \"loc.plaza.name\": \"\u{0627}\u{0644}\u{0633}\u{0627}\u{062d}\u{0629} \u{0627}\u{0644}\u{0645}\u{0631}\u{0643}\u{0632}\u{064a}\u{0629}\",\n\
+  \"loc.market.name\": \"\u{0633}\u{0648}\u{0642} \u{0627}\u{0644}\u{0634}\u{0627}\u{064a}\",\n\
+  \"quest.welcome.title\": \"\u{062a}\u{0631}\u{062d}\u{064a}\u{0628} \u{062d}\u{0627}\u{0631}\",\n\
+  \"quest.welcome.start.title\": \"\u{0627}\u{0633}\u{062a}\u{0643}\u{0634}\u{0641} \u{0627}\u{0644}\u{0633}\u{0648}\u{0642}\",\n\
+  \"quest.welcome.start.obj\": \"\u{062a}\u{0648}\u{062c}\u{0651}\u{0647} \u{0625}\u{0644}\u{0649} \u{0633}\u{0648}\u{0642} \u{0627}\u{0644}\u{0634}\u{0627}\u{064a}.\",\n\
+  \"quest.welcome.done.title\": \"\u{0627}\u{0633}\u{062a}\u{0642}\u{0631}\u{0627}\u{0631}\",\n\
+  \"quest.welcome.done.obj\": \"\u{0644}\u{0642}\u{062f} \u{0648}\u{062c}\u{062f}\u{062a} \u{0633}\u{0648}\u{0642} \u{0627}\u{0644}\u{0634}\u{0627}\u{064a}.\",\n\
+  \"cur.gold.name\": \"\u{0630}\u{0647}\u{0628}\",\n\
+  \"item.tea.name\": \"\u{0634}\u{0627}\u{064a} \u{0628}\u{0627}\u{0644}\u{0646}\u{0639}\u{0646}\u{0627}\u{0639}\",\n\
+  \"item.tea.desc\": \"\u{0643}\u{0648}\u{0628} \u{0645}\u{0646}\u{0639}\u{0634} \u{0645}\u{0646} \u{0627}\u{0644}\u{0634}\u{0627}\u{064a} \u{0628}\u{0627}\u{0644}\u{0646}\u{0639}\u{0646}\u{0627}\u{0639}.\",\n\
+  \"item.badge.name\": \"\u{0634}\u{0627}\u{0631}\u{0629} \u{0627}\u{0644}\u{062a}\u{0631}\u{062d}\u{064a}\u{0628}\",\n\
+  \"item.badge.desc\": \"\u{0631}\u{0645}\u{0632} \u{0644}\u{0644}\u{0635}\u{062f}\u{0627}\u{0642}\u{0629}.\",\n\
+  \"shop.tea_shop.name\": \"\u{0643}\u{0634}\u{0643} \u{0634}\u{0627}\u{064a} \u{0645}\u{0627}\u{064a}\u{0627}\",\n\
+  \"ach.first_cup.title\": \"\u{0627}\u{0644}\u{0643}\u{0648}\u{0628} \u{0627}\u{0644}\u{0623}\u{0648}\u{0644}\"\n\
 }\n"
         .as_bytes(),
     );
@@ -773,11 +775,11 @@ fn graph_and_equivalent_story_compile_to_equal_program_hash() {
   }},
   "nodes": [
     {{ "id": "n_end", "kind": "end", "x": {}, "y": 900, "comment": "{comment}" }},
-    {{ "id": "n_market_say", "kind": "say", "speaker": "actor.maya.name", "text": "story.market.welcome", "x": {}, "y": 600 }},
+    {{ "id": "n_market_say", "kind": "say", "speaker": "actor.maya.name", "text": "story.market.welcome", "args": {{ "player": "\"Hero\"", "count": "1" }}, "x": {}, "y": 600 }},
     {{ "id": "n_bonus_gold", "kind": "host", "effect": "grant_bonus_gold", "x": {}, "y": 500 }},
     {{ "id": "n_bg_market", "kind": "cue", "cue_kind": "background", "asset": "bg_market", "x": {}, "y": 400 }},
     {{ "id": "n_intro_menu", "kind": "menu", "text": "story.intro.prompt", "x": {}, "y": 300 }},
-    {{ "id": "n_intro_say", "kind": "say", "speaker": "actor.maya.name", "face": "neutral", "text": "story.intro.greeting", "x": {}, "y": 200 }},
+    {{ "id": "n_intro_say", "kind": "say", "speaker": "actor.maya.name", "face": "neutral", "text": "story.intro.greeting", "args": {{ "player": "\"Hero\"" }}, "x": {}, "y": 200 }},
     {{ "id": "n_bgm", "kind": "cue", "cue_kind": "audio", "channel": "bgm", "cue": "bgm_town", "x": {}, "y": 100 }},
     {{ "id": "n_bg_plaza", "kind": "cue", "cue_kind": "background", "asset": "bg_plaza", "x": {}, "y": 0, "comment": "{comment}" }},
     {{ "id": "n_init", "kind": "set", "name": "visited_market", "expr": "false", "x": 0, "y": -100 }}
@@ -1313,6 +1315,7 @@ fn cli_argument_parser_handles_valid_and_invalid_invocations() {
             project_dir: PathBuf::from("proj"),
             script: PathBuf::from("s.json"),
             out: None,
+            update_hashes: false,
             json: true,
         }
     );

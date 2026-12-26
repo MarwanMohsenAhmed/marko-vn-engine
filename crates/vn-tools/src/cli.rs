@@ -11,7 +11,8 @@ use crate::assets::write_atomic_bytes;
 use crate::compile::{compile_project, pack_assets, validate_project};
 use crate::error::ToolError;
 use crate::json::write_json_str;
-use crate::play::run_playthrough;
+use crate::play::{run_playthrough, run_playthrough_update_hashes};
+use crate::voice::export_voice_csv;
 
 /// Exit code for success (warnings permitted).
 pub const EXIT_SUCCESS: i32 = 0;
@@ -50,13 +51,26 @@ pub enum CliCommand {
         /// Emit machine-readable JSON output.
         json: bool,
     },
-    /// `vn-tools play <project_dir> --script <script_path> [--out <trace_path>] [--json]`
+    /// `vn-tools play <project_dir> --script <script_path> [--out <trace_path>] [--update-hashes] [--json]`
     Play {
         /// Project directory path.
         project_dir: PathBuf,
         /// Path to the JSON playthrough script.
         script: PathBuf,
         /// Optional path to write the deterministic trace JSON atomically.
+        out: Option<PathBuf>,
+        /// Update stale `expect.state_hash` values in the script JSON atomically when all other checks pass.
+        update_hashes: bool,
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
+    /// `vn-tools voice-export <project_dir> [--locale <loc>] [--out <csv_path>] [--json]`
+    VoiceExport {
+        /// Project directory path.
+        project_dir: PathBuf,
+        /// Optional target locale (defaults to `project.json#default_locale`).
+        locale: Option<String>,
+        /// Optional path to write the UTF-8 RFC 4180 CSV atomically.
         out: Option<PathBuf>,
         /// Emit machine-readable JSON output.
         json: bool,
@@ -88,8 +102,10 @@ where
     }
     let sub = tokens[0].as_str();
     let mut json = false;
+    let mut update_hashes = false;
     let mut out: Option<PathBuf> = None;
     let mut script: Option<PathBuf> = None;
+    let mut locale: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -97,6 +113,10 @@ where
         match tokens[i].as_str() {
             "--json" => {
                 json = true;
+                i += 1;
+            }
+            "--update-hashes" => {
+                update_hashes = true;
                 i += 1;
             }
             "--out" => {
@@ -117,6 +137,15 @@ where
                 script = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--locale" => {
+                let Some(val) = tokens.get(i + 1) else {
+                    return Err(ToolError::Usage {
+                        message: "missing value after `--locale`".to_string(),
+                    });
+                };
+                locale = Some(val.clone());
+                i += 2;
+            }
             flag if flag.starts_with('-') => {
                 return Err(ToolError::Usage {
                     message: format!("unknown flag `{flag}`"),
@@ -131,9 +160,9 @@ where
 
     match sub {
         "validate" => {
-            if out.is_some() || script.is_some() {
+            if out.is_some() || script.is_some() || locale.is_some() || update_hashes {
                 return Err(ToolError::Usage {
-                    message: "`validate` does not accept `--out` or `--script`".to_string(),
+                    message: "`validate` does not accept `--out`, `--script`, `--locale`, or `--update-hashes`".to_string(),
                 });
             }
             if positionals.len() != 1 {
@@ -147,9 +176,11 @@ where
             })
         }
         "compile" => {
-            if script.is_some() {
+            if script.is_some() || locale.is_some() || update_hashes {
                 return Err(ToolError::Usage {
-                    message: "`compile` does not accept `--script`".to_string(),
+                    message:
+                        "`compile` does not accept `--script`, `--locale`, or `--update-hashes`"
+                            .to_string(),
                 });
             }
             if positionals.len() != 1 {
@@ -165,9 +196,10 @@ where
             })
         }
         "pack" => {
-            if script.is_some() {
+            if script.is_some() || locale.is_some() || update_hashes {
                 return Err(ToolError::Usage {
-                    message: "`pack` does not accept `--script`".to_string(),
+                    message: "`pack` does not accept `--script`, `--locale`, or `--update-hashes`"
+                        .to_string(),
                 });
             }
             if positionals.len() != 1 {
@@ -183,9 +215,14 @@ where
             })
         }
         "play" => {
+            if locale.is_some() {
+                return Err(ToolError::Usage {
+                    message: "`play` does not accept `--locale`".to_string(),
+                });
+            }
             if positionals.len() != 1 {
                 return Err(ToolError::Usage {
-                    message: "expected `vn-tools play <project_dir> --script <script> [--out <path>] [--json]`"
+                    message: "expected `vn-tools play <project_dir> --script <script> [--out <path>] [--update-hashes] [--json]`"
                         .to_string(),
                 });
             }
@@ -198,6 +235,27 @@ where
                 project_dir: PathBuf::from(&positionals[0]),
                 script: script_path,
                 out,
+                update_hashes,
+                json,
+            })
+        }
+        "voice-export" => {
+            if script.is_some() || update_hashes {
+                return Err(ToolError::Usage {
+                    message: "`voice-export` does not accept `--script` or `--update-hashes`"
+                        .to_string(),
+                });
+            }
+            if positionals.len() != 1 {
+                return Err(ToolError::Usage {
+                    message: "expected `vn-tools voice-export <project_dir> [--locale <loc>] [--out <path>] [--json]`"
+                        .to_string(),
+                });
+            }
+            Ok(CliCommand::VoiceExport {
+                project_dir: PathBuf::from(&positionals[0]),
+                locale,
+                out,
                 json,
             })
         }
@@ -208,7 +266,7 @@ where
 }
 
 fn usage_text() -> String {
-    "usage: vn-tools <validate|compile|pack|play> <project_dir> [--script <path>] [--out <path>] [--json]"
+    "usage: vn-tools <validate|compile|pack|play|voice-export> <project_dir> [--script <path>] [--locale <loc>] [--out <path>] [--update-hashes] [--json]"
         .to_string()
 }
 
@@ -345,9 +403,10 @@ pub fn execute_cli(cmd: &CliCommand) -> CliOutcome {
                 } else {
                     let mut s = packed.warnings.to_human_string();
                     s.push_str(&format!(
-                        "packed {} asset(s), {} total byte(s), manifest_hash=0x{:016x}\n",
+                        "packed {} asset(s), {} total byte(s), {} decoded RAM byte(s), manifest_hash=0x{:016x}\n",
                         packed.manifest.assets.len(),
                         packed.manifest.total_bytes,
+                        packed.manifest.total_decoded_ram_bytes,
                         packed.manifest.manifest_hash
                     ));
                     CliOutcome {
@@ -363,35 +422,94 @@ pub fn execute_cli(cmd: &CliCommand) -> CliOutcome {
             project_dir,
             script,
             out,
+            update_hashes,
             json,
-        } => match run_playthrough(project_dir, script) {
-            Ok(trace) => {
-                let trace_json = trace.to_json();
+        } => {
+            let result = if *update_hashes {
+                run_playthrough_update_hashes(project_dir, script)
+            } else {
+                run_playthrough(project_dir, script)
+            };
+            match result {
+                Ok(trace) => {
+                    let trace_json = trace.to_json();
+                    if let Some(out_path) = out {
+                        if let Err(err) = write_atomic_bytes(out_path, trace_json.as_bytes()) {
+                            return format_error_outcome(err, *json);
+                        }
+                    }
+                    if *json {
+                        let mut s = String::new();
+                        s.push_str("{\"ok\":true,\"hashes_updated\":");
+                        s.push_str(if *update_hashes { "true" } else { "false" });
+                        s.push_str(",\"trace\":");
+                        s.push_str(&trace_json);
+                        s.push_str("}\n");
+                        CliOutcome {
+                            exit_code: EXIT_SUCCESS,
+                            stdout: s,
+                            stderr: String::new(),
+                        }
+                    } else {
+                        CliOutcome {
+                            exit_code: EXIT_SUCCESS,
+                            stdout: format!(
+                                "playthrough `{}` (seed={}): {} step(s), final_state_hash=0x{:016x}{}\n",
+                                trace.game_id,
+                                trace.seed,
+                                trace.steps.len(),
+                                trace.final_state_hash,
+                                if *update_hashes {
+                                    " (hashes updated)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            stderr: String::new(),
+                        }
+                    }
+                }
+                Err(err) => format_error_outcome(err, *json),
+            }
+        }
+        CliCommand::VoiceExport {
+            project_dir,
+            locale,
+            out,
+            json,
+        } => match export_voice_csv(project_dir, locale.as_deref()) {
+            Ok(report) => {
                 if let Some(out_path) = out {
-                    if let Err(err) = write_atomic_bytes(out_path, trace_json.as_bytes()) {
+                    if let Err(err) = write_atomic_bytes(out_path, report.csv.as_bytes()) {
                         return format_error_outcome(err, *json);
                     }
                 }
                 if *json {
                     let mut s = String::new();
-                    s.push_str("{\"ok\":true,\"trace\":");
-                    s.push_str(&trace_json);
+                    s.push_str("{\"ok\":true,\"report\":");
+                    s.push_str(&report.to_json());
                     s.push_str("}\n");
                     CliOutcome {
                         exit_code: EXIT_SUCCESS,
                         stdout: s,
                         stderr: String::new(),
                     }
-                } else {
+                } else if out.is_some() {
                     CliOutcome {
                         exit_code: EXIT_SUCCESS,
                         stdout: format!(
-                            "playthrough `{}` (seed={}): {} step(s), final_state_hash=0x{:016x}\n",
-                            trace.game_id,
-                            trace.seed,
-                            trace.steps.len(),
-                            trace.final_state_hash
+                            "exported {} voice line(s) for locale `{}` ({} voiced, {} unvoiced)\n",
+                            report.total_lines,
+                            report.locale,
+                            report.voiced_lines,
+                            report.unvoiced_lines
                         ),
+                        stderr: String::new(),
+                    }
+                } else {
+                    CliOutcome {
+                        exit_code: EXIT_SUCCESS,
+                        stdout: report.csv,
                         stderr: String::new(),
                     }
                 }

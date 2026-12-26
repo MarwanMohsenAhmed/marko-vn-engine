@@ -6,6 +6,7 @@ description = "Deterministic headless content toolchain for the Marko VN Engine"
 
 [dependencies]
 vn-core = { path = "../vn-core" }
+vn-i18n = { path = "../vn-i18n" }
 vn-state = { path = "../vn-state" }
 vn-story = { path = "../vn-story" }
 vn-save = { path = "../vn-save" }

@@ -1,5 +1,6 @@
 //! Project validation, two-pass canonical interning, catalog & program compilation,
-//! `vn-runtime` startup validation reuse, and deterministic [`BundleReport`] generation.
+//! `vn-i18n` localization validation, CFG staging analysis, `vn-runtime` startup validation reuse,
+//! and deterministic [`BundleReport`] generation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -10,33 +11,37 @@ use vn_actor::{
 use vn_core::{
     BinOp, BuiltinFn, Expr, Id, Interner, NodeKind, StateHasher, UnaryOp, Value, VarLookup,
 };
+use vn_i18n::{extract_placeholders, Catalog, Locale, Localizer};
 use vn_runtime::{
-    AchievementDef, ContentBundle, Engine, EngineConfig, HostRegistry, MinigameRegistry,
+    AchievementDef, ArgKind, ContentBundle, Engine, EngineConfig, HostRegistry, MinigameRegistry,
     RuntimeError, StartupIssue,
 };
 use vn_sim::{
-    CurrencyDef, Grant, ItemDef, LootEntry, LootReward, LootTableDef, ShopDef, ShopEntry,
-    SimCatalog, SimCatalogBuilder, Stock,
+    CurrencyDef, Grant, ItemDef, LootEntry, LootReward, LootTableDef, RecipeCurrencyCost,
+    RecipeDef, RecipeItem, ShopDef, ShopEntry, SimCatalog, SimCatalogBuilder, Stock,
 };
-use vn_story::{Cue, Effect, Instruction, MenuOption, Program, ProgramBuilder};
+use vn_story::{Cue, Effect, Instruction, MenuOption, Program, ProgramBuilder, SwitchCase};
 use vn_world::{
-    DayMask, ExitDef, LocationDef, QuestDef, QuestStage, ScheduleEntry, TriggerDef, WorldCatalog,
-    WorldCatalogBuilder,
+    ClueDef, DayMask, ExitDef, LocationDef, QuestDef, QuestStage, ScheduleEntry, TriggerDef,
+    WorldCatalog, WorldCatalogBuilder,
 };
 
 use crate::assets::{validate_and_pack_assets, write_atomic_bytes, AssetManifest};
 use crate::diagnostic::{code, Diagnostic, Diagnostics};
 use crate::error::ToolError;
 use crate::graph::lower_graph_to_story;
-use crate::i18n::{validate_i18n, I18nTables};
 use crate::json::{write_json_hash, write_json_str, SourceLoc, SourcePos};
 use crate::schema::{
     load_raw_project, BuiltinEffectSpec, HostEffectDecl, RawCue, RawEffect, RawGrant,
-    RawInstruction, RawLootReward, RawProject, RawStock, RawStory,
+    RawInstruction, RawLocaleTable, RawLootReward, RawProject, RawStock, RawStory,
 };
+use crate::staging::scan_story_staging;
+use crate::voice::VoiceLineSpec;
 
 const ACHIEVEMENTS_HASH_DOMAIN: &[u8] = b"vn-tools:Achievements:v1";
+const I18N_HASH_DOMAIN: &[u8] = b"vn-tools:I18nTables:v1";
 const BUNDLE_REPORT_HASH_DOMAIN: &[u8] = b"vn-tools:BundleReport:v1";
+const VAR_DEFAULTS_ENTRY_LABEL: &str = "__vn_var_defaults_init";
 
 struct EmptyLookup;
 impl VarLookup for EmptyLookup {
@@ -173,12 +178,18 @@ pub struct CompiledProject {
     pub achievements: Vec<AchievementDef>,
     /// Explicitly declared external variable IDs (sorted).
     pub external_vars: Vec<Id>,
+    /// Declared default variable values from `project.json#vars` / `vars.json`.
+    pub var_defaults: BTreeMap<Id, Value>,
     /// Declared required host effect IDs (sorted).
     pub required_effects: Vec<Id>,
     /// Full manifest host effect declarations (including optional built-in bindings).
     pub effect_declarations: Vec<HostEffectDecl>,
-    /// Validated localization tables.
-    pub i18n: I18nTables,
+    /// Validated `vn-i18n` [`Localizer`].
+    pub i18n: Localizer,
+    /// Default locale tag from `project.json`.
+    pub default_locale: String,
+    /// Authored-order `Say` dialogue line metadata for `voice-export`.
+    pub voice_lines: Vec<VoiceLineSpec>,
     /// Packed deterministic asset manifest.
     pub assets: AssetManifest,
     /// Deterministic bundle report with per-part and overall hashes and counts.
@@ -302,7 +313,7 @@ fn compile_loaded_project(
     );
 
     // Pre-parse every expression with a scratch interner to catch syntax errors with exact spans
-    // AND collect all variable identifiers for canonical sorted interning.
+    // AND collect all variable/symbol identifiers for canonical sorted interning.
     let mut scratch = Interner::new();
     for (expr_src, loc) in &expr_checks {
         match Expr::parse(expr_src, &mut scratch) {
@@ -329,17 +340,24 @@ fn compile_loaded_project(
         let _ = interner.try_intern(sym);
     }
 
-    // 3. Validate i18n & assets (collect-all, independent of catalog/program build).
-    let i18n = validate_i18n(
+    // 3. Validate i18n (via `vn-i18n`) & assets (collect-all, independent of catalog/program build).
+    let (i18n, i18n_hash, i18n_keys_per_locale) = validate_i18n_and_say_args(
         &raw.manifest.default_locale,
         &raw.locales,
         &referenced_i18n,
+        &story,
         diags,
     );
+
+    let assets_file = if raw.auto_assets_used {
+        "auto_assets"
+    } else {
+        "assets/assets.json"
+    };
     let assets = validate_and_pack_assets(
         project_root,
         &raw.manifest.asset_root,
-        "assets/assets.json",
+        assets_file,
         &raw.assets,
         &referenced_assets,
         &raw.manifest.asset_budgets,
@@ -352,14 +370,17 @@ fn compile_loaded_project(
     let sim = build_sim_catalog(raw, &mut interner, diags);
     let achievements = build_achievements(raw, &mut interner);
 
+    // Validate `var_defaults` against `external_vars` and catalog-owned variables.
+    validate_var_defaults(raw, &actors, &world, &sim, &interner, diags);
+
     // 5. Validate story structure + build real `vn-story::Program`.
-    let (program_opt, story_written_vars, used_effects) =
+    let (program_opt, story_written_vars, story_local_vars, used_effects, voice_lines) =
         build_story_program(raw, &story, is_graph, &mut interner, diags);
 
-    // 6. Cross-check host effects (declarations, arity, built-in target validity, unused).
+    // 6. Cross-check host effects (declarations, arity, std.* named params, built-in targets, unused).
     validate_host_effects(raw, &story, &actors, &world, &sim, &used_effects, diags);
 
-    // 7. Strict variable declaration check (`owned ∪ story_set ∪ external`) with exact spans.
+    // 7. Strict variable declaration check (`owned ∪ story_set ∪ var_defaults ∪ locals ∪ external`).
     validate_variables(
         raw,
         &story,
@@ -367,13 +388,17 @@ fn compile_loaded_project(
         &world,
         &sim,
         &story_written_vars,
+        &story_local_vars,
         &interner,
         diags,
     );
 
+    // 8. CFG presentation staging scanner (warnings only).
+    scan_story_staging(&story, &raw.manifest.entry_label, diags);
+
     let program = program_opt?;
 
-    // 8. Reuse `vn-runtime::Engine::new` startup validation!
+    // 9. Reuse `vn-runtime::Engine::new` startup validation!
     let mut external_vars: Vec<Id> = raw
         .manifest
         .external_vars
@@ -405,7 +430,15 @@ fn compile_loaded_project(
         diags,
     );
 
-    // 9. Compute canonical BundleReport.
+    // Build `var_defaults` map keyed by interned `Id`.
+    let mut var_defaults: BTreeMap<Id, Value> = BTreeMap::new();
+    for (k, (v, _)) in &raw.manifest.var_defaults {
+        if let Some(id) = interner.get(k) {
+            var_defaults.insert(id, v.clone());
+        }
+    }
+
+    // 10. Compute canonical BundleReport.
     let mut canonical_achievements = achievements;
     canonical_achievements.sort_by_key(|a| a.id);
 
@@ -414,7 +447,6 @@ fn compile_loaded_project(
     let actors_hash = actors.content_hash();
     let world_hash = world.content_hash();
     let sim_hash = sim.content_hash();
-    let i18n_hash = i18n.content_hash();
     let assets_hash = assets.manifest_hash;
 
     let mut bh = StateHasher::new();
@@ -458,7 +490,7 @@ fn compile_loaded_project(
         shop_count: sim.shop_count(),
         loot_table_count: sim.loot_table_count(),
         achievement_count: canonical_achievements.len(),
-        i18n_keys_per_locale: i18n.key_counts(),
+        i18n_keys_per_locale,
         asset_count: assets.assets.len(),
         asset_total_bytes: assets.total_bytes,
     };
@@ -472,14 +504,223 @@ fn compile_loaded_project(
         sim,
         achievements: canonical_achievements,
         external_vars,
+        var_defaults,
         required_effects,
         effect_declarations: raw.manifest.required_effects.clone(),
         i18n,
+        default_locale: raw.manifest.default_locale.clone(),
+        voice_lines,
         assets,
         report,
         warnings: Diagnostics::new(),
     })
 }
+
+// ---------------------------------------------------------------------------
+// vn-i18n validation & Say.args placeholder parity
+// ---------------------------------------------------------------------------
+
+fn validate_i18n_and_say_args(
+    default_locale: &str,
+    raw_locales: &BTreeMap<String, RawLocaleTable>,
+    referenced_keys: &[(String, SourceLoc)],
+    story: &RawStory,
+    diags: &mut Diagnostics,
+) -> (Localizer, u64, BTreeMap<String, usize>) {
+    let default_loc = Locale::new(default_locale);
+    let mut localizer = Localizer::with_default_locale(default_loc);
+
+    let mut key_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for (loc_code, table) in raw_locales {
+        let mut catalog = Catalog::new(Locale::new(loc_code));
+        for (k, (pos, v)) in &table.entries {
+            if v.is_empty() {
+                diags.push(Diagnostic::warning(
+                    code::I18N_EMPTY_VALUE,
+                    &table.file,
+                    pos.line,
+                    pos.column,
+                    format!("i18n.{k}"),
+                    format!("empty translation string for key `{k}` in locale `{loc_code}`"),
+                ));
+            }
+            if let Err(msg) = extract_placeholders(v) {
+                diags.push(Diagnostic::error(
+                    code::I18N_INVALID_PLACEHOLDER,
+                    &table.file,
+                    pos.line,
+                    pos.column,
+                    format!("i18n.{k}"),
+                    format!("invalid placeholder in key `{k}` ({loc_code}): {msg}"),
+                ));
+            }
+            catalog.insert(k.clone(), v.clone());
+        }
+        key_counts.insert(loc_code.clone(), table.entries.len());
+        localizer.add_catalog(catalog);
+    }
+
+    // 1. Default locale must exist.
+    if !raw_locales.contains_key(default_locale) {
+        diags.push(Diagnostic::error(
+            code::I18N_MISSING_KEY,
+            "project.json",
+            1,
+            1,
+            "project.default_locale",
+            format!("default locale `{default_locale}` has no loaded i18n file"),
+        ));
+    }
+
+    // 2. Every referenced key must exist in default_locale (exact reference span).
+    let base_table = raw_locales.get(default_locale);
+    let mut used_keys: BTreeSet<&str> = BTreeSet::new();
+    for (key, loc) in referenced_keys {
+        used_keys.insert(key.as_str());
+        if let Some(base) = base_table {
+            if !base.entries.contains_key(key) {
+                diags.push(Diagnostic::error(
+                    code::I18N_MISSING_KEY,
+                    &loc.file,
+                    loc.pos.line,
+                    loc.pos.column,
+                    &loc.path,
+                    format!("missing i18n key `{key}` in default locale `{default_locale}`"),
+                ));
+            }
+        }
+    }
+
+    // 3. Cross-locale key parity + placeholder parity (anchored on default_locale if present).
+    for (locale_code, table) in raw_locales {
+        if let Some(base) = base_table {
+            if locale_code != default_locale {
+                for key in base.entries.keys() {
+                    if !table.entries.contains_key(key) {
+                        diags.push(Diagnostic::warning(
+                            code::I18N_MISSING_TRANSLATION,
+                            &table.file,
+                            1,
+                            1,
+                            format!("i18n.{key}"),
+                            format!("key `{key}` is missing in locale `{locale_code}`"),
+                        ));
+                    }
+                }
+                for (key, (pos, _)) in &table.entries {
+                    if !base.entries.contains_key(key) {
+                        diags.push(Diagnostic::warning(
+                            code::I18N_EXTRA_TRANSLATION,
+                            &table.file,
+                            pos.line,
+                            pos.column,
+                            format!("i18n.{key}"),
+                            format!(
+                                "key `{key}` exists in `{locale_code}` but not in default locale `{default_locale}`"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(base) = base_table {
+            if locale_code != default_locale {
+                for (key, (pos, value)) in &table.entries {
+                    if let Some((_, base_val)) = base.entries.get(key) {
+                        if let (Ok(expected_ph), Ok(actual_ph)) =
+                            (extract_placeholders(base_val), extract_placeholders(value))
+                        {
+                            if expected_ph != actual_ph {
+                                diags.push(Diagnostic::error(
+                                code::I18N_PLACEHOLDER_MISMATCH,
+                                &table.file,
+                                pos.line,
+                                pos.column,
+                                format!("i18n.{key}"),
+                                format!(
+                                    "placeholder mismatch for key `{key}` in locale `{locale_code}`: expected {expected_ph:?} (from `{default_locale}`), found {actual_ph:?}"
+                                ),
+                            ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Warn on unused keys in this locale.
+        for (key, (pos, _)) in &table.entries {
+            if !used_keys.contains(key.as_str()) {
+                diags.push(Diagnostic::warning(
+                    code::I18N_UNUSED_KEY,
+                    &table.file,
+                    pos.line,
+                    pos.column,
+                    format!("i18n.{key}"),
+                    format!("i18n key `{key}` in locale `{locale_code}` is never referenced"),
+                ));
+            }
+        }
+    }
+
+    // 5. `Say.args` <-> default-locale i18n placeholder parity.
+    if let Some(base) = base_table {
+        for node in &story.nodes {
+            if let RawInstruction::Say {
+                text,
+                text_loc,
+                args,
+                ..
+            } = &node.instruction
+            {
+                if let Some((_, base_val)) = base.entries.get(text) {
+                    if let Ok(expected_ph) = extract_placeholders(base_val) {
+                        let actual_args: BTreeSet<String> = args.keys().cloned().collect();
+                        if expected_ph != actual_args {
+                            diags.push(Diagnostic::error(
+                            code::I18N_PLACEHOLDER_MISMATCH,
+                            &text_loc.file,
+                            text_loc.pos.line,
+                            text_loc.pos.column,
+                            &text_loc.path,
+                            format!(
+                                "Say node `{}` args {actual_args:?} do not match placeholders {expected_ph:?} in i18n key `{text}`",
+                                node.id
+                            ),
+                        ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Deterministic content hash over all raw locales.
+    let mut h = StateHasher::new();
+    h.write_bytes(I18N_HASH_DOMAIN);
+    h.write_u64(default_locale.len() as u64);
+    h.write_bytes(default_locale.as_bytes());
+    h.write_u64(raw_locales.len() as u64);
+    for (loc, table) in raw_locales {
+        h.write_u64(loc.len() as u64);
+        h.write_bytes(loc.as_bytes());
+        h.write_u64(table.entries.len() as u64);
+        for (k, (_, v)) in &table.entries {
+            h.write_u64(k.len() as u64);
+            h.write_bytes(k.as_bytes());
+            h.write_u64(v.len() as u64);
+            h.write_bytes(v.as_bytes());
+        }
+    }
+
+    (localizer, h.finish(), key_counts)
+}
+
+// ---------------------------------------------------------------------------
+// Symbol & reference collection
+// ---------------------------------------------------------------------------
 
 fn collect_symbols_and_refs(
     raw: &RawProject,
@@ -499,14 +740,25 @@ fn collect_symbols_and_refs(
     for (v, _) in &raw.manifest.external_vars {
         symbols.insert(v.clone());
     }
+    if !raw.manifest.var_defaults.is_empty() {
+        symbols.insert(VAR_DEFAULTS_ENTRY_LABEL.to_string());
+        for (idx, (v, _)) in raw.manifest.var_defaults.iter().enumerate() {
+            symbols.insert(v.clone());
+            symbols.insert(format!("__vn_var_default_{idx}"));
+        }
+        symbols.insert("__vn_var_default_jump".to_string());
+    }
     for eff in &raw.manifest.required_effects {
         symbols.insert(eff.id.clone());
     }
 
     // Story labels & nodes
-    for (lbl, target, _) in &story.labels {
-        symbols.insert(lbl.clone());
-        symbols.insert(target.clone());
+    for lbl in &story.labels {
+        symbols.insert(lbl.name.clone());
+        symbols.insert(lbl.target.clone());
+        for p in &lbl.params {
+            symbols.insert(p.clone());
+        }
     }
     for node in &story.nodes {
         symbols.insert(node.id.clone());
@@ -516,6 +768,8 @@ fn collect_symbols_and_refs(
                 face,
                 text,
                 text_loc,
+                args,
+                voice,
             } => {
                 if let Some((sp, sloc)) = speaker {
                     symbols.insert(sp.clone());
@@ -526,6 +780,14 @@ fn collect_symbols_and_refs(
                 }
                 symbols.insert(text.clone());
                 i18n_refs.push((text.clone(), text_loc.clone()));
+                for (k, (e, eloc)) in args {
+                    symbols.insert(k.clone());
+                    exprs.push((e.clone(), eloc.clone()));
+                }
+                if let Some((v, vloc)) = voice {
+                    symbols.insert(v.clone());
+                    asset_refs.push((v.clone(), vloc.clone()));
+                }
             }
             RawInstruction::Menu { text, options } => {
                 if let Some((t, tloc)) = text {
@@ -544,10 +806,15 @@ fn collect_symbols_and_refs(
                                 symbols.insert(name.clone());
                                 exprs.push((expr.clone(), loc.clone()));
                             }
-                            RawEffect::Host { effect, arg, loc } => {
+                            RawEffect::AddVar { name, delta, loc } => {
+                                symbols.insert(name.clone());
+                                exprs.push((delta.clone(), loc.clone()));
+                            }
+                            RawEffect::Host { effect, args, .. } => {
                                 symbols.insert(effect.clone());
-                                if let Some(a) = arg {
-                                    exprs.push((a.clone(), loc.clone()));
+                                for (k, (e, eloc)) in args {
+                                    symbols.insert(k.clone());
+                                    exprs.push((e.clone(), eloc.clone()));
                                 }
                             }
                         }
@@ -560,7 +827,19 @@ fn collect_symbols_and_refs(
             RawInstruction::Screen { screen } => {
                 symbols.insert(screen.clone());
             }
+            RawInstruction::StartMinigame { minigame, params } => {
+                symbols.insert(minigame.clone());
+                for (k, (e, eloc)) in params {
+                    symbols.insert(k.clone());
+                    exprs.push((e.clone(), eloc.clone()));
+                }
+            }
             RawInstruction::Set {
+                name,
+                expr,
+                expr_loc,
+            }
+            | RawInstruction::Let {
                 name,
                 expr,
                 expr_loc,
@@ -568,14 +847,23 @@ fn collect_symbols_and_refs(
                 symbols.insert(name.clone());
                 exprs.push((expr.clone(), expr_loc.clone()));
             }
-            RawInstruction::Host { effect, arg } => {
+            RawInstruction::AddVar {
+                name,
+                delta,
+                delta_loc,
+            } => {
+                symbols.insert(name.clone());
+                exprs.push((delta.clone(), delta_loc.clone()));
+            }
+            RawInstruction::Host { effect, args, .. } => {
                 symbols.insert(effect.clone());
-                if let Some((a, aloc)) = arg {
-                    exprs.push((a.clone(), aloc.clone()));
+                for (k, (e, eloc)) in args {
+                    symbols.insert(k.clone());
+                    exprs.push((e.clone(), eloc.clone()));
                 }
             }
             RawInstruction::Cue(cue) => match cue {
-                RawCue::Background { asset, asset_loc } => {
+                RawCue::Background { asset, asset_loc } | RawCue::Scene { asset, asset_loc } => {
                     symbols.insert(asset.clone());
                     asset_refs.push((asset.clone(), asset_loc.clone()));
                 }
@@ -606,7 +894,7 @@ fn collect_symbols_and_refs(
                     symbols.insert(channel.clone());
                 }
             },
-            RawInstruction::Jump { target, .. } | RawInstruction::Call { target, .. } => {
+            RawInstruction::Jump { target, .. } => {
                 symbols.insert(target.clone());
             }
             RawInstruction::JumpIf {
@@ -617,6 +905,27 @@ fn collect_symbols_and_refs(
             } => {
                 exprs.push((condition.clone(), cond_loc.clone()));
                 symbols.insert(target.clone());
+            }
+            RawInstruction::Switch {
+                expr,
+                expr_loc,
+                cases,
+                default,
+            } => {
+                exprs.push((expr.clone(), expr_loc.clone()));
+                for c in cases {
+                    exprs.push((c.value.clone(), c.value_loc.clone()));
+                    symbols.insert(c.target.clone());
+                }
+                if let Some((def_lbl, _)) = default {
+                    symbols.insert(def_lbl.clone());
+                }
+            }
+            RawInstruction::Call { target, args, .. } => {
+                symbols.insert(target.clone());
+                for (a, aloc) in args {
+                    exprs.push((a.clone(), aloc.clone()));
+                }
             }
             RawInstruction::Return | RawInstruction::End => {}
         }
@@ -712,6 +1021,16 @@ fn collect_symbols_and_refs(
         }
         symbols.insert(t.command.clone());
     }
+    for clue in &raw.world.clues {
+        symbols.insert(clue.id.clone());
+        symbols.insert(clue.title_key.clone());
+        i18n_refs.push((clue.title_key.clone(), clue.title_key_loc.clone()));
+        symbols.insert(clue.body_key.clone());
+        i18n_refs.push((clue.body_key.clone(), clue.body_key_loc.clone()));
+        for tag in &clue.tags {
+            symbols.insert(tag.clone());
+        }
+    }
 
     // Sim
     for c in &raw.sim.currencies {
@@ -762,6 +1081,21 @@ fn collect_symbols_and_refs(
             }
         }
     }
+    for rec in &raw.sim.recipes {
+        symbols.insert(rec.id.clone());
+        for inp in &rec.inputs {
+            symbols.insert(inp.item.clone());
+        }
+        for cc in &rec.currency_costs {
+            symbols.insert(cc.currency.clone());
+        }
+        for outp in &rec.outputs {
+            symbols.insert(outp.item.clone());
+        }
+        if let Some((c, cloc)) = &rec.condition {
+            exprs.push((c.clone(), cloc.clone()));
+        }
+    }
 
     // Achievements
     for ach in &raw.achievements {
@@ -784,6 +1118,80 @@ fn collect_symbols_and_refs(
 
 fn id_of(interner: &mut Interner, s: &str) -> Id {
     interner.intern(s)
+}
+
+fn validate_var_defaults(
+    raw: &RawProject,
+    actors: &ActorCatalog,
+    world: &WorldCatalog,
+    sim: &SimCatalog,
+    interner: &Interner,
+    diags: &mut Diagnostics,
+) {
+    if raw.manifest.var_defaults.is_empty() {
+        return;
+    }
+    let ext_set: BTreeSet<&str> = raw
+        .manifest
+        .external_vars
+        .iter()
+        .map(|(v, _)| v.as_str())
+        .collect();
+    let mut owned: BTreeSet<String> = BTreeSet::new();
+    for &id in actors.referenced_vars() {
+        if let Some(s) = interner.resolve(id) {
+            owned.insert(s.to_string());
+        }
+    }
+    for &id in world.owned_vars() {
+        if let Some(s) = interner.resolve(id) {
+            owned.insert(s.to_string());
+        }
+    }
+    for &id in sim.owned_vars() {
+        if let Some(s) = interner.resolve(id) {
+            owned.insert(s.to_string());
+        }
+    }
+
+    for (name, (_, loc)) in &raw.manifest.var_defaults {
+        if ext_set.contains(name.as_str()) {
+            diags.push(Diagnostic::error(
+                code::MANIFEST_DUPLICATE_ENTRY,
+                &loc.file,
+                loc.pos.line,
+                loc.pos.column,
+                &loc.path,
+                format!("variable `{name}` cannot be declared in both `vars` defaults and `external_vars`"),
+            ));
+        }
+        if owned.contains(name) {
+            diags.push(Diagnostic::error(
+                code::VAR_OWNED_COLLISION,
+                &loc.file,
+                loc.pos.line,
+                loc.pos.column,
+                &loc.path,
+                format!("variable default `{name}` collides with a catalog-owned variable"),
+            ));
+        }
+    }
+}
+
+fn value_to_expr_source(val: &Value, interner: &Interner) -> String {
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(true) => "true".to_string(),
+        Value::Bool(false) => "false".to_string(),
+        Value::Int(n) => n.to_string(),
+        Value::Float(f) => format!("{:?}", f.get()),
+        Value::Str(s) => {
+            let mut out = String::new();
+            write_json_str(&mut out, s);
+            out
+        }
+        Value::Id(id) => format!("@{}", interner.resolve(*id).unwrap_or("")),
+    }
 }
 
 fn build_actor_catalog(
@@ -951,6 +1359,14 @@ fn build_world_catalog(
             });
         }
     }
+    for clue in &raw.world.clues {
+        builder.push_clue(ClueDef {
+            id: id_of(interner, &clue.id),
+            title_key: id_of(interner, &clue.title_key),
+            body_key: id_of(interner, &clue.body_key),
+            tags: clue.tags.iter().map(|t| id_of(interner, t)).collect(),
+        });
+    }
 
     match builder.build() {
         Ok(cat) => {
@@ -1080,6 +1496,41 @@ fn build_sim_catalog(
             entries,
         });
     }
+    for rec in &raw.sim.recipes {
+        let cond = rec
+            .condition
+            .as_ref()
+            .and_then(|(s, _)| Expr::parse(s, interner).ok());
+        builder.push_recipe(RecipeDef {
+            id: id_of(interner, &rec.id),
+            inputs: rec
+                .inputs
+                .iter()
+                .map(|i| RecipeItem {
+                    item: id_of(interner, &i.item),
+                    qty: i.qty,
+                })
+                .collect(),
+            currency_costs: rec
+                .currency_costs
+                .iter()
+                .map(|c| RecipeCurrencyCost {
+                    currency: id_of(interner, &c.currency),
+                    amount: c.amount,
+                })
+                .collect(),
+            outputs: rec
+                .outputs
+                .iter()
+                .map(|o| RecipeItem {
+                    item: id_of(interner, &o.item),
+                    qty: o.qty,
+                })
+                .collect(),
+            time_cost: rec.time_cost,
+            condition: cond,
+        });
+    }
 
     match builder.build() {
         Ok(cat) => cat,
@@ -1128,15 +1579,24 @@ fn build_achievements(raw: &RawProject, interner: &mut Interner) -> Vec<Achievem
     out
 }
 
+#[allow(clippy::type_complexity)]
 fn build_story_program(
     raw: &RawProject,
     story: &RawStory,
     is_graph: bool,
     interner: &mut Interner,
     diags: &mut Diagnostics,
-) -> (Option<Program>, BTreeSet<String>, BTreeSet<String>) {
+) -> (
+    Option<Program>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    Vec<VoiceLineSpec>,
+) {
     let mut written_vars = BTreeSet::new();
+    let mut local_vars = BTreeSet::new();
     let mut used_effects = BTreeSet::new();
+    let mut voice_lines = Vec::new();
 
     if story.nodes.is_empty() {
         diags.push(Diagnostic::error(
@@ -1151,7 +1611,7 @@ fn build_story_program(
             },
             "story must contain at least one node",
         ));
-        return (None, written_vars, used_effects);
+        return (None, written_vars, local_vars, used_effects, voice_lines);
     }
 
     // Index node IDs and check duplicates.
@@ -1176,31 +1636,37 @@ fn build_story_program(
     }
 
     // Index labels and check duplicates / dangling label targets.
-    let mut valid_labels: BTreeMap<String, String> = BTreeMap::new();
-    for (lbl, target, loc) in &story.labels {
-        if valid_labels.contains_key(lbl) {
+    let mut valid_labels: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    for lbl in &story.labels {
+        if valid_labels.contains_key(&lbl.name) {
             diags.push(Diagnostic::error(
                 code::STORY_DUPLICATE_LABEL,
-                &loc.file,
-                loc.pos.line,
-                loc.pos.column,
-                &loc.path,
-                format!("duplicate label `{lbl}`"),
+                &lbl.loc.file,
+                lbl.loc.pos.line,
+                lbl.loc.pos.column,
+                &lbl.loc.path,
+                format!("duplicate label `{}`", lbl.name),
             ));
             continue;
         }
-        if !node_locs.contains_key(target) {
+        if !node_locs.contains_key(&lbl.target) {
             diags.push(Diagnostic::error(
                 code::STORY_DANGLING_LABEL_TARGET,
-                &loc.file,
-                loc.pos.line,
-                loc.pos.column,
-                &loc.path,
-                format!("label `{lbl}` points to unknown node `{target}`"),
+                &lbl.loc.file,
+                lbl.loc.pos.line,
+                lbl.loc.pos.column,
+                &lbl.loc.path,
+                format!(
+                    "label `{}` points to unknown node `{}`",
+                    lbl.name, lbl.target
+                ),
             ));
             continue;
         }
-        valid_labels.insert(lbl.clone(), target.clone());
+        for p in &lbl.params {
+            local_vars.insert(p.clone());
+        }
+        valid_labels.insert(lbl.name.clone(), (lbl.target.clone(), lbl.params.clone()));
     }
 
     // Check entry_label.
@@ -1218,13 +1684,62 @@ fn build_story_program(
         ));
     }
 
+    let has_var_defaults = !raw.manifest.var_defaults.is_empty();
+    let entry_label_name = if has_var_defaults {
+        VAR_DEFAULTS_ENTRY_LABEL
+    } else {
+        raw.manifest.entry_label.as_str()
+    };
+
     let mut builder = ProgramBuilder::new(id_of(interner, &raw.manifest.game_id))
-        .entry_label(id_of(interner, &raw.manifest.entry_label));
-    for (lbl, target) in &valid_labels {
-        builder = builder.label(id_of(interner, lbl), id_of(interner, target));
+        .entry_label(id_of(interner, entry_label_name));
+
+    if has_var_defaults {
+        builder = builder.label(
+            id_of(interner, VAR_DEFAULTS_ENTRY_LABEL),
+            id_of(interner, "__vn_var_default_0"),
+        );
+    }
+
+    for (lbl, (target, params)) in &valid_labels {
+        if params.is_empty() {
+            builder = builder.label(id_of(interner, lbl), id_of(interner, target));
+        } else {
+            let pids = params.iter().map(|p| id_of(interner, p)).collect();
+            builder =
+                builder.label_with_params(id_of(interner, lbl), id_of(interner, target), pids);
+        }
     }
 
     let mut structural_error = dup_nodes || !valid_labels.contains_key(&raw.manifest.entry_label);
+
+    // Synthesize deterministic entry `Set` nodes for `var_defaults` before user nodes.
+    if has_var_defaults && valid_labels.contains_key(&raw.manifest.entry_label) {
+        for (idx, (vname, (val, _))) in raw.manifest.var_defaults.iter().enumerate() {
+            written_vars.insert(vname.clone());
+            let expr_src = value_to_expr_source(val, interner);
+            match Expr::parse(&expr_src, interner) {
+                Ok(e) => {
+                    builder = builder.node(
+                        id_of(interner, &format!("__vn_var_default_{idx}")),
+                        Instruction::Set {
+                            name: id_of(interner, vname),
+                            expr: e,
+                        },
+                    );
+                }
+                Err(_) => {
+                    structural_error = true;
+                }
+            }
+        }
+        builder = builder.node(
+            id_of(interner, "__vn_var_default_jump"),
+            Instruction::Jump {
+                target: id_of(interner, &raw.manifest.entry_label),
+            },
+        );
+    }
 
     for node in &story.nodes {
         let nid = id_of(interner, &node.id);
@@ -1233,14 +1748,36 @@ fn build_story_program(
                 speaker,
                 face,
                 text,
+                args,
+                voice,
                 ..
-            } => Instruction::Say {
-                speaker: speaker.as_ref().map(|(s, _)| id_of(interner, s)),
-                face: face.as_deref().map(|s| id_of(interner, s)),
-                text: id_of(interner, text),
-                args: BTreeMap::new(),
-                voice: None,
-            },
+            } => {
+                voice_lines.push(VoiceLineSpec {
+                    node_id: node.id.clone(),
+                    speaker: speaker.as_ref().map(|(s, _)| s.clone()),
+                    face: face.clone(),
+                    voice: voice.as_ref().map(|(v, _)| v.clone()),
+                    text_key: text.clone(),
+                });
+                let mut compiled_args = BTreeMap::new();
+                for (k, (e_src, _)) in args {
+                    match Expr::parse(e_src, interner) {
+                        Ok(e) => {
+                            compiled_args.insert(id_of(interner, k), e);
+                        }
+                        Err(_) => {
+                            structural_error = true;
+                        }
+                    }
+                }
+                Instruction::Say {
+                    speaker: speaker.as_ref().map(|(s, _)| id_of(interner, s)),
+                    face: face.as_deref().map(|s| id_of(interner, s)),
+                    text: id_of(interner, text),
+                    args: compiled_args,
+                    voice: voice.as_ref().map(|(v, _)| id_of(interner, v)),
+                }
+            }
             RawInstruction::Menu { text, options } => {
                 if options.is_empty() {
                     structural_error = true;
@@ -1300,25 +1837,33 @@ fn build_story_program(
                                     structural_error = true;
                                 }
                             }
-                            RawEffect::Host { effect, arg, .. } => {
+                            RawEffect::AddVar { name, delta, .. } => {
+                                written_vars.insert(name.clone());
+                                if let Ok(e) = Expr::parse(delta, interner) {
+                                    effects.push(Effect::AddVar {
+                                        name: id_of(interner, name),
+                                        delta: e,
+                                    });
+                                } else {
+                                    structural_error = true;
+                                }
+                            }
+                            RawEffect::Host { effect, args, .. } => {
                                 used_effects.insert(effect.clone());
-                                let arg_expr = match arg {
-                                    Some(a) => match Expr::parse(a, interner) {
-                                        Ok(e) => Some(e),
+                                let mut compiled_args = BTreeMap::new();
+                                for (k, (e_src, _)) in args {
+                                    match Expr::parse(e_src, interner) {
+                                        Ok(e) => {
+                                            compiled_args.insert(id_of(interner, k), e);
+                                        }
                                         Err(_) => {
                                             structural_error = true;
-                                            None
                                         }
-                                    },
-                                    None => None,
-                                };
-                                let mut args = BTreeMap::new();
-                                if let Some(expr) = arg_expr {
-                                    args.insert(id_of(interner, "arg"), expr);
+                                    }
                                 }
                                 effects.push(Effect::Host {
                                     effect: id_of(interner, effect),
-                                    args,
+                                    args: compiled_args,
                                 });
                             }
                         }
@@ -1386,6 +1931,23 @@ fn build_story_program(
             RawInstruction::Screen { screen } => Instruction::Screen {
                 screen: id_of(interner, screen),
             },
+            RawInstruction::StartMinigame { minigame, params } => {
+                let mut compiled_params = BTreeMap::new();
+                for (k, (e_src, _)) in params {
+                    match Expr::parse(e_src, interner) {
+                        Ok(e) => {
+                            compiled_params.insert(id_of(interner, k), e);
+                        }
+                        Err(_) => {
+                            structural_error = true;
+                        }
+                    }
+                }
+                Instruction::StartMinigame {
+                    minigame: id_of(interner, minigame),
+                    params: compiled_params,
+                }
+            }
             RawInstruction::Set { name, expr, .. } => {
                 written_vars.insert(name.clone());
                 let Ok(e) = Expr::parse(expr, interner) else {
@@ -1397,29 +1959,51 @@ fn build_story_program(
                     expr: e,
                 }
             }
-            RawInstruction::Host { effect, arg } => {
+            RawInstruction::Let { name, expr, .. } => {
+                local_vars.insert(name.clone());
+                let Ok(e) = Expr::parse(expr, interner) else {
+                    structural_error = true;
+                    continue;
+                };
+                Instruction::Let {
+                    name: id_of(interner, name),
+                    expr: e,
+                }
+            }
+            RawInstruction::AddVar { name, delta, .. } => {
+                written_vars.insert(name.clone());
+                let Ok(e) = Expr::parse(delta, interner) else {
+                    structural_error = true;
+                    continue;
+                };
+                Instruction::AddVar {
+                    name: id_of(interner, name),
+                    delta: e,
+                }
+            }
+            RawInstruction::Host { effect, args, .. } => {
                 used_effects.insert(effect.clone());
-                let arg_expr = match arg {
-                    Some((a, _)) => match Expr::parse(a, interner) {
-                        Ok(e) => Some(e),
+                let mut compiled_args = BTreeMap::new();
+                for (k, (e_src, _)) in args {
+                    match Expr::parse(e_src, interner) {
+                        Ok(e) => {
+                            compiled_args.insert(id_of(interner, k), e);
+                        }
                         Err(_) => {
                             structural_error = true;
-                            None
                         }
-                    },
-                    None => None,
-                };
-                let mut args = BTreeMap::new();
-                if let Some(expr) = arg_expr {
-                    args.insert(id_of(interner, "arg"), expr);
+                    }
                 }
                 Instruction::Host {
                     effect: id_of(interner, effect),
-                    args,
+                    args: compiled_args,
                 }
             }
             RawInstruction::Cue(cue) => Instruction::Cue(match cue {
                 RawCue::Background { asset, .. } => Cue::Background {
+                    asset: id_of(interner, asset),
+                },
+                RawCue::Scene { asset, .. } => Cue::Scene {
                     asset: id_of(interner, asset),
                 },
                 RawCue::Show {
@@ -1492,8 +2076,86 @@ fn build_story_program(
                     target: id_of(interner, target),
                 }
             }
-            RawInstruction::Call { target, target_loc } => {
-                if !valid_labels.contains_key(target) {
+            RawInstruction::Switch {
+                expr,
+                cases,
+                default,
+                ..
+            } => {
+                if cases.is_empty() && default.is_none() {
+                    structural_error = true;
+                    diags.push(Diagnostic::error(
+                        code::STORY_EMPTY_SWITCH,
+                        &node.loc.file,
+                        node.loc.pos.line,
+                        node.loc.pos.column,
+                        &node.loc.path,
+                        format!(
+                            "switch node `{}` must have at least one case or a default target",
+                            node.id
+                        ),
+                    ));
+                    continue;
+                }
+                let Ok(discriminant) = Expr::parse(expr, interner) else {
+                    structural_error = true;
+                    continue;
+                };
+                let mut compiled_cases = Vec::with_capacity(cases.len());
+                for c in cases {
+                    if !valid_labels.contains_key(&c.target) {
+                        structural_error = true;
+                        diags.push(Diagnostic::error(
+                            code::STORY_DANGLING_LABEL,
+                            &c.target_loc.file,
+                            c.target_loc.pos.line,
+                            c.target_loc.pos.column,
+                            &c.target_loc.path,
+                            format!("switch case references undefined label `{}`", c.target),
+                        ));
+                        continue;
+                    }
+                    let Ok(val_expr) = Expr::parse(&c.value, interner) else {
+                        structural_error = true;
+                        continue;
+                    };
+                    compiled_cases.push(SwitchCase {
+                        value: val_expr,
+                        target: id_of(interner, &c.target),
+                    });
+                }
+                let compiled_default = match default {
+                    Some((def_lbl, def_loc)) => {
+                        if !valid_labels.contains_key(def_lbl) {
+                            structural_error = true;
+                            diags.push(Diagnostic::error(
+                                code::STORY_DANGLING_LABEL,
+                                &def_loc.file,
+                                def_loc.pos.line,
+                                def_loc.pos.column,
+                                &def_loc.path,
+                                format!("switch default references undefined label `{def_lbl}`"),
+                            ));
+                            None
+                        } else {
+                            Some(id_of(interner, def_lbl))
+                        }
+                    }
+                    None => None,
+                };
+                Instruction::Switch {
+                    expr: discriminant,
+                    cases: compiled_cases,
+                    default: compiled_default,
+                }
+            }
+            RawInstruction::Call {
+                target,
+                target_loc,
+                args,
+                preserve_stage,
+            } => {
+                let Some((_, expected_params)) = valid_labels.get(target) else {
                     structural_error = true;
                     diags.push(Diagnostic::error(
                         code::STORY_DANGLING_LABEL,
@@ -1504,11 +2166,35 @@ fn build_story_program(
                         format!("call references undefined label `{target}`"),
                     ));
                     continue;
+                };
+                if args.len() != expected_params.len() {
+                    structural_error = true;
+                    diags.push(Diagnostic::error(
+                        code::STORY_CALL_ARITY_MISMATCH,
+                        &target_loc.file,
+                        target_loc.pos.line,
+                        target_loc.pos.column,
+                        &target_loc.path,
+                        format!(
+                            "call to `{target}` passes {} argument(s), but label declares {} parameter(s)",
+                            args.len(),
+                            expected_params.len()
+                        ),
+                    ));
+                }
+                let mut compiled_args = Vec::with_capacity(args.len());
+                for (a, _) in args {
+                    match Expr::parse(a, interner) {
+                        Ok(e) => compiled_args.push(e),
+                        Err(_) => {
+                            structural_error = true;
+                        }
+                    }
                 }
                 Instruction::Call {
                     target: id_of(interner, target),
-                    args: Vec::new(),
-                    preserve_stage: false,
+                    args: compiled_args,
+                    preserve_stage: *preserve_stage,
                 }
             }
             RawInstruction::Return => Instruction::Return,
@@ -1518,7 +2204,7 @@ fn build_story_program(
     }
 
     if structural_error {
-        return (None, written_vars, used_effects);
+        return (None, written_vars, local_vars, used_effects, voice_lines);
     }
 
     match builder.build() {
@@ -1547,7 +2233,13 @@ fn build_story_program(
                     ),
                 ));
             }
-            (Some(program), written_vars, used_effects)
+            (
+                Some(program),
+                written_vars,
+                local_vars,
+                used_effects,
+                voice_lines,
+            )
         }
         Err(err) => {
             diags.push(Diagnostic::error(
@@ -1558,7 +2250,130 @@ fn build_story_program(
                 "story",
                 format!("story program build failed: {err}"),
             ));
-            (None, written_vars, used_effects)
+            (None, written_vars, local_vars, used_effects, voice_lines)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host effect & canonical `std.*` validation
+// ---------------------------------------------------------------------------
+
+enum StdBuiltinSpec {
+    Exact(&'static [&'static str]),
+    AdvanceTime,
+    AdvanceDay,
+}
+
+fn std_builtin_spec(effect: &str) -> Option<StdBuiltinSpec> {
+    match effect {
+        "std.add_currency" | "std.remove_currency" => {
+            Some(StdBuiltinSpec::Exact(&["currency", "amount"]))
+        }
+        "std.add_item" | "std.remove_item" => Some(StdBuiltinSpec::Exact(&["item", "qty"])),
+        "std.craft" => Some(StdBuiltinSpec::Exact(&["recipe"])),
+        "std.add_stat" => Some(StdBuiltinSpec::Exact(&["actor", "stat", "delta"])),
+        "std.set_stat" => Some(StdBuiltinSpec::Exact(&["actor", "stat", "value"])),
+        "std.set_outfit" => Some(StdBuiltinSpec::Exact(&["actor", "outfit"])),
+        "std.set_pose" => Some(StdBuiltinSpec::Exact(&["actor", "pose"])),
+        "std.advance_quest" => Some(StdBuiltinSpec::Exact(&["quest", "to_stage"])),
+        "std.discover_clue" => Some(StdBuiltinSpec::Exact(&["clue"])),
+        "std.advance_time" => Some(StdBuiltinSpec::AdvanceTime),
+        "std.advance_day" => Some(StdBuiltinSpec::AdvanceDay),
+        _ => None,
+    }
+}
+
+fn validate_std_builtin_call(
+    effect: &str,
+    spec: StdBuiltinSpec,
+    args: &BTreeMap<String, (String, SourceLoc)>,
+    is_named_args: bool,
+    loc: &SourceLoc,
+    diags: &mut Diagnostics,
+) {
+    if !is_named_args && !args.is_empty() {
+        diags.push(Diagnostic::error(
+            code::HOST_ARG_MISMATCH,
+            &loc.file,
+            loc.pos.line,
+            loc.pos.column,
+            &loc.path,
+            format!("built-in effect `{effect}` requires named `args` object, not single `arg`"),
+        ));
+        return;
+    }
+
+    match spec {
+        StdBuiltinSpec::Exact(required) => {
+            for req in required {
+                if !args.contains_key(*req) {
+                    diags.push(Diagnostic::error(
+                        code::HOST_ARG_MISMATCH,
+                        &loc.file,
+                        loc.pos.line,
+                        loc.pos.column,
+                        &loc.path,
+                        format!("built-in effect `{effect}` is missing required argument `{req}`"),
+                    ));
+                }
+            }
+            for k in args.keys() {
+                if !required.contains(&k.as_str()) {
+                    diags.push(Diagnostic::error(
+                        code::HOST_ARG_MISMATCH,
+                        &loc.file,
+                        loc.pos.line,
+                        loc.pos.column,
+                        &loc.path,
+                        format!("built-in effect `{effect}` received unexpected argument `{k}`"),
+                    ));
+                }
+            }
+        }
+        StdBuiltinSpec::AdvanceTime => {
+            let has_minutes = args.contains_key("minutes");
+            let has_to_minute = args.contains_key("to_minute");
+            if has_minutes == has_to_minute {
+                diags.push(Diagnostic::error(
+                    code::HOST_ARG_MISMATCH,
+                    &loc.file,
+                    loc.pos.line,
+                    loc.pos.column,
+                    &loc.path,
+                    "built-in effect `std.advance_time` requires exactly one of `minutes` or `to_minute`",
+                ));
+            }
+            for k in args.keys() {
+                if k != "minutes" && k != "to_minute" {
+                    diags.push(Diagnostic::error(
+                        code::HOST_ARG_MISMATCH,
+                        &loc.file,
+                        loc.pos.line,
+                        loc.pos.column,
+                        &loc.path,
+                        format!(
+                            "built-in effect `std.advance_time` received unexpected argument `{k}`"
+                        ),
+                    ));
+                }
+            }
+        }
+        StdBuiltinSpec::AdvanceDay => {
+            for k in args.keys() {
+                if k != "to_minute" {
+                    diags.push(Diagnostic::error(
+                        code::HOST_ARG_MISMATCH,
+                        &loc.file,
+                        loc.pos.line,
+                        loc.pos.column,
+                        &loc.path,
+                        format!(
+                            "built-in effect `std.advance_day` received unexpected argument `{k}`"
+                        ),
+                    ));
+                }
+            }
         }
     }
 }
@@ -1582,7 +2397,15 @@ fn validate_host_effects(
     let mut all_used: BTreeSet<String> = story_used_effects.clone();
 
     // Check story host invocations (both Instruction::Host and Effect::Host).
-    let check_call = |effect: &str, has_arg: bool, loc: &SourceLoc, diags: &mut Diagnostics| {
+    let check_call = |effect: &str,
+                      args: &BTreeMap<String, (String, SourceLoc)>,
+                      is_named_args: bool,
+                      loc: &SourceLoc,
+                      diags: &mut Diagnostics| {
+        if let Some(spec) = std_builtin_spec(effect) {
+            validate_std_builtin_call(effect, spec, args, is_named_args, loc, diags);
+            return;
+        }
         let Some(decl) = decl_map.get(effect) else {
             diags.push(Diagnostic::error(
                 code::HOST_UNDECLARED_EFFECT,
@@ -1594,7 +2417,33 @@ fn validate_host_effects(
             ));
             return;
         };
-        if decl.arg_kind == vn_runtime::ArgKind::None && has_arg {
+        let has_arg = !args.is_empty();
+        if decl.arg_kind == ArgKind::Named {
+            if !is_named_args && has_arg {
+                diags.push(Diagnostic::error(
+                    code::HOST_ARG_MISMATCH,
+                    &loc.file,
+                    loc.pos.line,
+                    loc.pos.column,
+                    &loc.path,
+                    format!(
+                        "host effect `{effect}` declares arg_kind `named`, but a single `arg` was supplied instead of `args`"
+                    ),
+                ));
+            }
+        } else if is_named_args {
+            diags.push(Diagnostic::error(
+                code::HOST_ARG_MISMATCH,
+                &loc.file,
+                loc.pos.line,
+                loc.pos.column,
+                &loc.path,
+                format!(
+                    "host effect `{effect}` declares arg_kind `{:?}`, not `named`, but named `args` were supplied",
+                    decl.arg_kind
+                ),
+            ));
+        } else if decl.arg_kind == ArgKind::None && has_arg {
             diags.push(Diagnostic::error(
                 code::HOST_ARG_MISMATCH,
                 &loc.file,
@@ -1622,14 +2471,24 @@ fn validate_host_effects(
 
     for node in &story.nodes {
         match &node.instruction {
-            RawInstruction::Host { effect, arg } => {
-                check_call(effect, arg.is_some(), &node.loc, diags);
+            RawInstruction::Host {
+                effect,
+                args,
+                is_named_args,
+            } => {
+                check_call(effect, args, *is_named_args, &node.loc, diags);
             }
             RawInstruction::Menu { options, .. } => {
                 for opt in options {
                     for eff in &opt.effects {
-                        if let RawEffect::Host { effect, arg, loc } = eff {
-                            check_call(effect, arg.is_some(), loc, diags);
+                        if let RawEffect::Host {
+                            effect,
+                            args,
+                            is_named_args,
+                            loc,
+                        } = eff
+                        {
+                            check_call(effect, args, *is_named_args, loc, diags);
                         }
                     }
                 }
@@ -1639,9 +2498,10 @@ fn validate_host_effects(
     }
 
     // Check world triggers (always pass no arg).
+    let empty_args = BTreeMap::new();
     for trig in &raw.world.triggers {
         all_used.insert(trig.command.clone());
-        check_call(&trig.command, false, &trig.command_loc, diags);
+        check_call(&trig.command, &empty_args, false, &trig.command_loc, diags);
     }
 
     // Warn on declared-but-unused effects.
@@ -1859,10 +2719,11 @@ fn validate_variables(
     world: &WorldCatalog,
     sim: &SimCatalog,
     story_written_vars: &BTreeSet<String>,
+    story_local_vars: &BTreeSet<String>,
     interner: &Interner,
     diags: &mut Diagnostics,
 ) {
-    // Known variables = catalog owned vars ∪ story-set vars ∪ manifest external_vars.
+    // Known variables = catalog owned vars ∪ story-set vars ∪ var_defaults ∪ locals/params ∪ external_vars.
     let mut known: BTreeSet<String> = BTreeSet::new();
     for &id in actors.referenced_vars() {
         if let Some(s) = interner.resolve(id) {
@@ -1882,6 +2743,12 @@ fn validate_variables(
     for v in story_written_vars {
         known.insert(v.clone());
     }
+    for v in story_local_vars {
+        known.insert(v.clone());
+    }
+    for v in raw.manifest.var_defaults.keys() {
+        known.insert(v.clone());
+    }
     for (v, _) in &raw.manifest.external_vars {
         known.insert(v.clone());
     }
@@ -1890,16 +2757,51 @@ fn validate_variables(
     let mut read_exprs: Vec<(&str, &SourceLoc)> = Vec::new();
     for node in &story.nodes {
         match &node.instruction {
-            RawInstruction::Set { expr, expr_loc, .. } => read_exprs.push((expr, expr_loc)),
-            RawInstruction::Host {
-                arg: Some((a, aloc)),
-                ..
-            } => read_exprs.push((a, aloc)),
+            RawInstruction::Say { args, .. } => {
+                for (e, eloc) in args.values() {
+                    read_exprs.push((e, eloc));
+                }
+            }
+            RawInstruction::Set { expr, expr_loc, .. }
+            | RawInstruction::Let { expr, expr_loc, .. } => {
+                read_exprs.push((expr, expr_loc));
+            }
+            RawInstruction::AddVar {
+                delta, delta_loc, ..
+            } => {
+                read_exprs.push((delta, delta_loc));
+            }
+            RawInstruction::Host { args, .. } => {
+                for (e, eloc) in args.values() {
+                    read_exprs.push((e, eloc));
+                }
+            }
+            RawInstruction::StartMinigame { params, .. } => {
+                for (e, eloc) in params.values() {
+                    read_exprs.push((e, eloc));
+                }
+            }
             RawInstruction::JumpIf {
                 condition,
                 cond_loc,
                 ..
             } => read_exprs.push((condition, cond_loc)),
+            RawInstruction::Switch {
+                expr,
+                expr_loc,
+                cases,
+                ..
+            } => {
+                read_exprs.push((expr, expr_loc));
+                for c in cases {
+                    read_exprs.push((&c.value, &c.value_loc));
+                }
+            }
+            RawInstruction::Call { args, .. } => {
+                for (a, aloc) in args {
+                    read_exprs.push((a, aloc));
+                }
+            }
             RawInstruction::Menu { options, .. } => {
                 for opt in options {
                     if let Some((c, cloc)) = &opt.condition {
@@ -1908,10 +2810,12 @@ fn validate_variables(
                     for eff in &opt.effects {
                         match eff {
                             RawEffect::Set { expr, loc, .. } => read_exprs.push((expr, loc)),
-                            RawEffect::Host {
-                                arg: Some(a), loc, ..
-                            } => read_exprs.push((a, loc)),
-                            RawEffect::Host { arg: None, .. } => {}
+                            RawEffect::AddVar { delta, loc, .. } => read_exprs.push((delta, loc)),
+                            RawEffect::Host { args, .. } => {
+                                for (e, eloc) in args.values() {
+                                    read_exprs.push((e, eloc));
+                                }
+                            }
                         }
                     }
                 }
@@ -1936,6 +2840,11 @@ fn validate_variables(
             }
         }
     }
+    for rec in &raw.sim.recipes {
+        if let Some((c, cloc)) = &rec.condition {
+            read_exprs.push((c, cloc));
+        }
+    }
     for ach in &raw.achievements {
         read_exprs.push((&ach.condition, &ach.cond_loc));
     }
@@ -1955,7 +2864,7 @@ fn validate_variables(
                             loc.pos.column,
                             &loc.path,
                             format!(
-                                "variable `{name}` is not owned by any catalog, set by the story, or declared in external_vars"
+                                "variable `{name}` is not owned by any catalog, set by the story, declared in `vars`, or declared in `external_vars`"
                             ),
                         ));
                     }
@@ -1996,6 +2905,9 @@ fn run_runtime_startup_check(
     // cross-catalog startup validation without duplicating its logic.
     let mut host_registry = HostRegistry::new();
     for decl in &raw.manifest.required_effects {
+        if decl.id.starts_with("std.") {
+            continue;
+        }
         if let Some(eid) = interner.get(&decl.id) {
             let _ =
                 host_registry.register_fn(eid, decl.arg_kind, |_ctx, _eff, _arg| Ok(Vec::new()));
@@ -2173,6 +3085,14 @@ fn find_world_error_loc(
             .find(|t| t.id == name)
             .map(|t| t.loc.clone())
     };
+    let clue_of = |id: Id| {
+        let name = by_name(id)?;
+        raw.world
+            .clues
+            .iter()
+            .find(|c| c.id == name)
+            .map(|c| c.loc.clone())
+    };
     match err {
         vn_world::CatalogError::DuplicateLocationId { location }
         | vn_world::CatalogError::SelfExit { location } => loc_of(*location),
@@ -2190,6 +3110,7 @@ fn find_world_error_loc(
         | vn_world::CatalogError::CooldownTriggerMissingLastFiredVar { trigger, .. }
         | vn_world::CatalogError::ZeroCooldownTriggerWithLastFiredVar { trigger, .. }
         | vn_world::CatalogError::ConflictingTriggerMode { trigger, .. } => trig_of(*trigger),
+        vn_world::CatalogError::DuplicateClueId { clue } => clue_of(*clue),
         _ => None,
     }
     .unwrap_or_else(|| {
@@ -2239,6 +3160,14 @@ fn find_sim_error_loc(
             .find(|l| l.id == name)
             .map(|l| l.loc.clone())
     };
+    let recipe_of = |id: Id| {
+        let name = by_name(id)?;
+        raw.sim
+            .recipes
+            .iter()
+            .find(|r| r.id == name)
+            .map(|r| r.loc.clone())
+    };
     match err {
         vn_sim::CatalogError::DuplicateCurrencyId { currency }
         | vn_sim::CatalogError::InvalidCurrencyBounds { currency, .. } => cur_of(*currency),
@@ -2261,6 +3190,16 @@ fn find_sim_error_loc(
         | vn_sim::CatalogError::InvalidLootQuantity { table, .. }
         | vn_sim::CatalogError::LootMaxExceedsTargetCap { table, .. }
         | vn_sim::CatalogError::LootWeightOverflow { table } => loot_of(*table),
+        vn_sim::CatalogError::DuplicateRecipeId { recipe }
+        | vn_sim::CatalogError::EmptyRecipeOutputs { recipe }
+        | vn_sim::CatalogError::UnknownRecipeItem { recipe, .. }
+        | vn_sim::CatalogError::UnknownRecipeCurrency { recipe, .. }
+        | vn_sim::CatalogError::ZeroRecipeQuantity { recipe, .. }
+        | vn_sim::CatalogError::InvalidRecipeCurrencyCost { recipe, .. }
+        | vn_sim::CatalogError::DuplicateRecipeInput { recipe, .. }
+        | vn_sim::CatalogError::DuplicateRecipeOutput { recipe, .. }
+        | vn_sim::CatalogError::DuplicateRecipeCurrencyCost { recipe, .. }
+        | vn_sim::CatalogError::RecipeOutputExceedsMaxStack { recipe, .. } => recipe_of(*recipe),
         _ => None,
     }
     .unwrap_or_else(|| SourceLoc::new("catalogs/sim.json", SourcePos { line: 1, column: 1 }, "sim"))

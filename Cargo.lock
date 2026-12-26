@@ -1300,6 +1300,7 @@ version = "0.1.0"
 dependencies = [
  "vn-actor",
  "vn-core",
+ "vn-i18n",
  "vn-runtime",
  "vn-save",
  "vn-sim",

@@ -3,7 +3,7 @@
 //! # Graph Semantics
 //! - Editor-only metadata (`x`, `y`, `comment`) is ignored during compilation and hashing.
 //! - Direct `next` and `option` edges must form a DAG; loops must use explicit `jump`,
-//!   `jump_if`, or `call` nodes targeting a named label.
+//!   `jump_if`, `switch`, or `call` nodes targeting a named label.
 //! - `next` edges represent linear fallthrough; multiple `next` edges merging into the same
 //!   node are rejected (`GRAPH_MERGE_REQUIRES_JUMP`) in favor of an explicit `jump` to a label.
 //! - Lowering uses deterministic BFS over `next`-chains starting at `entry_label`, producing
@@ -42,17 +42,17 @@ pub(crate) fn lower_graph_to_story(
         }
     }
 
-    // Map label -> target node ID, and node ID -> first sorted label name.
+    // Map label -> target node ID, and node ID -> sorted label names.
     let mut label_to_node: BTreeMap<String, String> = BTreeMap::new();
     let mut node_to_labels: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (lbl, target, _) in &graph.labels {
+    for lbl in &graph.labels {
         label_to_node
-            .entry(lbl.clone())
-            .or_insert_with(|| target.clone());
+            .entry(lbl.name.clone())
+            .or_insert_with(|| lbl.target.clone());
         node_to_labels
-            .entry(target.clone())
+            .entry(lbl.target.clone())
             .or_default()
-            .insert(lbl.clone());
+            .insert(lbl.name.clone());
     }
 
     // 2. Validate edges (dangling endpoints, port kinds, duplicate next, merge check).
@@ -123,6 +123,24 @@ pub(crate) fn lower_graph_to_story(
                     &edge.loc.path,
                     format!(
                         "terminal/jump node `{}` cannot have outgoing graph edges",
+                        edge.from
+                    ),
+                ));
+            }
+            (
+                RawInstruction::Switch {
+                    default: Some(_), ..
+                },
+                _,
+            ) => {
+                diags.push(Diagnostic::error(
+                    code::GRAPH_INVALID_PORT,
+                    file,
+                    edge.loc.pos.line,
+                    edge.loc.pos.column,
+                    &edge.loc.path,
+                    format!(
+                        "switch node `{}` with a `default` target cannot have outgoing graph edges",
                         edge.from
                     ),
                 ));
@@ -244,6 +262,18 @@ pub(crate) fn lower_graph_to_story(
                         | RawInstruction::Call { target, .. } => {
                             if let Some(tn) = label_to_node.get(target) {
                                 deferred_targets.push(tn.clone());
+                            }
+                        }
+                        RawInstruction::Switch { cases, default, .. } => {
+                            for c in cases {
+                                if let Some(tn) = label_to_node.get(&c.target) {
+                                    deferred_targets.push(tn.clone());
+                                }
+                            }
+                            if let Some((def_lbl, _)) = default {
+                                if let Some(tn) = label_to_node.get(def_lbl) {
+                                    deferred_targets.push(tn.clone());
+                                }
                             }
                         }
                         _ => {}
@@ -377,7 +407,7 @@ fn detect_edge_cycles(
                                 n.loc.pos.column,
                                 &n.loc.path,
                                 format!(
-                                    "graph edge cycle detected involving node `{nbr}`; loops must use explicit `jump`/`jump_if`/`call` nodes"
+                                    "graph edge cycle detected involving node `{nbr}`; loops must use explicit `jump`/`jump_if`/`switch`/`call` nodes"
                                 ),
                             ));
                         }

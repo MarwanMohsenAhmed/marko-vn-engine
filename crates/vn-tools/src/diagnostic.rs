@@ -108,6 +108,10 @@ pub mod code {
     pub const STORY_MENU_ALL_CONDITIONAL: &str = "STORY_MENU_ALL_CONDITIONAL";
     /// Story node is not statically reachable from `entry_label`.
     pub const STORY_UNREACHABLE_NODE: &str = "STORY_UNREACHABLE_NODE";
+    /// `Call` argument count does not match target label formal parameter count.
+    pub const STORY_CALL_ARITY_MISMATCH: &str = "STORY_CALL_ARITY_MISMATCH";
+    /// `Switch` instruction has zero match cases.
+    pub const STORY_EMPTY_SWITCH: &str = "STORY_EMPTY_SWITCH";
     /// `vn-story::ProgramBuilder::build` rejected the program.
     pub const STORY_BUILD_ERROR: &str = "STORY_BUILD_ERROR";
 
@@ -150,6 +154,8 @@ pub mod code {
     pub const I18N_PLACEHOLDER_MISMATCH: &str = "I18N_PLACEHOLDER_MISMATCH";
     /// Malformed `{...}` placeholder syntax in a localization string.
     pub const I18N_INVALID_PLACEHOLDER: &str = "I18N_INVALID_PLACEHOLDER";
+    /// Empty or whitespace-only i18n value rejected by `vn-i18n::Catalog`.
+    pub const I18N_EMPTY_VALUE: &str = "I18N_EMPTY_VALUE";
     /// Default-locale key is never referenced by manifest, story, graph, or catalogs.
     pub const I18N_UNUSED_KEY: &str = "I18N_UNUSED_KEY";
 
@@ -164,10 +170,22 @@ pub mod code {
     pub const ASSET_PATH_ESCAPE: &str = "ASSET_PATH_ESCAPE";
     /// Asset total or per-kind byte size exceeded the manifest budget.
     pub const ASSET_BUDGET_EXCEEDED: &str = "ASSET_BUDGET_EXCEEDED";
+    /// Asset decoded RGBA RAM size or texture dimensions exceeded the manifest budget.
+    pub const ASSET_RAM_BUDGET_EXCEEDED: &str = "ASSET_RAM_BUDGET_EXCEEDED";
     /// Multiple asset IDs point to byte-identical files (detected by content hash).
     pub const ASSET_DUPLICATE_CONTENT: &str = "ASSET_DUPLICATE_CONTENT";
     /// Declared asset ID is never referenced by story cues or catalogs.
     pub const ASSET_UNUSED: &str = "ASSET_UNUSED";
+
+    // --- CFG Staging Scanner ---
+    /// Dialogue or actor show cue is reachable with no background or scene set.
+    pub const STAGE_NO_BACKGROUND: &str = "STAGE_NO_BACKGROUND";
+    /// Hide cue targets an actor not currently on stage.
+    pub const STAGE_HIDE_NOT_SHOWN: &str = "STAGE_HIDE_NOT_SHOWN";
+    /// Stop-audio cue targets an audio channel not currently playing.
+    pub const STAGE_STOP_AUDIO_NOT_PLAYING: &str = "STAGE_STOP_AUDIO_NOT_PLAYING";
+    /// Control-flow merge point joins branches with inconsistent stage state.
+    pub const STAGE_BRANCH_MISMATCH: &str = "STAGE_BRANCH_MISMATCH";
 
     // --- Playthrough ---
     /// Playthrough references a custom host effect with no registered handler.
