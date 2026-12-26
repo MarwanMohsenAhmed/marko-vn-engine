@@ -3,8 +3,9 @@
 use vn_core::{Error as CoreError, Expr, Id, Interner, Value};
 use vn_state::{GameState, PersistentProfile, Rollback};
 use vn_story::{
-    Cue, Effect, Frame, FrameKind, FrameOption, HostCommand, Input, Instruction, MenuOption, Node,
-    Program, ProgramBuilder, ProgramError, StepOutcome, StoryError, StoryMachine, StorySnapshot,
+    CallFrame, Cue, Effect, Frame, FrameKind, FrameOption, HostCommand, Input, Instruction,
+    LabelDef, MenuOption, Node, Program, ProgramBuilder, ProgramError, StepOutcome, StoryError,
+    StoryMachine, StorySnapshot, SwitchCase,
 };
 
 fn id(raw: u32) -> Id {
@@ -84,6 +85,8 @@ fn demo_scene_full_flow_frames_cues_vars_and_anchors() {
                 speaker: Some(spk_guide),
                 face: Some(face_smile),
                 text: txt_welcome,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
@@ -127,6 +130,8 @@ fn demo_scene_full_flow_frames_cues_vars_and_anchors() {
                 speaker: Some(spk_guide),
                 face: None,
                 text: txt_ferry,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(n_end_ferry, Instruction::End)
@@ -136,6 +141,8 @@ fn demo_scene_full_flow_frames_cues_vars_and_anchors() {
                 speaker: None,
                 face: None,
                 text: txt_work,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(n_end_work, Instruction::End)
@@ -145,6 +152,8 @@ fn demo_scene_full_flow_frames_cues_vars_and_anchors() {
                 speaker: None,
                 face: None,
                 text: txt_leave,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(n_end_leave, Instruction::End)
@@ -241,6 +250,8 @@ fn visible_index_semantics_errors_and_wrong_inputs() {
                 speaker: None,
                 face: None,
                 text: id(500),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
@@ -275,6 +286,8 @@ fn visible_index_semantics_errors_and_wrong_inputs() {
                 speaker: None,
                 face: None,
                 text: id(700),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
@@ -283,6 +296,8 @@ fn visible_index_semantics_errors_and_wrong_inputs() {
                 speaker: None,
                 face: None,
                 text: id(701),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
@@ -291,6 +306,8 @@ fn visible_index_semantics_errors_and_wrong_inputs() {
                 speaker: None,
                 face: None,
                 text: id(702),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -434,7 +451,10 @@ fn effect_order_host_commands_and_set_failure_propagation() {
                             },
                             Effect::Host {
                                 effect: eff_sfx,
-                                arg: Some(parse("gold * 2", &mut interner)),
+                                args: std::collections::BTreeMap::from([(
+                                    vn_core::Id::from_raw(1).unwrap(),
+                                    parse("gold * 2", &mut interner),
+                                )]),
                             },
                             Effect::Set {
                                 name: gold,
@@ -461,13 +481,15 @@ fn effect_order_host_commands_and_set_failure_propagation() {
                 speaker: None,
                 face: None,
                 text: id(800),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
             n_target,
             Instruction::Host {
                 effect: eff_banner,
-                arg: None,
+                args: std::collections::BTreeMap::new(),
             },
         )
         .node(id(21), Instruction::End)
@@ -496,11 +518,14 @@ fn effect_order_host_commands_and_set_failure_propagation() {
         vec![
             HostCommand {
                 effect: eff_sfx,
-                arg: Some(Value::Int(40)),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    Value::Int(40)
+                )]),
             },
             HostCommand {
                 effect: eff_banner,
-                arg: None,
+                args: std::collections::BTreeMap::new(),
             },
         ]
     );
@@ -532,7 +557,14 @@ fn call_return_nesting_empty_return_depth_cap_step_limit_and_jump_if() {
         .label(id(100), id(30)) // sub_outer
         .label(id(101), id(40)) // sub_inner
         .label(id(102), id(14)) // branch_true
-        .node(id(10), Instruction::Call { target: id(100) })
+        .node(
+            id(10),
+            Instruction::Call {
+                target: id(100),
+                args: Vec::new(),
+                preserve_stage: false,
+            },
+        )
         .node(
             id(11),
             Instruction::JumpIf {
@@ -546,6 +578,8 @@ fn call_return_nesting_empty_return_depth_cap_step_limit_and_jump_if() {
                 speaker: None,
                 face: None,
                 text: id(501), // false branch
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(id(13), Instruction::Return) // empty stack -> ends program
@@ -555,17 +589,28 @@ fn call_return_nesting_empty_return_depth_cap_step_limit_and_jump_if() {
                 speaker: None,
                 face: None,
                 text: id(502), // true branch
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(id(15), Instruction::Return) // empty stack -> ends program
         // sub_outer
-        .node(id(30), Instruction::Call { target: id(101) })
+        .node(
+            id(30),
+            Instruction::Call {
+                target: id(101),
+                args: Vec::new(),
+                preserve_stage: false,
+            },
+        )
         .node(
             id(31),
             Instruction::Say {
                 speaker: None,
                 face: None,
                 text: id(503), // after inner return
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(id(32), Instruction::Return)
@@ -576,6 +621,8 @@ fn call_return_nesting_empty_return_depth_cap_step_limit_and_jump_if() {
                 speaker: None,
                 face: None,
                 text: id(504), // inside inner
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(id(41), Instruction::Return)
@@ -627,7 +674,14 @@ fn call_return_nesting_empty_return_depth_cap_step_limit_and_jump_if() {
     // 2. Call depth cap (infinite recursion).
     let rec_prog = ProgramBuilder::new(id(2))
         .label(id(200), id(10))
-        .node(id(10), Instruction::Call { target: id(200) })
+        .node(
+            id(10),
+            Instruction::Call {
+                target: id(200),
+                args: Vec::new(),
+                preserve_stage: false,
+            },
+        )
         .node(id(11), Instruction::End)
         .build()
         .unwrap();
@@ -670,23 +724,41 @@ fn snapshot_roundtrip_mid_call_and_hostile_imports_including_hash_mismatch() {
         ProgramBuilder::new(id(7))
             .label(id(100), id(20))
             .label(id(101), id(30))
-            .node(id(10), Instruction::Call { target: id(100) })
+            .node(
+                id(10),
+                Instruction::Call {
+                    target: id(100),
+                    args: Vec::new(),
+                    preserve_stage: false,
+                },
+            )
             .node(
                 id(11),
                 Instruction::Say {
                     speaker: None,
                     face: None,
                     text: id(503),
+                    args: std::collections::BTreeMap::new(),
+                    voice: None,
                 },
             )
             .node(id(12), Instruction::End)
-            .node(id(20), Instruction::Call { target: id(101) })
+            .node(
+                id(20),
+                Instruction::Call {
+                    target: id(101),
+                    args: Vec::new(),
+                    preserve_stage: false,
+                },
+            )
             .node(
                 id(21),
                 Instruction::Say {
                     speaker: None,
                     face: None,
                     text: id(502),
+                    args: std::collections::BTreeMap::new(),
+                    voice: None,
                 },
             )
             .node(id(22), Instruction::Return)
@@ -696,6 +768,8 @@ fn snapshot_roundtrip_mid_call_and_hostile_imports_including_hash_mismatch() {
                     speaker: None,
                     face: None,
                     text: inner_text,
+                    args: std::collections::BTreeMap::new(),
+                    voice: None,
                 },
             )
             .node(id(31), Instruction::Return)
@@ -713,12 +787,18 @@ fn snapshot_roundtrip_mid_call_and_hostile_imports_including_hash_mismatch() {
         .advance(&mut state, &mut profile, Input::Continue)
         .unwrap();
     assert_eq!(o1.frame.node, Some(id(30)));
-    assert_eq!(vm.call_stack(), &[id(11), id(21)]);
+    assert_eq!(
+        vm.call_stack(),
+        vec![CallFrame::return_only(11), CallFrame::return_only(21)]
+    );
 
     let snap = vm.to_snapshot();
     assert_eq!(snap.program, 7);
     assert_eq!(snap.program_hash, program.content_hash());
-    assert_eq!(snap.call_stack, vec![11, 21]);
+    assert_eq!(
+        snap.call_stack,
+        vec![CallFrame::return_only(11), CallFrame::return_only(21)]
+    );
 
     // Restore into a fresh machine + cloned state and continue identically.
     let mut restored_vm = StoryMachine::from_snapshot(program.clone(), &snap).unwrap();
@@ -774,7 +854,7 @@ fn snapshot_roundtrip_mid_call_and_hostile_imports_including_hash_mismatch() {
 
     // Hostile import: raw 0 in call stack.
     let zero_stack = StorySnapshot {
-        call_stack: vec![11, 0],
+        call_stack: vec![CallFrame::return_only(11), CallFrame::return_only(0)],
         ..snap.clone()
     };
     assert_eq!(
@@ -786,7 +866,7 @@ fn snapshot_roundtrip_mid_call_and_hostile_imports_including_hash_mismatch() {
 
     // Hostile import: unknown node ID in call stack.
     let unknown_node = StorySnapshot {
-        call_stack: vec![11, 9999],
+        call_stack: vec![CallFrame::return_only(11), CallFrame::return_only(9999)],
         ..snap.clone()
     };
     assert_eq!(
@@ -796,7 +876,7 @@ fn snapshot_roundtrip_mid_call_and_hostile_imports_including_hash_mismatch() {
 
     // Hostile import: over-deep call stack.
     let over_deep = StorySnapshot {
-        call_stack: vec![11; 300],
+        call_stack: vec![CallFrame::return_only(11); 300],
         ..snap.clone()
     };
     assert_eq!(
@@ -810,7 +890,10 @@ fn snapshot_roundtrip_mid_call_and_hostile_imports_including_hash_mismatch() {
     // restore_snapshot on error leaves existing call stack untouched.
     let mut live_vm = StoryMachine::from_snapshot(program, &snap).unwrap();
     assert!(live_vm.restore_snapshot(&unknown_node).is_err());
-    assert_eq!(live_vm.call_stack(), &[id(11), id(21)]);
+    assert_eq!(
+        live_vm.call_stack(),
+        vec![CallFrame::return_only(11), CallFrame::return_only(21)]
+    );
 }
 
 #[test]
@@ -845,6 +928,8 @@ fn rollback_restores_variables_and_anchor_while_preserving_profile_seen_set() {
                 speaker: None,
                 face: None,
                 text: id(501),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(n_end, Instruction::End)
@@ -1006,7 +1091,10 @@ fn program_validation_errors_and_referenced_vars_completeness() {
             id(30),
             Instruction::Host {
                 effect: id(900),
-                arg: Some(parse("d * 2", &mut interner)),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    parse("d * 2", &mut interner),
+                )]),
             },
         )
         .node(
@@ -1023,7 +1111,10 @@ fn program_validation_errors_and_referenced_vars_completeness() {
                         },
                         Effect::Host {
                             effect: id(901),
-                            arg: Some(parse("g", &mut interner)),
+                            args: std::collections::BTreeMap::from([(
+                                vn_core::Id::from_raw(1).unwrap(),
+                                parse("g", &mut interner),
+                            )]),
                         },
                     ],
                     target: None,
@@ -1069,6 +1160,8 @@ fn determinism_identical_runs_produce_identical_outcomes_and_state_hash() {
                 speaker: Some(id(200)),
                 face: None,
                 text: id(300),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
@@ -1086,7 +1179,10 @@ fn determinism_identical_runs_produce_identical_outcomes_and_state_hash() {
                             },
                             Effect::Host {
                                 effect: id(400),
-                                arg: Some(parse("score", &mut interner)),
+                                args: std::collections::BTreeMap::from([(
+                                    vn_core::Id::from_raw(1).unwrap(),
+                                    parse("score", &mut interner),
+                                )]),
                             },
                         ],
                         target: Some(id(100)),
@@ -1193,13 +1289,22 @@ fn explicit_entry_label_and_content_hash_sensitivity() {
 fn paired_rollback_with_story_snapshot_across_call_return_boundary() {
     let program = ProgramBuilder::new(id(1))
         .label(id(100), id(20))
-        .node(id(10), Instruction::Call { target: id(100) })
+        .node(
+            id(10),
+            Instruction::Call {
+                target: id(100),
+                args: Vec::new(),
+                preserve_stage: false,
+            },
+        )
         .node(
             id(11),
             Instruction::Say {
                 speaker: None,
                 face: None,
                 text: id(502),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(id(12), Instruction::End)
@@ -1209,6 +1314,8 @@ fn paired_rollback_with_story_snapshot_across_call_return_boundary() {
                 speaker: None,
                 face: None,
                 text: id(501),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(id(21), Instruction::Return)
@@ -1224,7 +1331,7 @@ fn paired_rollback_with_story_snapshot_across_call_return_boundary() {
     vm.advance(&mut state, &mut profile, Input::Continue)
         .unwrap();
     assert_eq!(state.anchor(), Some(id(20)));
-    assert_eq!(vm.call_stack(), &[id(11)]);
+    assert_eq!(vm.call_stack(), vec![CallFrame::return_only(11)]);
 
     // Pair GameState checkpoint with StorySnapshot before crossing Return.
     rollback.checkpoint(&state);
@@ -1241,7 +1348,7 @@ fn paired_rollback_with_story_snapshot_across_call_return_boundary() {
     assert!(rollback.undo(&mut state));
     vm.restore_snapshot(&story_cp).unwrap();
     assert_eq!(state.anchor(), Some(id(20)));
-    assert_eq!(vm.call_stack(), &[id(11)]);
+    assert_eq!(vm.call_stack(), vec![CallFrame::return_only(11)]);
 
     let replayed = vm
         .advance(&mut state, &mut profile, Input::Continue)
@@ -1258,6 +1365,8 @@ fn hostile_state_scene_or_anchor_rejected_without_panic() {
                 speaker: None,
                 face: None,
                 text: id(500),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(id(20), Instruction::End)
@@ -1300,10 +1409,19 @@ fn tail_call_at_final_node_executes_and_ends_cleanly() {
                 speaker: None,
                 face: None,
                 text: id(500),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(id(11), Instruction::Return)
-        .node(id(20), Instruction::Call { target: id(101) })
+        .node(
+            id(20),
+            Instruction::Call {
+                target: id(101),
+                args: Vec::new(),
+                preserve_stage: false,
+            },
+        )
         .build()
         .unwrap();
 
@@ -1337,6 +1455,8 @@ fn p0_1_implicit_falloff_end_does_not_restart_and_persists_across_snapshot() {
                 speaker: None,
                 face: None,
                 text: id(500),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -1584,4 +1704,973 @@ fn p0_9_advance_is_transactional_on_error_and_counts_menu_effects_toward_step_li
         }
     );
     assert_eq!(st2.get_int(counter), Ok(0));
+}
+
+// =============================================================================
+// Phase 3 Acceptance & Hostile Tests
+// =============================================================================
+
+#[test]
+fn phase3_parameterized_call_scoped_locals_let_and_recursion_rollback_no_leak() {
+    use std::collections::BTreeMap;
+
+    let mut interner = Interner::new();
+    let n_var = interner.intern("n");
+    let temp = interner.intern("temp");
+    let sum = interner.intern("sum");
+    let arg_n = interner.intern("arg_n");
+    let arg_temp = interner.intern("arg_temp");
+
+    let prog_id = id(700);
+    let lbl_countdown = id(701);
+    let lbl_done = id(702);
+
+    // Program:
+    // n10: Set sum = 0
+    // n11: Set temp = 999 (global temp must NEVER be overwritten by `Let temp`)
+    // n12: Call countdown(3)
+    // n13: Say after_call { arg_temp: temp }  -> sees global temp = 999
+    // n14: End
+    //
+    // countdown(n):
+    // n20: Let temp = n * 10
+    // n21: AddVar sum += n
+    // n22: Say depth_say { arg_n: n, arg_temp: temp }
+    // n23: JumpIf (n <= 1) -> lbl_done
+    // n24: Call countdown(n - 1)
+    // n25: Say unwind_say { arg_n: n, arg_temp: temp }
+    // n26 (lbl_done): Return
+    let program = ProgramBuilder::new(prog_id)
+        .label_with_params(lbl_countdown, id(20), vec![n_var])
+        .label(lbl_done, id(26))
+        .node(
+            id(10),
+            Instruction::Set {
+                name: sum,
+                expr: parse("0", &mut interner),
+            },
+        )
+        .node(
+            id(11),
+            Instruction::Set {
+                name: temp,
+                expr: parse("999", &mut interner),
+            },
+        )
+        .node(
+            id(12),
+            Instruction::Call {
+                target: lbl_countdown,
+                args: vec![parse("3", &mut interner)],
+                preserve_stage: false,
+            },
+        )
+        .node(
+            id(13),
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(900),
+                args: BTreeMap::from([(arg_temp, parse("temp", &mut interner))]),
+                voice: None,
+            },
+        )
+        .node(id(14), Instruction::End)
+        .node(
+            id(20),
+            Instruction::Let {
+                name: temp,
+                expr: parse("n * 10", &mut interner),
+            },
+        )
+        .node(
+            id(21),
+            Instruction::AddVar {
+                name: sum,
+                delta: parse("n", &mut interner),
+            },
+        )
+        .node(
+            id(22),
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(901),
+                args: BTreeMap::from([
+                    (arg_n, parse("n", &mut interner)),
+                    (arg_temp, parse("temp", &mut interner)),
+                ]),
+                voice: None,
+            },
+        )
+        .node(
+            id(23),
+            Instruction::JumpIf {
+                condition: parse("n <= 1", &mut interner),
+                target: lbl_done,
+            },
+        )
+        .node(
+            id(24),
+            Instruction::Call {
+                target: lbl_countdown,
+                args: vec![parse("n - 1", &mut interner)],
+                preserve_stage: false,
+            },
+        )
+        .node(
+            id(25),
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(902),
+                args: BTreeMap::from([
+                    (arg_n, parse("n", &mut interner)),
+                    (arg_temp, parse("temp", &mut interner)),
+                ]),
+                voice: None,
+            },
+        )
+        .node(id(26), Instruction::Return)
+        .build()
+        .unwrap();
+
+    let mut vm = StoryMachine::new(program);
+    let mut state = GameState::new(77);
+    let mut profile = PersistentProfile::new();
+    let mut rollback = Rollback::new();
+
+    // Depth 1: n=3, temp=30, sum=3 (global temp still 999)
+    let o1 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(o1.frame.node, Some(id(22)));
+    assert_eq!(o1.frame.text_args.get(&arg_n), Some(&Value::Int(3)));
+    assert_eq!(o1.frame.text_args.get(&arg_temp), Some(&Value::Int(30)));
+    assert_eq!(state.get_int(sum), Ok(3));
+    assert_eq!(state.get_int(temp), Ok(999));
+    assert_eq!(vm.call_depth(), 1);
+
+    // Depth 2: n=2, temp=20, sum=5
+    let o2 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(o2.frame.node, Some(id(22)));
+    assert_eq!(o2.frame.text_args.get(&arg_n), Some(&Value::Int(2)));
+    assert_eq!(o2.frame.text_args.get(&arg_temp), Some(&Value::Int(20)));
+    assert_eq!(state.get_int(sum), Ok(5));
+    assert_eq!(vm.call_depth(), 2);
+
+    // Hostile: checkpoint at depth 2, advance into depth 3 and unwind, then rollback to depth 2!
+    rollback.checkpoint(&state);
+    let snap_depth2 = vm.to_snapshot();
+    let hash_depth2 = state.state_hash();
+
+    // Depth 3: n=1, temp=10, sum=6
+    let o3 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(o3.frame.node, Some(id(22)));
+    assert_eq!(o3.frame.text_args.get(&arg_n), Some(&Value::Int(1)));
+    assert_eq!(o3.frame.text_args.get(&arg_temp), Some(&Value::Int(10)));
+    assert_eq!(state.get_int(sum), Ok(6));
+    assert_eq!(vm.call_depth(), 3);
+
+    // Unwind depth 3 -> lands on depth 2 unwind_say with n=2, temp=20 (no leak from depth 3!)
+    let o4 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(o4.frame.node, Some(id(25)));
+    assert_eq!(o4.frame.text_args.get(&arg_n), Some(&Value::Int(2)));
+    assert_eq!(o4.frame.text_args.get(&arg_temp), Some(&Value::Int(20)));
+    assert_eq!(vm.call_depth(), 2);
+
+    // Now roll back to depth 2 checkpoint: verify ZERO leak from depth 3!
+    assert!(rollback.undo(&mut state));
+    vm.restore_snapshot(&snap_depth2).unwrap();
+    assert_eq!(state.state_hash(), hash_depth2);
+    assert_eq!(state.get_int(sum), Ok(5));
+    assert_eq!(vm.call_depth(), 2);
+    assert_eq!(
+        vm.current_locals().and_then(|m| m.get(&n_var)),
+        Some(&Value::Int(2))
+    );
+    assert_eq!(
+        vm.current_locals().and_then(|m| m.get(&temp)),
+        Some(&Value::Int(20))
+    );
+
+    // Re-run from depth 2 all the way to completion and verify outer locals + global temp=999 intact.
+    let _ = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap(); // depth 3 say
+    let u2 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap(); // depth 2 unwind
+    assert_eq!(u2.frame.text_args.get(&arg_n), Some(&Value::Int(2)));
+    assert_eq!(u2.frame.text_args.get(&arg_temp), Some(&Value::Int(20)));
+    let u1 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap(); // depth 1 unwind
+    assert_eq!(u1.frame.text_args.get(&arg_n), Some(&Value::Int(3)));
+    assert_eq!(u1.frame.text_args.get(&arg_temp), Some(&Value::Int(30)));
+    let after = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap(); // node 13 after_call
+    assert_eq!(after.frame.node, Some(id(13)));
+    assert_eq!(after.frame.text_args.get(&arg_temp), Some(&Value::Int(999)));
+    assert_eq!(vm.call_depth(), 0);
+    assert!(vm.current_locals().is_none());
+    assert_eq!(state.get_int(sum), Ok(6));
+    assert_eq!(state.get_int(temp), Ok(999));
+}
+
+#[test]
+fn phase3_hostile_let_outside_call_frame_errors_atomically() {
+    let mut interner = Interner::new();
+    let x = interner.intern("x");
+    let prog = ProgramBuilder::new(id(710))
+        .node(
+            id(1),
+            Instruction::Let {
+                name: x,
+                expr: parse("42", &mut interner),
+            },
+        )
+        .node(id(2), Instruction::End)
+        .build()
+        .unwrap();
+
+    let mut vm = StoryMachine::new(prog);
+    let mut state = GameState::new(1);
+    let mut profile = PersistentProfile::new();
+    let before_hash = state.state_hash();
+
+    let err = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap_err();
+    assert_eq!(err, StoryError::NoActiveCallFrame { node: id(1) });
+    assert_eq!(state.state_hash(), before_hash);
+    assert!(!state.contains(x));
+}
+
+#[test]
+fn phase3_hostile_param_mismatch_and_label_def_validation_at_build_time() {
+    let mut interner = Interner::new();
+    let p1 = interner.intern("p1");
+    let p2 = interner.intern("p2");
+
+    // 1. Call with too few args -> ParamMismatch
+    let err_few = ProgramBuilder::new(id(720))
+        .label_with_params(id(100), id(20), vec![p1, p2])
+        .node(
+            id(10),
+            Instruction::Call {
+                target: id(100),
+                args: vec![parse("1", &mut interner)],
+                preserve_stage: false,
+            },
+        )
+        .node(id(11), Instruction::End)
+        .node(id(20), Instruction::Return)
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        err_few,
+        ProgramError::ParamMismatch {
+            node: Some(id(10)),
+            label: id(100),
+            expected: 2,
+            provided: 1,
+        }
+    );
+
+    // 2. Call with too many args -> ParamMismatch
+    let err_many = ProgramBuilder::new(id(720))
+        .label(id(100), id(20))
+        .node(
+            id(10),
+            Instruction::Call {
+                target: id(100),
+                args: vec![parse("1", &mut interner)],
+                preserve_stage: false,
+            },
+        )
+        .node(id(11), Instruction::End)
+        .node(id(20), Instruction::Return)
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        err_many,
+        ProgramError::ParamMismatch {
+            node: Some(id(10)),
+            label: id(100),
+            expected: 0,
+            provided: 1,
+        }
+    );
+
+    // 3. Jump to parameterized label -> ParamMismatch
+    let err_jump = ProgramBuilder::new(id(720))
+        .label_def(LabelDef::with_params(id(100), id(20), vec![p1]))
+        .node(id(10), Instruction::Jump { target: id(100) })
+        .node(id(20), Instruction::End)
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        err_jump,
+        ProgramError::ParamMismatch {
+            node: Some(id(10)),
+            label: id(100),
+            expected: 1,
+            provided: 0,
+        }
+    );
+
+    // 4. Entry label with params -> ParamMismatch (node: None)
+    let err_entry = ProgramBuilder::new(id(720))
+        .entry_label(id(100))
+        .label_with_params(id(100), id(10), vec![p1])
+        .node(id(10), Instruction::End)
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        err_entry,
+        ProgramError::ParamMismatch {
+            node: None,
+            label: id(100),
+            expected: 1,
+            provided: 0,
+        }
+    );
+
+    // 5. Duplicate param on LabelDef -> DuplicateParam
+    let err_dup = ProgramBuilder::new(id(720))
+        .label_with_params(id(100), id(10), vec![p1, p1])
+        .node(id(10), Instruction::End)
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        err_dup,
+        ProgramError::DuplicateParam {
+            label: id(100),
+            param: p1,
+        }
+    );
+
+    // 6. Invalid Id(0) in LabelDef params -> InvalidId
+    let err_zero = ProgramBuilder::new(id(720))
+        .label_with_params(id(100), id(10), vec![Id::INVALID])
+        .node(id(10), Instruction::End)
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        err_zero,
+        ProgramError::InvalidId {
+            field: "label.param",
+            node: None,
+        }
+    );
+}
+
+#[test]
+fn phase3_hostile_preserve_stage_snapshot_roundtrip_and_scene_cues() {
+    use std::collections::BTreeMap;
+    use vn_state::{GameStateSnapshot, StageActor};
+
+    let bg_cafe = id(300);
+    let bg_past = id(301);
+    let actor_hosny = id(400);
+    let pose_cafe = id(401);
+    let actor_young = id(402);
+    let pose_young = id(403);
+    let ch_bgm = id(500);
+    let track_cafe = id(501);
+    let track_past = id(502);
+
+    let program = ProgramBuilder::new(id(730))
+        .label(id(100), id(20))
+        .node(id(10), Instruction::Cue(Cue::Background { asset: bg_cafe }))
+        .node(
+            id(11),
+            Instruction::Cue(Cue::Show {
+                actor: actor_hosny,
+                asset: pose_cafe,
+                layer: 1,
+                x: 120,
+                y: 0,
+            }),
+        )
+        .node(
+            id(12),
+            Instruction::Cue(Cue::Audio {
+                channel: ch_bgm,
+                cue: track_cafe,
+            }),
+        )
+        .node(
+            id(13),
+            Instruction::Call {
+                target: id(100),
+                args: Vec::new(),
+                preserve_stage: true,
+            },
+        )
+        .node(
+            id(14),
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(801),
+                args: BTreeMap::new(),
+                voice: None,
+            },
+        )
+        .node(id(15), Instruction::End)
+        // Flashback subroutine: replaces background & clears actors via Cue::Scene
+        .node(id(20), Instruction::Cue(Cue::Scene { asset: bg_past }))
+        .node(
+            id(21),
+            Instruction::Cue(Cue::Show {
+                actor: actor_young,
+                asset: pose_young,
+                layer: 2,
+                x: -50,
+                y: 10,
+            }),
+        )
+        .node(
+            id(22),
+            Instruction::Cue(Cue::Audio {
+                channel: ch_bgm,
+                cue: track_past,
+            }),
+        )
+        .node(
+            id(23),
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(802),
+                args: BTreeMap::new(),
+                voice: Some(id(850)),
+            },
+        )
+        .node(id(24), Instruction::Return)
+        .build()
+        .unwrap();
+
+    let mut vm = StoryMachine::new(program.clone());
+    let mut state = GameState::new(10);
+    let mut profile = PersistentProfile::new();
+
+    // Step 1: runs main cues, PushStage on preserve_stage Call, Scene + Show + Audio, rests at node 23.
+    let s1 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(s1.frame.node, Some(id(23)));
+    assert_eq!(s1.frame.voice, Some(id(850)));
+    assert!(s1.cues.contains(&Cue::PushStage));
+    assert!(s1.cues.contains(&Cue::Scene { asset: bg_past }));
+    // Stage during flashback: bg_past, ONLY actor_young (actor_hosny cleared by Cue::Scene), track_past.
+    assert_eq!(state.stage().background(), Some(bg_past));
+    assert!(state.stage().actor(actor_hosny).is_none());
+    assert_eq!(
+        state.stage().actor(actor_young),
+        Some(&StageActor {
+            asset: pose_young,
+            layer: 2,
+            x: -50,
+            y: 10
+        })
+    );
+    assert_eq!(state.stage().audio_cue(ch_bgm), Some(track_past));
+
+    // Snapshot roundtrip while inside preserve_stage subroutine!
+    let story_snap = vm.to_snapshot();
+    let state_snap = GameStateSnapshot::from_state(&state);
+    assert_eq!(story_snap.call_stack.len(), 1);
+    assert!(story_snap.call_stack[0].saved_stage.is_some());
+
+    let mut restored_vm = StoryMachine::from_snapshot(program, &story_snap).unwrap();
+    let mut restored_state = GameState::from_snapshot(&state_snap).unwrap();
+    let reconstructed = restored_vm
+        .reconstruct_frame(&restored_state)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reconstructed.node, Some(id(23)));
+    assert_eq!(reconstructed.voice, Some(id(850)));
+
+    // Advance past Return: PopStage emitted and pre-call stage restored bit-identically!
+    let s2 = restored_vm
+        .advance(&mut restored_state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(s2.frame.node, Some(id(14)));
+    assert_eq!(s2.cues, vec![Cue::PopStage]);
+    assert_eq!(restored_state.stage().background(), Some(bg_cafe));
+    assert!(restored_state.stage().actor(actor_young).is_none());
+    assert_eq!(
+        restored_state.stage().actor(actor_hosny),
+        Some(&StageActor {
+            asset: pose_cafe,
+            layer: 1,
+            x: 120,
+            y: 0
+        })
+    );
+    assert_eq!(restored_state.stage().audio_cue(ch_bgm), Some(track_cafe));
+}
+
+#[test]
+fn phase3_multi_arg_host_add_var_checked_switch_first_match_and_start_minigame() {
+    use std::collections::BTreeMap;
+
+    let mut interner = Interner::new();
+    let coins = interner.intern("coins");
+    let route = interner.intern("route");
+    let k_item = interner.intern("item");
+    let k_qty = interner.intern("qty");
+    let k_diff = interner.intern("difficulty");
+    let k_name = interner.intern("name");
+
+    let program = ProgramBuilder::new(id(740))
+        .label(id(100), id(20))
+        .label(id(101), id(30))
+        .label(id(102), id(40))
+        .node(
+            id(10),
+            Instruction::Set {
+                name: coins,
+                expr: parse("10", &mut interner),
+            },
+        )
+        .node(
+            id(11),
+            Instruction::AddVar {
+                name: coins,
+                delta: parse("5", &mut interner),
+            },
+        )
+        .node(
+            id(12),
+            Instruction::Set {
+                name: route,
+                expr: parse("2", &mut interner),
+            },
+        )
+        .node(
+            id(13),
+            Instruction::Host {
+                effect: id(600),
+                args: BTreeMap::from([
+                    (k_item, parse("\"coffee\"", &mut interner)),
+                    (k_qty, parse("coins - 10", &mut interner)),
+                ]),
+            },
+        )
+        // Switch: first match wins (arm 1 matches route==2; arm 2 has 1/0 which must NOT execute!)
+        .node(
+            id(14),
+            Instruction::Switch {
+                expr: parse("route", &mut interner),
+                cases: vec![
+                    SwitchCase {
+                        value: parse("1", &mut interner),
+                        target: id(100),
+                    },
+                    SwitchCase {
+                        value: parse("2.0", &mut interner),
+                        target: id(101),
+                    },
+                    SwitchCase {
+                        value: parse("1 / 0", &mut interner),
+                        target: id(102),
+                    },
+                ],
+                default: Some(id(102)),
+            },
+        )
+        .node(id(20), Instruction::End)
+        // Node 30: StartMinigame blocking frame with evaluated params
+        .node(
+            id(30),
+            Instruction::StartMinigame {
+                minigame: id(650),
+                params: BTreeMap::from([
+                    (k_diff, parse("coins", &mut interner)),
+                    (k_name, parse("\"brew\"", &mut interner)),
+                ]),
+            },
+        )
+        .node(
+            id(31),
+            Instruction::Say {
+                speaker: Some(id(700)),
+                face: None,
+                text: id(800),
+                args: BTreeMap::from([(k_qty, parse("coins", &mut interner))]),
+                voice: Some(id(801)),
+            },
+        )
+        .node(id(32), Instruction::End)
+        .node(id(40), Instruction::End)
+        .build()
+        .unwrap();
+
+    let mut vm = StoryMachine::new(program);
+    let mut state = GameState::new(9);
+    let mut profile = PersistentProfile::new();
+
+    let out1 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(state.get_int(coins), Ok(15));
+    assert_eq!(out1.host_commands.len(), 1);
+    assert_eq!(out1.host_commands[0].effect, id(600));
+    assert_eq!(
+        out1.host_commands[0].args.get(&k_item),
+        Some(&Value::Str("coffee".to_string()))
+    );
+    assert_eq!(out1.host_commands[0].args.get(&k_qty), Some(&Value::Int(5)));
+
+    // Rested on StartMinigame -> FrameKind::MinigameRequest (not marked seen)
+    assert_eq!(out1.frame.kind, FrameKind::MinigameRequest);
+    assert_eq!(out1.frame.node, Some(id(30)));
+    assert_eq!(out1.frame.minigame, Some(id(650)));
+    assert_eq!(
+        out1.frame.minigame_params.get(&k_diff),
+        Some(&Value::Int(15))
+    );
+    assert_eq!(
+        out1.frame.minigame_params.get(&k_name),
+        Some(&Value::Str("brew".to_string()))
+    );
+    assert!(!profile.has_seen(id(740), id(30)));
+
+    // Wrong input Choose(0) on MinigameRequest is rejected.
+    assert!(matches!(
+        vm.advance(&mut state, &mut profile, Input::Choose(0)),
+        Err(StoryError::InvalidInput {
+            node: Some(n),
+            expected: "Continue",
+            received: "Choose",
+        }) if n == id(30)
+    ));
+
+    // reconstruct_frame while resting on MinigameRequest reproduces params.
+    let rec = vm.reconstruct_frame(&state).unwrap().unwrap();
+    assert_eq!(rec, out1.frame);
+
+    // Continue advances past MinigameRequest to Say with args+voice.
+    let out2 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(out2.frame.kind, FrameKind::Say);
+    assert_eq!(out2.frame.text_args.get(&k_qty), Some(&Value::Int(15)));
+    assert_eq!(out2.frame.voice, Some(id(801)));
+
+    // Checked AddVar overflow error test (leaves state unchanged).
+    let overflow_prog = ProgramBuilder::new(id(741))
+        .node(
+            id(1),
+            Instruction::AddVar {
+                name: coins,
+                delta: parse("1", &mut interner),
+            },
+        )
+        .node(id(2), Instruction::End)
+        .build()
+        .unwrap();
+    let mut ov_vm = StoryMachine::new(overflow_prog);
+    let mut ov_state = GameState::new(1);
+    ov_state.set(coins, Value::Int(i64::MAX)).unwrap();
+    let err = ov_vm
+        .advance(&mut ov_state, &mut profile, Input::Continue)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        StoryError::Eval {
+            node: id(1),
+            source: CoreError::IntegerOverflow,
+        }
+    );
+    assert_eq!(ov_state.get_int(coins), Ok(i64::MAX));
+}
+
+#[test]
+fn phase3_hostile_read_write_var_separation() {
+    use std::collections::BTreeMap;
+
+    let mut interner = Interner::new();
+    let w_only = interner.intern("w_only");
+    let r_cond = interner.intern("r_cond");
+    let r_say = interner.intern("r_say");
+    let r_host = interner.intern("r_host");
+    let r_mg = interner.intern("r_mg");
+    let r_delta = interner.intern("r_delta");
+    let rw_add = interner.intern("rw_add");
+    let local_let = interner.intern("local_let");
+    let r_let = interner.intern("r_let");
+
+    let prog = ProgramBuilder::new(id(750))
+        .label(id(100), id(20))
+        .node(
+            id(10),
+            Instruction::Set {
+                name: w_only,
+                expr: parse("100", &mut interner),
+            },
+        )
+        .node(
+            id(11),
+            Instruction::AddVar {
+                name: rw_add,
+                delta: parse("r_delta", &mut interner),
+            },
+        )
+        .node(
+            id(12),
+            Instruction::Let {
+                name: local_let,
+                expr: parse("r_let + 1", &mut interner),
+            },
+        )
+        .node(
+            id(13),
+            Instruction::JumpIf {
+                condition: parse("r_cond > 0", &mut interner),
+                target: id(100),
+            },
+        )
+        .node(
+            id(14),
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(800),
+                args: BTreeMap::from([(id(900), parse("r_say", &mut interner))]),
+                voice: None,
+            },
+        )
+        .node(
+            id(15),
+            Instruction::Host {
+                effect: id(600),
+                args: BTreeMap::from([(id(901), parse("r_host", &mut interner))]),
+            },
+        )
+        .node(
+            id(16),
+            Instruction::StartMinigame {
+                minigame: id(650),
+                params: BTreeMap::from([(id(902), parse("r_mg", &mut interner))]),
+            },
+        )
+        .node(id(20), Instruction::End)
+        .build()
+        .unwrap();
+
+    // Written vars: ONLY global writes (w_only, rw_add). NOT local_let, NOT any read-only vars!
+    let mut expected_written = vec![w_only, rw_add];
+    expected_written.sort();
+    assert_eq!(prog.written_vars(), expected_written);
+    assert!(!prog.written_vars().contains(&local_let));
+    assert!(!prog.written_vars().contains(&r_cond));
+    assert!(!prog.written_vars().contains(&r_delta));
+
+    // Read vars: all read vars + rw_add (AddVar reads before writing). NOT w_only, NOT local_let!
+    let mut expected_read = vec![r_cond, r_say, r_host, r_mg, r_delta, rw_add, r_let];
+    expected_read.sort();
+    assert_eq!(prog.read_vars(), expected_read);
+    assert!(!prog.read_vars().contains(&w_only));
+    assert!(!prog.read_vars().contains(&local_let));
+
+    // referenced_vars() is the exact sorted union of written_vars() and read_vars().
+    let mut expected_ref = vec![w_only, r_cond, r_say, r_host, r_mg, r_delta, rw_add, r_let];
+    expected_ref.sort();
+    assert_eq!(prog.referenced_vars(), expected_ref);
+}
+
+#[test]
+fn phase3_hostile_patched_validate_compatible_accepts_patch_and_rejects_deleted_return() {
+    use std::collections::BTreeMap;
+
+    let mut interner = Interner::new();
+    let p = interner.intern("p");
+
+    let prog_id = id(760);
+    let lbl_sub = id(100);
+    let n_call = id(10);
+    let n_after = id(11);
+    let n_end = id(12);
+    let n_sub_say = id(20);
+    let n_sub_ret = id(21);
+
+    let v1 = ProgramBuilder::new(prog_id)
+        .label_with_params(lbl_sub, n_sub_say, vec![p])
+        .node(
+            n_call,
+            Instruction::Call {
+                target: lbl_sub,
+                args: vec![parse("7", &mut interner)],
+                preserve_stage: false,
+            },
+        )
+        .node(
+            n_after,
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(800),
+                args: BTreeMap::new(),
+                voice: None,
+            },
+        )
+        .node(n_end, Instruction::End)
+        .node(
+            n_sub_say,
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(801),
+                args: BTreeMap::from([(id(900), parse("p", &mut interner))]),
+                voice: None,
+            },
+        )
+        .node(n_sub_ret, Instruction::Return)
+        .build()
+        .unwrap();
+
+    let mut vm = StoryMachine::new(v1.clone());
+    let mut state = GameState::new(3);
+    let mut profile = PersistentProfile::new();
+
+    // Advance into subroutine: resting on n_sub_say, call_stack = [CallFrame { return_node: Some(n_after), locals: [(p, 7)] }]
+    let o1 = vm
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(o1.frame.node, Some(n_sub_say));
+    let snap = vm.to_snapshot();
+
+    // Patched program v2: inserts a new Say node n_extra after n_after (changes content_hash, keeps n_after + n_sub_say).
+    let n_extra = id(15);
+    let v2_patched = ProgramBuilder::new(prog_id)
+        .label_with_params(lbl_sub, n_sub_say, vec![p])
+        .node(
+            n_call,
+            Instruction::Call {
+                target: lbl_sub,
+                args: vec![parse("7", &mut interner)],
+                preserve_stage: false,
+            },
+        )
+        .node(
+            n_after,
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(800),
+                args: BTreeMap::new(),
+                voice: None,
+            },
+        )
+        .node(
+            n_extra,
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(802),
+                args: BTreeMap::new(),
+                voice: None,
+            },
+        )
+        .node(n_end, Instruction::End)
+        .node(
+            n_sub_say,
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(801),
+                args: BTreeMap::from([(id(900), parse("p", &mut interner))]),
+                voice: None,
+            },
+        )
+        .node(n_sub_ret, Instruction::Return)
+        .build()
+        .unwrap();
+    assert_ne!(v1.content_hash(), v2_patched.content_hash());
+
+    // Strict validate rejects hash mismatch.
+    assert!(matches!(
+        snap.validate(&v2_patched, 256),
+        Err(StoryError::ProgramHashMismatch { .. })
+    ));
+    assert!(matches!(
+        StoryMachine::from_snapshot(v2_patched.clone(), &snap),
+        Err(StoryError::ProgramHashMismatch { .. })
+    ));
+
+    // Patch-tolerant validate_compatible ACCEPTS and resumes cleanly through Return -> n_after -> n_extra!
+    let frames = snap.validate_compatible(&v2_patched, 256).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].return_node, Some(n_after.raw()));
+    let mut vm_v2 = StoryMachine::from_snapshot_compatible(v2_patched, &snap).unwrap();
+    let rec = vm_v2.reconstruct_frame(&state).unwrap().unwrap();
+    assert_eq!(rec.text_args.get(&id(900)), Some(&Value::Int(7)));
+    let o2 = vm_v2
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(o2.frame.node, Some(n_after));
+    let o3 = vm_v2
+        .advance(&mut state, &mut profile, Input::Continue)
+        .unwrap();
+    assert_eq!(o3.frame.node, Some(n_extra));
+
+    // Patched program v3: DELETES the return node `n_after` -> validate_compatible MUST REJECT!
+    let v3_deleted_return = ProgramBuilder::new(prog_id)
+        .label_with_params(lbl_sub, n_sub_say, vec![p])
+        .node(
+            n_call,
+            Instruction::Call {
+                target: lbl_sub,
+                args: vec![parse("7", &mut interner)],
+                preserve_stage: false,
+            },
+        )
+        .node(n_end, Instruction::End)
+        .node(
+            n_sub_say,
+            Instruction::Say {
+                speaker: None,
+                face: None,
+                text: id(801),
+                args: BTreeMap::from([(id(900), parse("p", &mut interner))]),
+                voice: None,
+            },
+        )
+        .node(n_sub_ret, Instruction::Return)
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        snap.validate_compatible(&v3_deleted_return, 256),
+        Err(StoryError::UnknownNode { node: n_after })
+    );
+    assert_eq!(
+        StoryMachine::from_snapshot_compatible(v3_deleted_return, &snap).unwrap_err(),
+        StoryError::UnknownNode { node: n_after }
+    );
+
+    // Hostile snapshot: duplicate local variable ID in CallFrame.locals rejected.
+    let mut dup_snap = snap.clone();
+    dup_snap.call_stack[0]
+        .locals
+        .push((p.raw(), Value::Int(99)));
+    assert_eq!(
+        dup_snap.validate_compatible(&v1, 256),
+        Err(StoryError::DuplicateSnapshotLocal {
+            frame_index: 0,
+            var: p,
+        })
+    );
 }

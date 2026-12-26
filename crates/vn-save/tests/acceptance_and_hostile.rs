@@ -14,7 +14,7 @@ use vn_save::{
 };
 use vn_state::{GameState, PersistentProfile};
 use vn_story::{
-    Cue, Effect, Input, Instruction, MenuOption, Program, ProgramBuilder, StoryMachine,
+    CallFrame, Cue, Effect, Input, Instruction, MenuOption, Program, ProgramBuilder, StoryMachine,
     StorySnapshot,
 };
 
@@ -120,6 +120,8 @@ fn build_demo_program(interner: &mut Interner) -> (Program, Id, Id, Id) {
                 speaker: Some(spk_guide),
                 face: None,
                 text: txt_welcome,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
@@ -147,6 +149,8 @@ fn build_demo_program(interner: &mut Interner) -> (Program, Id, Id, Id) {
             n_call_buy,
             Instruction::Call {
                 target: lbl_sub_buy,
+                args: Vec::new(),
+                preserve_stage: false,
             },
         )
         .node(
@@ -155,6 +159,8 @@ fn build_demo_program(interner: &mut Interner) -> (Program, Id, Id, Id) {
                 speaker: Some(spk_guide),
                 face: None,
                 text: txt_after,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(n_end, Instruction::End)
@@ -164,6 +170,8 @@ fn build_demo_program(interner: &mut Interner) -> (Program, Id, Id, Id) {
                 speaker: Some(spk_guide),
                 face: None,
                 text: txt_sub,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(n_sub_ret, Instruction::Return)
@@ -287,6 +295,7 @@ fn roundtrip_run_and_profile_across_different_and_matching_interners() {
     expected_remapped
         .set_position(state.scene(), state.anchor())
         .unwrap();
+    *expected_remapped.stage_mut() = state.stage().clone();
     expected_remapped.set(coins_b, Value::Int(7)).unwrap();
     expected_remapped
         .set(has_ticket_b, Value::Bool(true))
@@ -355,7 +364,7 @@ fn serialization_is_byte_deterministic_and_insertion_order_independent() {
     let story = StorySnapshot {
         program: 10,
         program_hash: 0xdead_beef_cafe_babe,
-        call_stack: vec![101, 102],
+        call_stack: vec![CallFrame::return_only(101), CallFrame::return_only(102)],
         ended: false,
     };
 
@@ -1062,7 +1071,7 @@ fn store_save_load_generations_fallback_corruption_and_temp_cleanup() {
     let story = StorySnapshot {
         program: 100,
         program_hash: 555,
-        call_stack: vec![1001],
+        call_stack: vec![CallFrame::return_only(1001)],
         ended: false,
     };
 

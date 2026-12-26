@@ -26,6 +26,13 @@ pub enum ProgramError {
         /// The duplicated label identifier.
         label: Id,
     },
+    /// A [`crate::LabelDef`] lists the same formal parameter [`Id`] more than once.
+    DuplicateParam {
+        /// The label containing the duplicate parameter.
+        label: Id,
+        /// The duplicated parameter variable identifier.
+        param: Id,
+    },
     /// A label definition points to a node [`Id`] that does not exist in the program.
     UnresolvedLabelTarget {
         /// The label being defined.
@@ -33,16 +40,33 @@ pub enum ProgramError {
         /// The missing target node identifier.
         node: Id,
     },
-    /// A jump, call, menu option, or entry point references an undefined label [`Id`].
+    /// A jump, call, switch, menu option, or entry point references an undefined label [`Id`].
     UnresolvedLabel {
         /// The missing label identifier.
         label: Id,
         /// Optional node containing the unresolved reference (`None` for entry label).
         node: Option<Id>,
     },
+    /// A `Call`, `Jump`, `JumpIf`, `Switch`, `MenuOption`, or entry label did not match
+    /// the target [`crate::LabelDef`]'s parameter count.
+    ParamMismatch {
+        /// Node containing the call or jump (`None` for an entry label with parameters).
+        node: Option<Id>,
+        /// Target label identifier.
+        label: Id,
+        /// Number of formal parameters declared on `label`.
+        expected: usize,
+        /// Number of arguments supplied at the call/jump site.
+        provided: usize,
+    },
     /// A [`crate::Instruction::Menu`] node has zero authored options.
     EmptyMenu {
         /// The menu node identifier.
+        node: Id,
+    },
+    /// A [`crate::Instruction::Switch`] node has zero authored cases.
+    EmptySwitch {
+        /// The switch node identifier.
         node: Id,
     },
 }
@@ -57,6 +81,9 @@ impl fmt::Display for ProgramError {
             },
             Self::DuplicateNodeId { node } => write!(f, "duplicate node id {node}"),
             Self::DuplicateLabel { label } => write!(f, "duplicate label id {label}"),
+            Self::DuplicateParam { label, param } => {
+                write!(f, "duplicate parameter {param} on label {label}")
+            }
             Self::UnresolvedLabelTarget { label, node } => {
                 write!(f, "label {label} targets missing node {node}")
             }
@@ -64,7 +91,23 @@ impl fmt::Display for ProgramError {
                 Some(n) => write!(f, "unresolved label {label} referenced at node {n}"),
                 None => write!(f, "unresolved entry label {label}"),
             },
+            Self::ParamMismatch {
+                node,
+                label,
+                expected,
+                provided,
+            } => match node {
+                Some(n) => write!(
+                    f,
+                    "parameter count mismatch for label {label} at node {n}: expected {expected}, provided {provided}"
+                ),
+                None => write!(
+                    f,
+                    "parameter count mismatch for entry label {label}: expected {expected}, provided {provided}"
+                ),
+            },
             Self::EmptyMenu { node } => write!(f, "menu at node {node} has zero options"),
+            Self::EmptySwitch { node } => write!(f, "switch at node {node} has zero cases"),
         }
     }
 }
@@ -104,12 +147,24 @@ pub enum StoryError {
         /// Which snapshot field contained `0`.
         field: &'static str,
     },
+    /// Snapshot call frame contained a duplicate local variable identifier.
+    DuplicateSnapshotLocal {
+        /// 0-based index of the call frame in `StorySnapshot::call_stack`.
+        frame_index: usize,
+        /// Duplicated local variable identifier.
+        var: Id,
+    },
     /// Call-stack depth exceeded the configured cap during execution or snapshot import.
     CallStackOverflow {
         /// Node executing `Call`, or `None` during snapshot validation.
         node: Option<Id>,
         /// Configured maximum call-stack depth.
         max_depth: usize,
+    },
+    /// `Instruction::Let` executed when no subroutine call frame was active.
+    NoActiveCallFrame {
+        /// Node executing `Let`.
+        node: Id,
     },
     /// A single `advance` step exceeded the configured instruction limit.
     StepLimitExceeded {
@@ -183,6 +238,10 @@ impl fmt::Display for StoryError {
             Self::InvalidSnapshotId { field } => {
                 write!(f, "snapshot field '{field}' contains invalid Id(0)")
             }
+            Self::DuplicateSnapshotLocal { frame_index, var } => write!(
+                f,
+                "snapshot call frame {frame_index} contains duplicate local variable {var}"
+            ),
             Self::CallStackOverflow { node, max_depth } => match node {
                 Some(n) => write!(
                     f,
@@ -190,6 +249,10 @@ impl fmt::Display for StoryError {
                 ),
                 None => write!(f, "call stack depth limit ({max_depth}) exceeded"),
             },
+            Self::NoActiveCallFrame { node } => write!(
+                f,
+                "local binding `Let` at node {node} requires an active subroutine call frame"
+            ),
             Self::StepLimitExceeded { limit, node } => {
                 write!(f, "step limit ({limit}) exceeded at node {node}")
             }
@@ -266,6 +329,10 @@ mod tests {
             },
             ProgramError::DuplicateNodeId { node: id(2) },
             ProgramError::DuplicateLabel { label: id(3) },
+            ProgramError::DuplicateParam {
+                label: id(3),
+                param: id(9),
+            },
             ProgramError::UnresolvedLabelTarget {
                 label: id(3),
                 node: id(4),
@@ -278,7 +345,20 @@ mod tests {
                 label: id(5),
                 node: None,
             },
+            ProgramError::ParamMismatch {
+                node: Some(id(1)),
+                label: id(3),
+                expected: 2,
+                provided: 1,
+            },
+            ProgramError::ParamMismatch {
+                node: None,
+                label: id(3),
+                expected: 1,
+                provided: 0,
+            },
             ProgramError::EmptyMenu { node: id(6) },
+            ProgramError::EmptySwitch { node: id(7) },
         ];
         for err in prog_errors {
             assert!(!err.to_string().is_empty());
@@ -302,6 +382,10 @@ mod tests {
             },
             StoryError::UnknownNode { node: id(9) },
             StoryError::InvalidSnapshotId { field: "program" },
+            StoryError::DuplicateSnapshotLocal {
+                frame_index: 0,
+                var: id(5),
+            },
             StoryError::CallStackOverflow {
                 node: Some(id(4)),
                 max_depth: 256,
@@ -310,6 +394,7 @@ mod tests {
                 node: None,
                 max_depth: 256,
             },
+            StoryError::NoActiveCallFrame { node: id(14) },
             StoryError::StepLimitExceeded {
                 limit: 100,
                 node: id(7),
@@ -348,8 +433,8 @@ mod tests {
         for err in &story_errors {
             assert!(!err.to_string().is_empty());
         }
-        assert!(story_errors[16].source().is_some());
-        assert!(story_errors[17].source().is_some());
+        assert!(story_errors[18].source().is_some());
+        assert!(story_errors[19].source().is_some());
         assert!(story_errors[0].source().is_none());
     }
 }

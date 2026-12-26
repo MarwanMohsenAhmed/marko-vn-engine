@@ -1238,6 +1238,8 @@ fn build_story_program(
                 speaker: speaker.as_ref().map(|(s, _)| id_of(interner, s)),
                 face: face.as_deref().map(|s| id_of(interner, s)),
                 text: id_of(interner, text),
+                args: BTreeMap::new(),
+                voice: None,
             },
             RawInstruction::Menu { text, options } => {
                 if options.is_empty() {
@@ -1310,9 +1312,13 @@ fn build_story_program(
                                     },
                                     None => None,
                                 };
+                                let mut args = BTreeMap::new();
+                                if let Some(expr) = arg_expr {
+                                    args.insert(id_of(interner, "arg"), expr);
+                                }
                                 effects.push(Effect::Host {
                                     effect: id_of(interner, effect),
-                                    arg: arg_expr,
+                                    args,
                                 });
                             }
                         }
@@ -1403,9 +1409,13 @@ fn build_story_program(
                     },
                     None => None,
                 };
+                let mut args = BTreeMap::new();
+                if let Some(expr) = arg_expr {
+                    args.insert(id_of(interner, "arg"), expr);
+                }
                 Instruction::Host {
                     effect: id_of(interner, effect),
-                    arg: arg_expr,
+                    args,
                 }
             }
             RawInstruction::Cue(cue) => Instruction::Cue(match cue {
@@ -1497,6 +1507,8 @@ fn build_story_program(
                 }
                 Instruction::Call {
                     target: id_of(interner, target),
+                    args: Vec::new(),
+                    preserve_stage: false,
                 }
             }
             RawInstruction::Return => Instruction::Return,

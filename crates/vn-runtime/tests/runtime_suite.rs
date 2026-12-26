@@ -207,6 +207,8 @@ fn build_rich_fixture() -> (ContentBundle, WorldIds) {
                 speaker: Some(ids.npc),
                 face: Some(ids.pose_idle),
                 text: txt_intro,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
@@ -229,7 +231,10 @@ fn build_rich_fixture() -> (ContentBundle, WorldIds) {
             ids.n_branch_a,
             Instruction::Host {
                 effect: ids.eff_give_potion,
-                arg: Some(expr_one),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    expr_one,
+                )]),
             },
         )
         .node(
@@ -238,12 +243,16 @@ fn build_rich_fixture() -> (ContentBundle, WorldIds) {
                 speaker: Some(ids.npc),
                 face: Some(ids.pose_happy),
                 text: txt_after_give,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
             ids.n_call,
             Instruction::Call {
                 target: ids.lbl_sub,
+                args: Vec::new(),
+                preserve_stage: false,
             },
         )
         .node(
@@ -252,6 +261,8 @@ fn build_rich_fixture() -> (ContentBundle, WorldIds) {
                 speaker: None,
                 face: None,
                 text: txt_after_call,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(ids.n_end, Instruction::End)
@@ -262,6 +273,8 @@ fn build_rich_fixture() -> (ContentBundle, WorldIds) {
                 speaker: Some(ids.hero),
                 face: Some(ids.pose_idle),
                 text: txt_sub_line,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(ids.n_sub_ret, Instruction::Return)
@@ -600,6 +613,8 @@ fn startup_validation_collects_all_cross_catalog_defects() {
                 speaker: None,
                 face: None,
                 text: txt,
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -996,6 +1011,8 @@ fn step_atomicity_restores_state_story_profile_and_rollback_on_failure() {
                 speaker: None,
                 face: None,
                 text: i.intern("t1"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
@@ -1009,7 +1026,7 @@ fn step_atomicity_restores_state_story_profile_and_rollback_on_failure() {
             i.intern("n_host"),
             Instruction::Host {
                 effect: eff_boom,
-                arg: None,
+                args: std::collections::BTreeMap::new(),
             },
         )
         .node(
@@ -1018,6 +1035,8 @@ fn step_atomicity_restores_state_story_profile_and_rollback_on_failure() {
                 speaker: None,
                 face: None,
                 text: i.intern("t3"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -1110,6 +1129,8 @@ fn trigger_condition_error_rolls_back_step_atomically() {
                 speaker: None,
                 face: None,
                 text: i.intern("t1"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -1303,7 +1324,7 @@ fn presence_policies_handle_null_placement_and_overrides() {
                     i.intern("n1"),
                     Instruction::Host {
                         effect: eff_pin2,
-                        arg: None,
+                        args: std::collections::BTreeMap::new(),
                     },
                 )
                 .node(
@@ -1312,6 +1333,8 @@ fn presence_policies_handle_null_placement_and_overrides() {
                         speaker: None,
                         face: None,
                         text: i.intern("t"),
+                        args: std::collections::BTreeMap::new(),
+                        voice: None,
                     },
                 )
                 .build()
@@ -1493,6 +1516,8 @@ fn achievement_defer_retry_and_no_double_unlock_and_new_game_preservation() {
                 speaker: None,
                 face: None,
                 text: i.intern("t"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -1668,21 +1693,21 @@ fn command_cap_and_no_trigger_cascade() {
             i.intern("h1"),
             Instruction::Host {
                 effect: eff,
-                arg: None,
+                args: std::collections::BTreeMap::new(),
             },
         )
         .node(
             i.intern("h2"),
             Instruction::Host {
                 effect: eff,
-                arg: None,
+                args: std::collections::BTreeMap::new(),
             },
         )
         .node(
             i.intern("h3"),
             Instruction::Host {
                 effect: eff,
-                arg: None,
+                args: std::collections::BTreeMap::new(),
             },
         )
         .node(
@@ -1691,6 +1716,8 @@ fn command_cap_and_no_trigger_cascade() {
                 speaker: None,
                 face: None,
                 text: i.intern("txt"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -1744,6 +1771,8 @@ fn command_cap_and_no_trigger_cascade() {
                 speaker: None,
                 face: None,
                 text: i.intern("t"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
@@ -1752,6 +1781,8 @@ fn command_cap_and_no_trigger_cascade() {
                 speaker: None,
                 face: None,
                 text: i.intern("t"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -1870,7 +1901,7 @@ fn hostile_commands_never_panic_and_errors_chain_source() {
             i.intern("n1"),
             Instruction::Host {
                 effect: lied_eff,
-                arg: None,
+                args: std::collections::BTreeMap::new(),
             },
         )
         .node(
@@ -1879,6 +1910,8 @@ fn hostile_commands_never_panic_and_errors_chain_source() {
                 speaker: None,
                 face: None,
                 text: i.intern("t"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -1954,105 +1987,141 @@ fn builtin_host_handlers_and_arg_schema_mismatch() {
             i.intern("n1"),
             Instruction::Host {
                 effect: e_add_cur,
-                arg: Some(ex_50),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_50,
+                )]),
             },
         )
         .node(
             i.intern("n2"),
             Instruction::Host {
                 effect: e_rem_cur,
-                arg: Some(ex_10.clone()),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_10.clone(),
+                )]),
             },
         )
         .node(
             i.intern("n3"),
             Instruction::Host {
                 effect: e_give_it,
-                arg: Some(ex_2),
+                args: std::collections::BTreeMap::from([(vn_core::Id::from_raw(1).unwrap(), ex_2)]),
             },
         )
         .node(
             i.intern("n4"),
             Instruction::Host {
                 effect: e_rem_it,
-                arg: Some(ex_1),
+                args: std::collections::BTreeMap::from([(vn_core::Id::from_raw(1).unwrap(), ex_1)]),
             },
         )
         .node(
             i.intern("n5"),
             Instruction::Host {
                 effect: e_set_stat,
-                arg: Some(ex_80),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_80,
+                )]),
             },
         )
         .node(
             i.intern("n6"),
             Instruction::Host {
                 effect: e_add_stat,
-                arg: Some(ex_10.clone()),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_10.clone(),
+                )]),
             },
         )
         .node(
             i.intern("n7"),
             Instruction::Host {
                 effect: e_outfit,
-                arg: Some(ex_outfit_b),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_outfit_b,
+                )]),
             },
         )
         .node(
             i.intern("n8"),
             Instruction::Host {
                 effect: e_pose,
-                arg: Some(ex_pose_b),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_pose_b,
+                )]),
             },
         )
         .node(
             i.intern("n9"),
             Instruction::Host {
                 effect: e_actor_loc,
-                arg: Some(ex_loc_b.clone()),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_loc_b.clone(),
+                )]),
             },
         )
         .node(
             i.intern("n10"),
             Instruction::Host {
                 effect: e_quest,
-                arg: Some(ex_st1),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_st1,
+                )]),
             },
         )
         .node(
             i.intern("n11"),
             Instruction::Host {
                 effect: e_travel,
-                arg: Some(ex_loc_b),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_loc_b,
+                )]),
             },
         )
         .node(
             i.intern("n12"),
             Instruction::Host {
                 effect: e_restock,
-                arg: Some(ex_shop),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_shop,
+                )]),
             },
         )
         .node(
             i.intern("n13"),
             Instruction::Host {
                 effect: e_loot,
-                arg: Some(ex_loot),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_loot,
+                )]),
             },
         )
         .node(
             i.intern("n14"),
             Instruction::Host {
                 effect: e_grant,
-                arg: None,
+                args: std::collections::BTreeMap::new(),
             },
         )
         .node(
             i.intern("n15"),
             Instruction::Host {
                 effect: e_clock,
-                arg: Some(ex_10),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_10,
+                )]),
             },
         )
         .node(
@@ -2061,6 +2130,8 @@ fn builtin_host_handlers_and_arg_schema_mismatch() {
                 speaker: None,
                 face: None,
                 text: i.intern("txt.done"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -2269,7 +2340,10 @@ fn builtin_host_handlers_and_arg_schema_mismatch() {
             i2.intern("n1"),
             Instruction::Host {
                 effect: eff_int,
-                arg: Some(ex_bool),
+                args: std::collections::BTreeMap::from([(
+                    vn_core::Id::from_raw(1).unwrap(),
+                    ex_bool,
+                )]),
             },
         )
         .node(
@@ -2278,6 +2352,8 @@ fn builtin_host_handlers_and_arg_schema_mismatch() {
                 speaker: None,
                 face: None,
                 text: i2.intern("t"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -2439,6 +2515,8 @@ fn p0_6_story_only_management_step_after_undo_clears_redo_and_preserves_change()
                     speaker: None,
                     face: None,
                     text: i.intern("t1"),
+                    args: std::collections::BTreeMap::new(),
+                    voice: None,
                 },
             )
             .node(
@@ -2447,6 +2525,8 @@ fn p0_6_story_only_management_step_after_undo_clears_redo_and_preserves_change()
                     speaker: None,
                     face: None,
                     text: i.intern("t2"),
+                    args: std::collections::BTreeMap::new(),
+                    voice: None,
                 },
             )
             .node(i.intern("n3"), Instruction::End)
@@ -2578,7 +2658,7 @@ fn p0_8_panicking_host_handler_returns_typed_error_and_restores_state() {
             n_boom,
             Instruction::Host {
                 effect: eff_boom,
-                arg: None,
+                args: std::collections::BTreeMap::new(),
             },
         )
         .node(
@@ -2587,6 +2667,8 @@ fn p0_8_panicking_host_handler_returns_typed_error_and_restores_state() {
                 speaker: None,
                 face: None,
                 text: i.intern("txt.safe"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(i.intern("n_end"), Instruction::End)

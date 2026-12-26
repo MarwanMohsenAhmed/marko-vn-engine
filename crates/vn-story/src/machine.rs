@@ -1,12 +1,14 @@
 //! Pure blocking-instruction [`StoryMachine`] operating over [`vn_state::GameState`]
 //! and [`vn_state::PersistentProfile`].
 
-use vn_core::{Id, Value};
-use vn_state::{GameState, PersistentProfile};
+use std::collections::BTreeMap;
+
+use vn_core::{Error as CoreError, Expr, Id, Value, VarLookup};
+use vn_state::{GameState, PersistentProfile, StageActor};
 
 use crate::error::StoryError;
 use crate::program::{CompiledInstruction, CompiledMenuOption, Cue, Effect, Program};
-use crate::snapshot::StorySnapshot;
+use crate::snapshot::{ActiveCallFrame, CallFrame, StorySnapshot};
 
 /// Default maximum number of instructions executed in a single [`StoryMachine::advance`] call.
 pub const DEFAULT_STEP_LIMIT: usize = 10_000;
@@ -17,7 +19,7 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = 256;
 /// Player or runtime input passed to [`StoryMachine::advance`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Input {
-    /// Start an unstarted program, or advance past a resting `Say` or `Screen` frame.
+    /// Start an unstarted program, or advance past a resting `Say`, `Screen`, or `MinigameRequest` frame.
     Continue,
     /// Select a visible option by its 0-based visible index at a resting `Menu` frame.
     Choose(usize),
@@ -41,6 +43,8 @@ pub enum FrameKind {
     Menu,
     /// Host-defined screen request (`Input::Continue` advances).
     Screen,
+    /// Host-registered minigame launch request (`Input::Continue` advances).
+    MinigameRequest,
     /// Terminal program end (further `advance` returns [`StoryError::ProgramEnded`]).
     End,
 }
@@ -68,23 +72,31 @@ pub struct Frame {
     pub face: Option<Id>,
     /// Optional i18n text key [`Id`] (set for `Say`, and for `Menu` when a prompt is authored).
     pub text: Option<Id>,
+    /// Evaluated named interpolation arguments for `Say` (empty otherwise).
+    pub text_args: BTreeMap<Id, Value>,
+    /// Optional voice-line asset/cue [`Id`] (set for `Say` when authored).
+    pub voice: Option<Id>,
     /// Optional screen [`Id`] (set for `Screen`).
     pub screen: Option<Id>,
+    /// Optional minigame [`Id`] (set for `MinigameRequest`).
+    pub minigame: Option<Id>,
+    /// Evaluated entry parameters for `MinigameRequest` (empty otherwise).
+    pub minigame_params: BTreeMap<Id, Value>,
     /// Visible menu options (non-empty for `Menu`, empty otherwise).
     pub options: Vec<FrameOption>,
 }
 
 /// Host command emitted by [`crate::Instruction::Host`] or [`Effect::Host`].
 ///
-/// The optional argument expression is already evaluated into a [`Value`].
-/// Host commands are pure output data: they never mutate [`GameState`] or
-/// override jump targets inside `vn-story`.
+/// Argument expressions are already evaluated into [`Value`]s in deterministic
+/// ascending [`Id`] order. Host commands are pure output data: they never mutate
+/// [`GameState`] or override jump targets inside `vn-story`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCommand {
     /// Interned host effect identifier.
     pub effect: Id,
-    /// Evaluated argument value, if an argument expression was authored.
-    pub arg: Option<Value>,
+    /// Evaluated named arguments in deterministic ascending [`Id`] order.
+    pub args: BTreeMap<Id, Value>,
 }
 
 /// Complete output of a single [`StoryMachine::advance`] step.
@@ -100,11 +112,31 @@ pub struct StepOutcome {
     pub visited: Vec<Id>,
 }
 
+/// Variable lookup view that resolves the active call frame's scoped locals first,
+/// falling back to global [`GameState`] variables.
+struct ScopedVars<'a> {
+    locals: Option<&'a BTreeMap<Id, Value>>,
+    state: &'a GameState,
+}
+
+impl VarLookup for ScopedVars<'_> {
+    fn get(&self, id: Id) -> Option<&Value> {
+        if let Some(locals) = self.locals {
+            if let Some(val) = locals.get(&id) {
+                return Some(val);
+            }
+        }
+        self.state.get(id)
+    }
+}
+
 /// Pure, deterministic blocking-instruction virtual machine over a [`Program`].
 ///
-/// `StoryMachine` owns only the immutable [`Program`], its return-node `call_stack`,
-/// and execution limits. Variables, clock, RNG, and current position (`scene`/`anchor`)
-/// live in [`GameState`], while monotonic seen-node tracking lives in [`PersistentProfile`].
+/// `StoryMachine` owns the immutable [`Program`], its subroutine `call_stack`
+/// (return node, frame-scoped locals, and optional preserved stage), and execution
+/// limits. Global variables, stage, clues, clock, RNG, and current position
+/// (`scene`/`anchor`) live in [`GameState`], while monotonic seen-node tracking
+/// lives in [`PersistentProfile`].
 ///
 /// # Step Atomicity & Rollback
 /// [`StoryMachine::advance`] is transactional: if any evaluation, menu, limit, or
@@ -116,7 +148,7 @@ pub struct StepOutcome {
 #[derive(Debug, Clone)]
 pub struct StoryMachine {
     program: Program,
-    call_stack: Vec<Id>,
+    call_stack: Vec<ActiveCallFrame>,
     ended: bool,
     rendered_menu: Option<(Id, Vec<usize>)>,
     step_limit: usize,
@@ -168,8 +200,8 @@ impl StoryMachine {
     }
 
     /// Reconstructs a [`StoryMachine`] from a [`Program`] and [`StorySnapshot`]
-    /// using default execution limits, validating program ID, content hash,
-    /// call-stack depth, and node existence.
+    /// using strict validation (including exact [`Program::content_hash`] match)
+    /// and default execution limits.
     pub fn from_snapshot(program: Program, snapshot: &StorySnapshot) -> Result<Self, StoryError> {
         Self::from_snapshot_with_limits(
             program,
@@ -180,12 +212,48 @@ impl StoryMachine {
     }
 
     /// Reconstructs a [`StoryMachine`] from a [`Program`] and [`StorySnapshot`]
-    /// with explicit non-zero execution limits.
+    /// using strict validation and explicit non-zero execution limits.
     pub fn from_snapshot_with_limits(
         program: Program,
         snapshot: &StorySnapshot,
         step_limit: usize,
         max_call_depth: usize,
+    ) -> Result<Self, StoryError> {
+        Self::from_snapshot_internal(program, snapshot, step_limit, max_call_depth, true)
+    }
+
+    /// Reconstructs a [`StoryMachine`] from a patched [`Program`] and [`StorySnapshot`]
+    /// using patch-tolerant validation ([`StorySnapshot::validate_compatible`])
+    /// and default execution limits.
+    pub fn from_snapshot_compatible(
+        program: Program,
+        snapshot: &StorySnapshot,
+    ) -> Result<Self, StoryError> {
+        Self::from_snapshot_compatible_with_limits(
+            program,
+            snapshot,
+            DEFAULT_STEP_LIMIT,
+            DEFAULT_MAX_CALL_DEPTH,
+        )
+    }
+
+    /// Reconstructs a [`StoryMachine`] from a patched [`Program`] and [`StorySnapshot`]
+    /// using patch-tolerant validation and explicit non-zero execution limits.
+    pub fn from_snapshot_compatible_with_limits(
+        program: Program,
+        snapshot: &StorySnapshot,
+        step_limit: usize,
+        max_call_depth: usize,
+    ) -> Result<Self, StoryError> {
+        Self::from_snapshot_internal(program, snapshot, step_limit, max_call_depth, false)
+    }
+
+    fn from_snapshot_internal(
+        program: Program,
+        snapshot: &StorySnapshot,
+        step_limit: usize,
+        max_call_depth: usize,
+        require_hash_match: bool,
     ) -> Result<Self, StoryError> {
         if step_limit == 0 {
             return Err(StoryError::InvalidStepLimit);
@@ -193,7 +261,8 @@ impl StoryMachine {
         if max_call_depth == 0 {
             return Err(StoryError::InvalidMaxCallDepth);
         }
-        let call_stack = snapshot.validate(&program, max_call_depth)?;
+        let call_stack =
+            snapshot.validate_internal(&program, max_call_depth, require_hash_match)?;
         Ok(Self {
             program,
             call_stack,
@@ -204,19 +273,34 @@ impl StoryMachine {
         })
     }
 
-    /// Exports the machine's program identity, content hash, and call stack into
-    /// a plain-data [`StorySnapshot`].
+    /// Exports the machine's program identity, content hash, call stack (including
+    /// frame-scoped locals and saved stages), and ended flag into a [`StorySnapshot`].
     #[must_use]
     pub fn to_snapshot(&self) -> StorySnapshot {
         StorySnapshot::from_machine(self)
     }
 
-    /// Validates `snapshot` against the loaded [`Program`] and replaces this
-    /// machine's call stack in place.
+    /// Strictly validates `snapshot` against the loaded [`Program`] and replaces this
+    /// machine's call stack and ended flag in place.
     ///
     /// On error, the machine is left completely unchanged.
     pub fn restore_snapshot(&mut self, snapshot: &StorySnapshot) -> Result<(), StoryError> {
-        let call_stack = snapshot.validate(&self.program, self.max_call_depth)?;
+        let call_stack = snapshot.validate_internal(&self.program, self.max_call_depth, true)?;
+        self.call_stack = call_stack;
+        self.ended = snapshot.ended;
+        self.rendered_menu = None;
+        Ok(())
+    }
+
+    /// Patch-tolerantly validates `snapshot` against the loaded [`Program`] and
+    /// replaces this machine's call stack and ended flag in place.
+    ///
+    /// On error, the machine is left completely unchanged.
+    pub fn restore_snapshot_compatible(
+        &mut self,
+        snapshot: &StorySnapshot,
+    ) -> Result<(), StoryError> {
+        let call_stack = snapshot.validate_internal(&self.program, self.max_call_depth, false)?;
         self.call_stack = call_stack;
         self.ended = snapshot.ended;
         self.rendered_menu = None;
@@ -265,10 +349,19 @@ impl StoryMachine {
         self.call_stack.len()
     }
 
-    /// Returns the current call stack of return node [`Id`]s (bottom to top).
+    /// Returns the current call stack as plain-data [`CallFrame`] DTOs (bottom to top).
     #[must_use]
-    pub fn call_stack(&self) -> &[Id] {
-        &self.call_stack
+    pub fn call_stack(&self) -> Vec<CallFrame> {
+        self.call_stack
+            .iter()
+            .map(ActiveCallFrame::to_dto)
+            .collect()
+    }
+
+    /// Returns the active (top) call frame's local variable map, or `None` at top-level.
+    #[must_use]
+    pub fn current_locals(&self) -> Option<&BTreeMap<Id, Value>> {
+        self.call_stack.last().map(|f| &f.locals)
     }
 
     /// Returns `true` if the program has terminated (explicitly or via implicit fall-off).
@@ -289,14 +382,8 @@ impl StoryMachine {
     }
 
     /// Reconstructs the resting blocking [`Frame`] purely from `state` and this machine's
-    /// ended state, without executing any instructions, effects, cues, host commands, or
-    /// marking any node as seen.
-    ///
-    /// - Returns `Ok(None)` when the program has not started (`state.anchor().is_none() && !self.ended`).
-    /// - Returns `Ok(Some(FrameKind::End))` with `node: None` when the program ended implicitly.
-    /// - When resting on a `Menu`, evaluates option conditions against `state` and caches
-    ///   the resulting visible-option snapshot so a subsequent [`Input::Choose`] resolves
-    ///   against what was rendered.
+    /// active call frame and ended state, without executing any instructions, effects,
+    /// cues, host commands, or marking any node as seen.
     pub fn reconstruct_frame(&mut self, state: &GameState) -> Result<Option<Frame>, StoryError> {
         match state.anchor() {
             None => {
@@ -308,15 +395,7 @@ impl StoryMachine {
                         });
                     }
                     self.rendered_menu = None;
-                    Ok(Some(Frame {
-                        node: None,
-                        kind: FrameKind::End,
-                        speaker: None,
-                        face: None,
-                        text: None,
-                        screen: None,
-                        options: Vec::new(),
-                    }))
+                    Ok(Some(empty_frame(None, FrameKind::End)))
                 } else {
                     self.rendered_menu = None;
                     Ok(None)
@@ -337,13 +416,20 @@ impl StoryMachine {
                     .program
                     .node_at(anchor_idx)
                     .ok_or(StoryError::UnknownNode { node: anchor_id })?;
+                let scope = ScopedVars {
+                    locals: self.call_stack.last().map(|f| &f.locals),
+                    state,
+                };
 
                 match &node.instruction {
                     CompiledInstruction::Say {
                         speaker,
                         face,
                         text,
+                        args,
+                        voice,
                     } => {
+                        let text_args = eval_expr_map(anchor_id, args, &scope)?;
                         self.rendered_menu = None;
                         Ok(Some(Frame {
                             node: Some(anchor_id),
@@ -351,13 +437,17 @@ impl StoryMachine {
                             speaker: *speaker,
                             face: *face,
                             text: Some(*text),
+                            text_args,
+                            voice: *voice,
                             screen: None,
+                            minigame: None,
+                            minigame_params: BTreeMap::new(),
                             options: Vec::new(),
                         }))
                     }
                     CompiledInstruction::Menu { text, options } => {
                         let visible_indices =
-                            collect_visible_option_indices(anchor_id, options, state)?;
+                            collect_visible_option_indices(anchor_id, options, &scope)?;
                         if visible_indices.is_empty() {
                             return Err(StoryError::NoVisibleOptions { node: anchor_id });
                         }
@@ -376,7 +466,11 @@ impl StoryMachine {
                             speaker: None,
                             face: None,
                             text: *text,
+                            text_args: BTreeMap::new(),
+                            voice: None,
                             screen: None,
+                            minigame: None,
+                            minigame_params: BTreeMap::new(),
                             options: frame_options,
                         }))
                     }
@@ -388,21 +482,34 @@ impl StoryMachine {
                             speaker: None,
                             face: None,
                             text: None,
+                            text_args: BTreeMap::new(),
+                            voice: None,
                             screen: Some(*screen),
+                            minigame: None,
+                            minigame_params: BTreeMap::new(),
+                            options: Vec::new(),
+                        }))
+                    }
+                    CompiledInstruction::StartMinigame { minigame, params } => {
+                        let minigame_params = eval_expr_map(anchor_id, params, &scope)?;
+                        self.rendered_menu = None;
+                        Ok(Some(Frame {
+                            node: Some(anchor_id),
+                            kind: FrameKind::MinigameRequest,
+                            speaker: None,
+                            face: None,
+                            text: None,
+                            text_args: BTreeMap::new(),
+                            voice: None,
+                            screen: None,
+                            minigame: Some(*minigame),
+                            minigame_params,
                             options: Vec::new(),
                         }))
                     }
                     CompiledInstruction::End | CompiledInstruction::Return => {
                         self.rendered_menu = None;
-                        Ok(Some(Frame {
-                            node: Some(anchor_id),
-                            kind: FrameKind::End,
-                            speaker: None,
-                            face: None,
-                            text: None,
-                            screen: None,
-                            options: Vec::new(),
-                        }))
+                        Ok(Some(empty_frame(Some(anchor_id), FrameKind::End)))
                     }
                     _ => Err(StoryError::InvalidInput {
                         node: Some(anchor_id),
@@ -415,21 +522,6 @@ impl StoryMachine {
     }
 
     /// Advances the story machine by one blocking step using `input`.
-    ///
-    /// - If `state.anchor()` is `None`, `Input::Continue` starts execution at
-    ///   [`Program::entry`] and sets both `state.scene()` and `state.anchor()`.
-    /// - If resting on `Say` or `Screen`, `Input::Continue` advances to the next node.
-    /// - If resting on `Menu`, `Input::Choose(visible_index)` applies the chosen
-    ///   option's effects in order and jumps to its target (or falls through).
-    /// - Non-blocking instructions execute sequentially until resting on `Say`,
-    ///   `Menu`, `Screen`, or `End`, or until an error occurs.
-    ///
-    /// # Seen-Marking Semantics
-    /// Resting on a valid `Say` or `Menu` node marks that node ID in `profile`
-    /// via [`PersistentProfile::mark_seen`]. Marking happens **only after** all
-    /// frame conditions (including menu visibility evaluation and non-empty check)
-    /// succeed, so a failing step never marks an invalid node as seen. `Screen`
-    /// and `End` nodes are not marked seen.
     pub fn advance(
         &mut self,
         state: &mut GameState,
@@ -463,7 +555,7 @@ impl StoryMachine {
         &self,
         state: &mut GameState,
         profile: &mut PersistentProfile,
-        call_stack: &mut Vec<Id>,
+        call_stack: &mut Vec<ActiveCallFrame>,
         ended: &mut bool,
         rendered_menu: &mut Option<(Id, Vec<usize>)>,
         input: Input,
@@ -512,28 +604,34 @@ impl StoryMachine {
                     .ok_or(StoryError::UnknownNode { node: anchor_id })?;
 
                 match &resting.instruction {
-                    CompiledInstruction::Say { .. } | CompiledInstruction::Screen { .. } => {
-                        match input {
-                            Input::Continue => {
-                                *rendered_menu = None;
-                                self.next_index(anchor_idx)
-                            }
-                            Input::Choose(_) => {
-                                return Err(StoryError::InvalidInput {
-                                    node: Some(anchor_id),
-                                    expected: "Continue",
-                                    received: input.label(),
-                                });
-                            }
+                    CompiledInstruction::Say { .. }
+                    | CompiledInstruction::Screen { .. }
+                    | CompiledInstruction::StartMinigame { .. } => match input {
+                        Input::Continue => {
+                            *rendered_menu = None;
+                            self.next_index(anchor_idx)
                         }
-                    }
+                        Input::Choose(_) => {
+                            return Err(StoryError::InvalidInput {
+                                node: Some(anchor_id),
+                                expected: "Continue",
+                                received: input.label(),
+                            });
+                        }
+                    },
                     CompiledInstruction::Menu { options, .. } => match input {
                         Input::Choose(visible_idx) => {
                             let visible_indices = match rendered_menu {
                                 Some((menu_id, indices)) if *menu_id == anchor_id => {
                                     indices.clone()
                                 }
-                                _ => collect_visible_option_indices(anchor_id, options, state)?,
+                                _ => {
+                                    let scope = ScopedVars {
+                                        locals: call_stack.last().map(|f| &f.locals),
+                                        state,
+                                    };
+                                    collect_visible_option_indices(anchor_id, options, &scope)?
+                                }
                             };
                             if visible_indices.is_empty() {
                                 return Err(StoryError::NoVisibleOptions { node: anchor_id });
@@ -555,7 +653,13 @@ impl StoryMachine {
                                     });
                                 }
                                 steps += 1;
-                                apply_effect(anchor_id, effect, state, &mut host_commands)?;
+                                apply_effect(
+                                    anchor_id,
+                                    effect,
+                                    call_stack.last().map(|f| &f.locals),
+                                    state,
+                                    &mut host_commands,
+                                )?;
                             }
 
                             *rendered_menu = None;
@@ -578,8 +682,6 @@ impl StoryMachine {
                         });
                     }
                     _ => {
-                        // A valid machine never rests on a non-blocking instruction unless
-                        // external code manually pointed GameState::anchor at one.
                         return Err(StoryError::InvalidInput {
                             node: Some(anchor_id),
                             expected: "blocking node anchor",
@@ -614,7 +716,14 @@ impl StoryMachine {
                     speaker,
                     face,
                     text,
+                    args,
+                    voice,
                 } => {
+                    let scope = ScopedVars {
+                        locals: call_stack.last().map(|f| &f.locals),
+                        state,
+                    };
+                    let text_args = eval_expr_map(node_id, args, &scope)?;
                     set_position(state, self.program.id(), Some(node_id))?;
                     mark_seen(profile, self.program.id(), node_id)?;
                     visited.push(node_id);
@@ -627,7 +736,11 @@ impl StoryMachine {
                             speaker: *speaker,
                             face: *face,
                             text: Some(*text),
+                            text_args,
+                            voice: *voice,
                             screen: None,
+                            minigame: None,
+                            minigame_params: BTreeMap::new(),
                             options: Vec::new(),
                         },
                         cues,
@@ -636,7 +749,11 @@ impl StoryMachine {
                     });
                 }
                 CompiledInstruction::Menu { text, options } => {
-                    let visible_indices = collect_visible_option_indices(node_id, options, state)?;
+                    let scope = ScopedVars {
+                        locals: call_stack.last().map(|f| &f.locals),
+                        state,
+                    };
+                    let visible_indices = collect_visible_option_indices(node_id, options, &scope)?;
                     if visible_indices.is_empty() {
                         return Err(StoryError::NoVisibleOptions { node: node_id });
                     }
@@ -661,7 +778,11 @@ impl StoryMachine {
                             speaker: None,
                             face: None,
                             text: *text,
+                            text_args: BTreeMap::new(),
+                            voice: None,
                             screen: None,
+                            minigame: None,
+                            minigame_params: BTreeMap::new(),
                             options: frame_options,
                         },
                         cues,
@@ -681,7 +802,40 @@ impl StoryMachine {
                             speaker: None,
                             face: None,
                             text: None,
+                            text_args: BTreeMap::new(),
+                            voice: None,
                             screen: Some(*screen),
+                            minigame: None,
+                            minigame_params: BTreeMap::new(),
+                            options: Vec::new(),
+                        },
+                        cues,
+                        host_commands,
+                        visited,
+                    });
+                }
+                CompiledInstruction::StartMinigame { minigame, params } => {
+                    let scope = ScopedVars {
+                        locals: call_stack.last().map(|f| &f.locals),
+                        state,
+                    };
+                    let minigame_params = eval_expr_map(node_id, params, &scope)?;
+                    set_position(state, self.program.id(), Some(node_id))?;
+                    visited.push(node_id);
+                    *ended = false;
+                    *rendered_menu = None;
+                    return Ok(StepOutcome {
+                        frame: Frame {
+                            node: Some(node_id),
+                            kind: FrameKind::MinigameRequest,
+                            speaker: None,
+                            face: None,
+                            text: None,
+                            text_args: BTreeMap::new(),
+                            voice: None,
+                            screen: None,
+                            minigame: Some(*minigame),
+                            minigame_params,
                             options: Vec::new(),
                         },
                         cues,
@@ -695,15 +849,7 @@ impl StoryMachine {
                     *ended = true;
                     *rendered_menu = None;
                     return Ok(StepOutcome {
-                        frame: Frame {
-                            node: Some(node_id),
-                            kind: FrameKind::End,
-                            speaker: None,
-                            face: None,
-                            text: None,
-                            screen: None,
-                            options: Vec::new(),
-                        },
+                        frame: empty_frame(Some(node_id), FrameKind::End),
                         cues,
                         host_commands,
                         visited,
@@ -713,8 +859,12 @@ impl StoryMachine {
                     pc = Some(target.index);
                 }
                 CompiledInstruction::JumpIf { condition, target } => {
+                    let scope = ScopedVars {
+                        locals: call_stack.last().map(|f| &f.locals),
+                        state,
+                    };
                     let take = condition
-                        .eval_bool(state)
+                        .eval_bool(&scope)
                         .map_err(|source| StoryError::Eval {
                             node: node_id,
                             source,
@@ -725,28 +875,124 @@ impl StoryMachine {
                         self.next_index(idx)
                     };
                 }
-                CompiledInstruction::Call { target } => {
-                    if let Some(return_idx) = self.next_index(idx) {
+                CompiledInstruction::Switch {
+                    expr,
+                    cases,
+                    default,
+                } => {
+                    let scope = ScopedVars {
+                        locals: call_stack.last().map(|f| &f.locals),
+                        state,
+                    };
+                    let subject = expr.eval(&scope).map_err(|source| StoryError::Eval {
+                        node: node_id,
+                        source,
+                    })?;
+                    let mut matched_target = None;
+                    for case in cases {
+                        let candidate =
+                            case.value.eval(&scope).map_err(|source| StoryError::Eval {
+                                node: node_id,
+                                source,
+                            })?;
+                        let is_match =
+                            subject
+                                .expr_eq(&candidate)
+                                .map_err(|source| StoryError::Eval {
+                                    node: node_id,
+                                    source,
+                                })?;
+                        if is_match {
+                            matched_target = Some(case.target.index);
+                            break;
+                        }
+                    }
+                    pc = match matched_target {
+                        Some(target_idx) => Some(target_idx),
+                        None => match default {
+                            Some(def_target) => Some(def_target.index),
+                            None => self.next_index(idx),
+                        },
+                    };
+                }
+                CompiledInstruction::Call {
+                    target,
+                    params,
+                    args,
+                    preserve_stage,
+                } => {
+                    // Evaluate arguments in the caller's scope before pushing the new frame.
+                    let mut locals = BTreeMap::new();
+                    {
+                        let scope = ScopedVars {
+                            locals: call_stack.last().map(|f| &f.locals),
+                            state,
+                        };
+                        for (&param_id, arg_expr) in params.iter().zip(args.iter()) {
+                            let val = arg_expr.eval(&scope).map_err(|source| StoryError::Eval {
+                                node: node_id,
+                                source,
+                            })?;
+                            locals.insert(param_id, val);
+                        }
+                    }
+
+                    let return_node = self
+                        .next_index(idx)
+                        .and_then(|r| self.program.node_at(r).map(|n| n.id));
+
+                    // Pure tail-call optimization only when no return node, no locals, and no stage preservation.
+                    let needs_frame =
+                        return_node.is_some() || !locals.is_empty() || *preserve_stage;
+                    if needs_frame {
                         if call_stack.len() >= self.max_call_depth {
                             return Err(StoryError::CallStackOverflow {
                                 node: Some(node_id),
                                 max_depth: self.max_call_depth,
                             });
                         }
-                        if let Some(return_node) = self.program.node_at(return_idx) {
-                            call_stack.push(return_node.id);
-                        }
+                        let saved_stage = if *preserve_stage {
+                            cues.push(Cue::PushStage);
+                            Some(state.stage().clone())
+                        } else {
+                            None
+                        };
+                        call_stack.push(ActiveCallFrame {
+                            return_node,
+                            locals,
+                            saved_stage,
+                        });
                     }
                     pc = Some(target.index);
                 }
                 CompiledInstruction::Return => match call_stack.pop() {
-                    Some(return_node_id) => {
-                        let return_idx = self.program.index_of(return_node_id).ok_or(
-                            StoryError::UnknownNode {
-                                node: return_node_id,
-                            },
-                        )?;
-                        pc = Some(return_idx);
+                    Some(frame) => {
+                        if let Some(saved_stage) = frame.saved_stage {
+                            *state.stage_mut() = saved_stage;
+                            cues.push(Cue::PopStage);
+                        }
+                        match frame.return_node {
+                            Some(return_node_id) => {
+                                let return_idx = self.program.index_of(return_node_id).ok_or(
+                                    StoryError::UnknownNode {
+                                        node: return_node_id,
+                                    },
+                                )?;
+                                pc = Some(return_idx);
+                            }
+                            None => {
+                                set_position(state, self.program.id(), Some(node_id))?;
+                                visited.push(node_id);
+                                *ended = true;
+                                *rendered_menu = None;
+                                return Ok(StepOutcome {
+                                    frame: empty_frame(Some(node_id), FrameKind::End),
+                                    cues,
+                                    host_commands,
+                                    visited,
+                                });
+                            }
+                        }
                     }
                     None => {
                         set_position(state, self.program.id(), Some(node_id))?;
@@ -754,15 +1000,7 @@ impl StoryMachine {
                         *ended = true;
                         *rendered_menu = None;
                         return Ok(StepOutcome {
-                            frame: Frame {
-                                node: Some(node_id),
-                                kind: FrameKind::End,
-                                speaker: None,
-                                face: None,
-                                text: None,
-                                screen: None,
-                                options: Vec::new(),
-                            },
+                            frame: empty_frame(Some(node_id), FrameKind::End),
                             cues,
                             host_commands,
                             visited,
@@ -770,33 +1008,72 @@ impl StoryMachine {
                     }
                 },
                 CompiledInstruction::Set { name, expr } => {
-                    let value = expr.eval(state).map_err(|source| StoryError::Eval {
-                        node: node_id,
-                        source,
-                    })?;
+                    let value = {
+                        let scope = ScopedVars {
+                            locals: call_stack.last().map(|f| &f.locals),
+                            state,
+                        };
+                        expr.eval(&scope).map_err(|source| StoryError::Eval {
+                            node: node_id,
+                            source,
+                        })?
+                    };
                     state.set(*name, value).map_err(|source| StoryError::Eval {
                         node: node_id,
                         source,
                     })?;
                     pc = self.next_index(idx);
                 }
+                CompiledInstruction::Let { name, expr } => {
+                    let value = {
+                        let scope = ScopedVars {
+                            locals: call_stack.last().map(|f| &f.locals),
+                            state,
+                        };
+                        expr.eval(&scope).map_err(|source| StoryError::Eval {
+                            node: node_id,
+                            source,
+                        })?
+                    };
+                    if matches!(value, Value::Id(id) if !id.is_valid()) {
+                        return Err(StoryError::Eval {
+                            node: node_id,
+                            source: CoreError::InvalidArgument {
+                                message: "local variable value cannot be Id::INVALID (0)"
+                                    .to_string(),
+                            },
+                        });
+                    }
+                    let frame = call_stack
+                        .last_mut()
+                        .ok_or(StoryError::NoActiveCallFrame { node: node_id })?;
+                    frame.locals.insert(*name, value);
+                    pc = self.next_index(idx);
+                }
+                CompiledInstruction::AddVar { name, delta } => {
+                    apply_add_var(
+                        node_id,
+                        *name,
+                        delta,
+                        call_stack.last().map(|f| &f.locals),
+                        state,
+                    )?;
+                    pc = self.next_index(idx);
+                }
                 CompiledInstruction::Cue(cue) => {
+                    apply_cue_to_stage(node_id, *cue, state)?;
                     cues.push(*cue);
                     pc = self.next_index(idx);
                 }
-                CompiledInstruction::Host { effect, arg } => {
-                    let evaluated = match arg {
-                        Some(expr) => {
-                            Some(expr.eval(state).map_err(|source| StoryError::Eval {
-                                node: node_id,
-                                source,
-                            })?)
-                        }
-                        None => None,
+                CompiledInstruction::Host { effect, args } => {
+                    let scope = ScopedVars {
+                        locals: call_stack.last().map(|f| &f.locals),
+                        state,
                     };
+                    let evaluated = eval_expr_map(node_id, args, &scope)?;
                     host_commands.push(HostCommand {
                         effect: *effect,
-                        arg: evaluated,
+                        args: evaluated,
                     });
                     pc = self.next_index(idx);
                 }
@@ -808,15 +1085,7 @@ impl StoryMachine {
         *ended = true;
         *rendered_menu = None;
         Ok(StepOutcome {
-            frame: Frame {
-                node: None,
-                kind: FrameKind::End,
-                speaker: None,
-                face: None,
-                text: None,
-                screen: None,
-                options: Vec::new(),
-            },
+            frame: empty_frame(None, FrameKind::End),
             cues,
             host_commands,
             visited,
@@ -829,15 +1098,47 @@ impl StoryMachine {
     }
 }
 
+fn empty_frame(node: Option<Id>, kind: FrameKind) -> Frame {
+    Frame {
+        node,
+        kind,
+        speaker: None,
+        face: None,
+        text: None,
+        text_args: BTreeMap::new(),
+        voice: None,
+        screen: None,
+        minigame: None,
+        minigame_params: BTreeMap::new(),
+        options: Vec::new(),
+    }
+}
+
+fn eval_expr_map(
+    node_id: Id,
+    exprs: &BTreeMap<Id, Expr>,
+    scope: &ScopedVars<'_>,
+) -> Result<BTreeMap<Id, Value>, StoryError> {
+    let mut out = BTreeMap::new();
+    for (&key, expr) in exprs {
+        let val = expr.eval(scope).map_err(|source| StoryError::Eval {
+            node: node_id,
+            source,
+        })?;
+        out.insert(key, val);
+    }
+    Ok(out)
+}
+
 fn collect_visible_option_indices(
     node_id: Id,
     options: &[CompiledMenuOption],
-    state: &GameState,
+    scope: &ScopedVars<'_>,
 ) -> Result<Vec<usize>, StoryError> {
     let mut visible = Vec::with_capacity(options.len());
     for (idx, opt) in options.iter().enumerate() {
         let is_visible = match &opt.condition {
-            Some(cond) => cond.eval_bool(state).map_err(|source| StoryError::Eval {
+            Some(cond) => cond.eval_bool(scope).map_err(|source| StoryError::Eval {
                 node: node_id,
                 source,
             })?,
@@ -850,36 +1151,125 @@ fn collect_visible_option_indices(
     Ok(visible)
 }
 
+fn apply_add_var(
+    node_id: Id,
+    name: Id,
+    delta_expr: &Expr,
+    locals: Option<&BTreeMap<Id, Value>>,
+    state: &mut GameState,
+) -> Result<(), StoryError> {
+    let delta_val = {
+        let scope = ScopedVars { locals, state };
+        delta_expr.eval(&scope).map_err(|source| StoryError::Eval {
+            node: node_id,
+            source,
+        })?
+    };
+    let delta = delta_val.as_int().ok_or_else(|| StoryError::Eval {
+        node: node_id,
+        source: CoreError::TypeMismatch {
+            expected: "Int",
+            found: delta_val.type_name(),
+            context: "AddVar delta",
+        },
+    })?;
+    state
+        .add_int(name, delta)
+        .map_err(|source| StoryError::Eval {
+            node: node_id,
+            source,
+        })?;
+    Ok(())
+}
+
 fn apply_effect(
     node_id: Id,
     effect: &Effect,
+    locals: Option<&BTreeMap<Id, Value>>,
     state: &mut GameState,
     host_commands: &mut Vec<HostCommand>,
 ) -> Result<(), StoryError> {
     match effect {
         Effect::Set { name, expr } => {
-            let value = expr.eval(state).map_err(|source| StoryError::Eval {
-                node: node_id,
-                source,
-            })?;
+            let value = {
+                let scope = ScopedVars { locals, state };
+                expr.eval(&scope).map_err(|source| StoryError::Eval {
+                    node: node_id,
+                    source,
+                })?
+            };
             state.set(*name, value).map_err(|source| StoryError::Eval {
                 node: node_id,
                 source,
             })?;
         }
-        Effect::Host { effect, arg } => {
-            let evaluated = match arg {
-                Some(expr) => Some(expr.eval(state).map_err(|source| StoryError::Eval {
-                    node: node_id,
-                    source,
-                })?),
-                None => None,
-            };
+        Effect::AddVar { name, delta } => {
+            apply_add_var(node_id, *name, delta, locals, state)?;
+        }
+        Effect::Host { effect, args } => {
+            let scope = ScopedVars { locals, state };
+            let evaluated = eval_expr_map(node_id, args, &scope)?;
             host_commands.push(HostCommand {
                 effect: *effect,
-                arg: evaluated,
+                args: evaluated,
             });
         }
+    }
+    Ok(())
+}
+
+fn apply_cue_to_stage(node_id: Id, cue: Cue, state: &mut GameState) -> Result<(), StoryError> {
+    let stage = state.stage_mut();
+    match cue {
+        Cue::Background { asset } => {
+            stage
+                .set_background(Some(asset))
+                .map_err(|source| StoryError::State {
+                    node: Some(node_id),
+                    source,
+                })?
+        }
+        Cue::Scene { asset } => {
+            stage.hide_all_actors();
+            stage
+                .set_background(Some(asset))
+                .map_err(|source| StoryError::State {
+                    node: Some(node_id),
+                    source,
+                })?;
+        }
+        Cue::Show {
+            actor,
+            asset,
+            layer,
+            x,
+            y,
+        } => {
+            stage
+                .show_actor(actor, StageActor { asset, layer, x, y })
+                .map_err(|source| StoryError::State {
+                    node: Some(node_id),
+                    source,
+                })?;
+        }
+        Cue::Hide { actor } => {
+            let _ = stage.hide_actor(actor);
+        }
+        Cue::HideAll => {
+            stage.hide_all_actors();
+        }
+        Cue::Audio { channel, cue } => {
+            stage
+                .set_audio(channel, cue)
+                .map_err(|source| StoryError::State {
+                    node: Some(node_id),
+                    source,
+                })?;
+        }
+        Cue::StopAudio { channel } => {
+            let _ = stage.stop_audio(channel);
+        }
+        Cue::PushStage | Cue::PopStage => {}
     }
     Ok(())
 }
@@ -979,6 +1369,8 @@ mod tests {
                     speaker: None,
                     face: None,
                     text: id(50),
+                    args: BTreeMap::new(),
+                    voice: None,
                 },
             )
             .build()

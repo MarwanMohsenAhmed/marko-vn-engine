@@ -15,9 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use vn_core::{FiniteF64, Id, Interner, Value};
 use vn_state::{
-    GameState, GameStateSnapshot, PersistentProfile, PersistentProfileSnapshot, StageStateSnapshot,
+    GameState, GameStateSnapshot, PersistentProfile, PersistentProfileSnapshot, StageActorSnapshot,
+    StageStateSnapshot,
 };
-use vn_story::StorySnapshot;
+use vn_story::{CallFrame, StorySnapshot};
 
 use crate::envelope::{
     format_envelope, parse_envelope, SaveKind, CURRENT_FORMAT_VERSION, MAX_SAVE_BYTES,
@@ -68,10 +69,17 @@ pub fn serialize_run(
             field: "program",
         }));
     }
-    if story.call_stack.contains(&0) {
-        return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
-            field: "call_stack",
-        }));
+    let mut raw_call_stack = Vec::with_capacity(story.call_stack.len());
+    for frame in &story.call_stack {
+        match frame.return_node {
+            Some(0) => {
+                return Err(SaveError::Schema(SchemaErrorKind::InvalidZeroId {
+                    field: "call_stack",
+                }));
+            }
+            Some(node) => raw_call_stack.push(node),
+            None => {}
+        }
     }
 
     let snap = GameStateSnapshot::from_state(state);
@@ -95,7 +103,7 @@ pub fn serialize_run(
     w.write_u64_str(story.program_hash);
 
     w.write_key("call_stack", true);
-    write_u32_array(&mut w, &story.call_stack);
+    write_u32_array(&mut w, &raw_call_stack);
 
     w.write_key("ended", true);
     w.write_bool(story.ended);
@@ -127,6 +135,11 @@ pub fn serialize_run(
 
     w.write_key("vars", true);
     write_vars_array(&mut w, &snap.variables);
+
+    if !state.stage().is_empty() {
+        w.write_key("stage", true);
+        write_stage_snapshot(&mut w, &snap.stage);
+    }
 
     w.push_char('}');
 
@@ -294,6 +307,7 @@ pub fn deserialize_run_with_migrations(
 
     let names_map = take_names_table(&mut obj)?;
     let named_vars = take_named_vars(&mut obj, &names_map)?;
+    let stage = take_optional_stage(&mut obj)?;
 
     reject_unknown_fields(&obj)?;
 
@@ -309,7 +323,7 @@ pub fn deserialize_run_with_migrations(
         rng_state,
         scene,
         anchor,
-        stage: StageStateSnapshot::default(),
+        stage: stage.clone(),
         clues: Vec::new(),
     };
     let _ = GameState::from_snapshot(&preflight_snap)
@@ -330,7 +344,7 @@ pub fn deserialize_run_with_migrations(
         rng_state,
         scene,
         anchor,
-        stage: StageStateSnapshot::default(),
+        stage,
         clues: Vec::new(),
     };
     let state = GameState::from_snapshot(&final_snap)
@@ -339,7 +353,7 @@ pub fn deserialize_run_with_migrations(
     let story = StorySnapshot {
         program,
         program_hash,
-        call_stack,
+        call_stack: call_stack.into_iter().map(CallFrame::return_only).collect(),
         ended,
     };
 
@@ -1007,4 +1021,99 @@ fn decode_typed_value(json: JsonValue) -> Result<Value> {
 
     reject_unknown_fields(&obj)?;
     Ok(value)
+}
+
+fn write_stage_snapshot(w: &mut JsonWriter, stage: &StageStateSnapshot) {
+    w.push_char('{');
+    w.write_key("background", false);
+    w.write_u32(stage.background);
+    w.write_key("actors", true);
+    w.push_char('[');
+    for (i, a) in stage.actors.iter().enumerate() {
+        if i > 0 {
+            w.push_char(',');
+        }
+        w.push_char('[');
+        w.write_u32(a.actor);
+        w.push_char(',');
+        w.write_u32(a.asset);
+        w.push_char(',');
+        w.write_i64_str(i64::from(a.layer));
+        w.push_char(',');
+        w.write_i64_str(i64::from(a.x));
+        w.push_char(',');
+        w.write_i64_str(i64::from(a.y));
+        w.push_char(']');
+    }
+    w.push_char(']');
+    w.write_key("audio", true);
+    write_u32_pair_array(w, &stage.audio);
+    w.push_char('}');
+}
+
+fn take_optional_stage(obj: &mut BTreeMap<String, JsonValue>) -> Result<StageStateSnapshot> {
+    let Some(val) = obj.remove("stage") else {
+        return Ok(StageStateSnapshot::default());
+    };
+    let mut map = match val {
+        JsonValue::Object(m) => m,
+        other => {
+            return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+                field: "stage",
+                expected: "object",
+                found: other.type_name(),
+            }));
+        }
+    };
+    let background = take_u32(&mut map, "background")?;
+    let actors_val = take_field(&mut map, "actors")?;
+    let actors_arr = match actors_val {
+        JsonValue::Array(arr) => arr,
+        other => {
+            return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+                field: "actors",
+                expected: "array",
+                found: other.type_name(),
+            }));
+        }
+    };
+    let mut actors = Vec::with_capacity(actors_arr.len());
+    for entry in actors_arr {
+        let items = match entry {
+            JsonValue::Array(arr) if arr.len() == 5 => arr,
+            _ => {
+                return Err(SaveError::Schema(SchemaErrorKind::WrongType {
+                    field: "actors",
+                    expected: "5-element actor array",
+                    found: "invalid entry",
+                }));
+            }
+        };
+        let parse_i32 = |v: &JsonValue| -> Result<i32> {
+            match v {
+                JsonValue::Str(s) => s.parse::<i32>().map_err(|_| {
+                    SaveError::Schema(SchemaErrorKind::IntegerOverflow { field: "actors" })
+                }),
+                other => Err(SaveError::Schema(SchemaErrorKind::WrongType {
+                    field: "actors",
+                    expected: "i32 string",
+                    found: other.type_name(),
+                })),
+            }
+        };
+        actors.push(StageActorSnapshot {
+            actor: parse_u32_value(&items[0], "actors")?,
+            asset: parse_u32_value(&items[1], "actors")?,
+            layer: parse_i32(&items[2])?,
+            x: parse_i32(&items[3])?,
+            y: parse_i32(&items[4])?,
+        });
+    }
+    let audio = take_seen_pairs(&mut map, "audio")?;
+    reject_unknown_fields(&map)?;
+    Ok(StageStateSnapshot {
+        background,
+        actors,
+        audio,
+    })
 }

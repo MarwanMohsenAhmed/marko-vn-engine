@@ -807,7 +807,7 @@ impl Engine {
                     phase,
                 );
                 self.host_registry
-                    .dispatch(&mut ctx, cmd.effect, cmd.arg.clone())
+                    .dispatch(&mut ctx, cmd.effect, cmd.args.values().next().cloned())
             }));
             let mut emitted = match dispatch_result {
                 Ok(res) => res?,
@@ -847,7 +847,7 @@ impl Engine {
             });
             let cmd = HostCommand {
                 effect: trig.command,
-                arg: None,
+                args: BTreeMap::new(),
             };
             self.dispatch_host_commands(
                 std::slice::from_ref(&cmd),

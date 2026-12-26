@@ -1136,6 +1136,7 @@ fn summarize_step(
                 FrameKind::Say => "say",
                 FrameKind::Menu => "menu",
                 FrameKind::Screen => "screen",
+                FrameKind::MinigameRequest => "minigame_request",
                 FrameKind::End => "end",
             };
             let fn_name = f.node.and_then(|id| interner.resolve(id)).map(String::from);

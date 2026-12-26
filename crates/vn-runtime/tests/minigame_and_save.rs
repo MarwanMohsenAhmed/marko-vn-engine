@@ -151,7 +151,10 @@ impl MinigameSession for TimingSession {
                 let host_commands = if hit {
                     vec![HostCommand {
                         effect: self.bonus_effect,
-                        arg: Some(Value::Int(1)),
+                        args: std::collections::BTreeMap::from([(
+                            vn_core::Id::from_raw(1).unwrap(),
+                            Value::Int(1),
+                        )]),
                     }]
                 } else {
                     vec![]
@@ -207,6 +210,8 @@ fn build_minigame_engine(store: Option<SaveStore>, config: EngineConfig) -> (Eng
                 speaker: None,
                 face: None,
                 text: i.intern("t1"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
@@ -215,6 +220,8 @@ fn build_minigame_engine(store: Option<SaveStore>, config: EngineConfig) -> (Eng
                 speaker: None,
                 face: None,
                 text: i.intern("t2"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -521,12 +528,16 @@ fn save_load_roundtrip_generation_monotonicity_and_backup_fallback() {
                     speaker: None,
                     face: None,
                     text: i.intern("t1"),
+                    args: std::collections::BTreeMap::new(),
+                    voice: None,
                 },
             )
             .node(
                 i.intern("n_call"),
                 Instruction::Call {
                     target: i.intern("lbl.sub"),
+                    args: Vec::new(),
+                    preserve_stage: false,
                 },
             )
             .node(
@@ -535,6 +546,8 @@ fn save_load_roundtrip_generation_monotonicity_and_backup_fallback() {
                     speaker: None,
                     face: None,
                     text: i.intern("t_after"),
+                    args: std::collections::BTreeMap::new(),
+                    voice: None,
                 },
             )
             .node(i.intern("n_end"), Instruction::End)
@@ -545,6 +558,8 @@ fn save_load_roundtrip_generation_monotonicity_and_backup_fallback() {
                     speaker: None,
                     face: None,
                     text: i.intern("t_sub"),
+                    args: std::collections::BTreeMap::new(),
+                    voice: None,
                 },
             )
             .node(i.intern("n_ret"), Instruction::Return)
@@ -675,6 +690,8 @@ fn load_foreign_or_corrupt_save_rejected_leaving_running_game_untouched() {
                 speaker: None,
                 face: None,
                 text: ia.intern("t"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -699,6 +716,8 @@ fn load_foreign_or_corrupt_save_rejected_leaving_running_game_untouched() {
                 speaker: None,
                 face: None,
                 text: ib.intern("t"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -825,6 +844,8 @@ fn save_profile_roundtrip_and_program_hash_mismatch_rejected() {
                 speaker: None,
                 face: None,
                 text: i_diff.intern("t1_changed"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .build()
@@ -882,6 +903,8 @@ fn p0_2_load_reconstructs_resting_say_menu_and_implicit_end_frames() {
                     speaker: Some(i.intern("spk")),
                     face: None,
                     text: i.intern("txt.say"),
+                    args: std::collections::BTreeMap::new(),
+                    voice: None,
                 },
             )
             .node(
@@ -910,6 +933,8 @@ fn p0_2_load_reconstructs_resting_say_menu_and_implicit_end_frames() {
                     speaker: None,
                     face: None,
                     text: i.intern("txt.after"),
+                    args: std::collections::BTreeMap::new(),
+                    voice: None,
                 },
             )
             .build()
@@ -1010,6 +1035,8 @@ fn p0_4_fresh_engine_refuses_profile_overwrite_until_loaded_and_attach_resets_fl
                     speaker: None,
                     face: None,
                     text: i.intern("t1"),
+                    args: std::collections::BTreeMap::new(),
+                    voice: None,
                 },
             )
             .node(i.intern("n3"), Instruction::End)
@@ -1126,6 +1153,8 @@ fn p0_8_panicking_minigame_factory_and_step_restore_mode_and_state() {
                 speaker: None,
                 face: None,
                 text: i.intern("t1"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(
@@ -1134,6 +1163,8 @@ fn p0_8_panicking_minigame_factory_and_step_restore_mode_and_state() {
                 speaker: None,
                 face: None,
                 text: i.intern("t2"),
+                args: std::collections::BTreeMap::new(),
+                voice: None,
             },
         )
         .node(i.intern("n_end"), Instruction::End)
