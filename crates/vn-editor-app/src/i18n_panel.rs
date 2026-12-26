@@ -1,5 +1,6 @@
 //! Virtualized multilingual localization table panel supporting arbitrary BCP-47 locales
-//! (Arabic RTL, English, French, Simplified/Traditional Chinese, Japanese, Korean, Russian, etc.).
+//! (Arabic RTL, English, French, Simplified/Traditional Chinese, Japanese, Korean, Russian, etc.)
+//! plus lossless CSV and JSON round-trip export/import.
 
 use egui::{Align, Color32, Layout, Ui};
 use egui_extras::{Column, TableBuilder};
@@ -22,10 +23,10 @@ impl I18nPanelState {
     pub fn show(&mut self, ui: &mut Ui, ws: &mut Workspace, status_msg: &mut String) -> bool {
         let mut changed = false;
 
-        // Top toolbar: search, filters, add locale, add key.
+        // Top toolbar: search, filters, add locale, add key, CSV/JSON round-trip.
         ui.horizontal_wrapped(|ui| {
             ui.label("Search:");
-            ui.add(egui::TextEdit::singleline(&mut self.filter.query).desired_width(180.0));
+            ui.add(egui::TextEdit::singleline(&mut self.filter.query).desired_width(160.0));
             ui.checkbox(&mut self.filter.only_missing, "Missing only");
             ui.checkbox(
                 &mut self.filter.only_placeholder_errors,
@@ -37,7 +38,7 @@ impl I18nPanelState {
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_locale)
                     .hint_text("fr, zh-Hans, ja...")
-                    .desired_width(120.0),
+                    .desired_width(105.0),
             );
             if ui.button("+ Locale").clicked() && !self.new_locale.trim().is_empty() {
                 let code = self.new_locale.trim().to_string();
@@ -57,7 +58,7 @@ impl I18nPanelState {
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_key)
                     .hint_text("menu.start")
-                    .desired_width(130.0),
+                    .desired_width(115.0),
             );
             if ui.button("+ Key").clicked() && !self.new_key.trim().is_empty() {
                 let key = self.new_key.trim().to_string();
@@ -73,6 +74,85 @@ impl I18nPanelState {
                     *status_msg = format!("Added key '{key}'");
                     self.new_key.clear();
                     changed = true;
+                }
+            }
+
+            ui.separator();
+            if ui.button("Export CSV...").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("translations.csv")
+                    .add_filter("CSV", &["csv"])
+                    .save_file()
+                {
+                    let csv = ws.i18n().export_csv();
+                    match vn_tools::write_atomic_bytes(&path, csv.as_bytes()) {
+                        Ok(()) => *status_msg = format!("Exported CSV to {}", path.display()),
+                        Err(e) => *status_msg = format!("CSV export failed: {e}"),
+                    }
+                }
+            }
+            if ui.button("Import CSV...").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("CSV", &["csv"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|raw| ws.i18n_mut().import_csv(&raw).map_err(|e| e.to_string()))
+                    {
+                        Ok(rep) => {
+                            changed = true;
+                            *status_msg = format!(
+                                "CSV imported: {} updated, {} unchanged, {} missing key(s), {} extra key(s), {} warning(s)",
+                                rep.updated_cells,
+                                rep.unchanged_cells,
+                                rep.missing_keys.len(),
+                                rep.extra_keys.len(),
+                                rep.placeholder_warnings.len()
+                            );
+                        }
+                        Err(e) => *status_msg = format!("CSV import failed: {e}"),
+                    }
+                }
+            }
+            if ui.button("Export JSON...").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("translations.json")
+                    .add_filter("JSON", &["json"])
+                    .save_file()
+                {
+                    let json = ws.i18n().export_bundle_json();
+                    match vn_tools::write_json_atomic(&path, &json) {
+                        Ok(()) => *status_msg = format!("Exported JSON to {}", path.display()),
+                        Err(e) => *status_msg = format!("JSON export failed: {e}"),
+                    }
+                }
+            }
+            if ui.button("Import JSON...").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|raw| {
+                            ws.i18n_mut()
+                                .import_bundle_json(&raw)
+                                .map_err(|e| e.to_string())
+                        }) {
+                        Ok(rep) => {
+                            changed = true;
+                            *status_msg = format!(
+                                "JSON imported: {} updated, {} unchanged, {} missing key(s), {} extra key(s), {} warning(s)",
+                                rep.updated_cells,
+                                rep.unchanged_cells,
+                                rep.missing_keys.len(),
+                                rep.extra_keys.len(),
+                                rep.placeholder_warnings.len()
+                            );
+                        }
+                        Err(e) => *status_msg = format!("JSON import failed: {e}"),
+                    }
                 }
             }
         });

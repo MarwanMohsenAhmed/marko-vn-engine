@@ -1,7 +1,8 @@
 //! Headless project workspace wrapping `vn-tools` validation, compilation,
-//! asset packing, multilingual `I18nDoc`, text file buffers, and authoring undo/redo.
+//! project creation, asset packing, multilingual `I18nDoc`, text file buffers,
+//! and authoring undo/redo.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -12,25 +13,42 @@ use vn_tools::{
 };
 
 use crate::graph_doc::GraphDoc;
-use crate::i18n_doc::I18nDoc;
+use crate::i18n_doc::{is_valid_locale_tag, I18nDoc};
+use crate::ui_doc::{ThemeDoc, UiDoc};
 use crate::undo::{EditorCommand, UndoStack};
 
-/// Errors produced by `vn-editor-core` workspace operations.
+/// Errors produced by `vn-editor-core` workspace, import, and export operations.
 #[derive(Debug)]
 pub enum EditorError {
-    /// Filesystem I/O failure.
+    /// Filesystem I/O or path-jail failure.
     Io {
         /// Affected path.
         path: PathBuf,
         /// Error details.
         message: String,
     },
-    /// Project manifest or JSON parsing error.
+    /// Project manifest, CSV, or JSON parsing error.
     Parse(String),
     /// Validation or compilation failed with structured diagnostics.
     Validation(Diagnostics),
     /// Requested locale code is invalid or unsafe as a filename.
     InvalidLocale(String),
+    /// Target directory for project creation is non-empty and `overwrite` was `false`.
+    TargetNotEmpty(PathBuf),
+    /// Requested export target is not supported (no fake/empty shell produced).
+    UnsupportedExport {
+        /// Target platform identifier (e.g. `"web"`, `"android"`).
+        target: &'static str,
+        /// Honest explanation of why the target is unsupported.
+        reason: String,
+    },
+    /// Invoking `cargo build` or packaging a standalone executable failed.
+    ExportBuildFailed {
+        /// Detailed build/packaging failure reason (including stderr when available).
+        message: String,
+    },
+    /// Imported asset failed type, header, size, dimension, or path-jail validation.
+    InvalidAsset(String),
 }
 
 impl fmt::Display for EditorError {
@@ -40,11 +58,51 @@ impl fmt::Display for EditorError {
             Self::Parse(msg) => write!(f, "parse error: {msg}"),
             Self::Validation(diags) => write!(f, "{}", diags.to_human_string()),
             Self::InvalidLocale(code) => write!(f, "invalid locale tag: '{code}'"),
+            Self::TargetNotEmpty(path) => write!(
+                f,
+                "target directory '{}' is not empty (pass overwrite=true to replace)",
+                path.display()
+            ),
+            Self::UnsupportedExport { target, reason } => {
+                write!(f, "unsupported export target '{target}': {reason}")
+            }
+            Self::ExportBuildFailed { message } => write!(f, "export build failed: {message}"),
+            Self::InvalidAsset(msg) => write!(f, "invalid asset: {msg}"),
         }
     }
 }
 
 impl std::error::Error for EditorError {}
+
+/// Configuration for creating a new Marko VN project via [`Workspace::create`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewProjectOptions {
+    /// Stable project identifier (ASCII letters, digits, `_`, `-`).
+    pub game_id: String,
+    /// Display title written into the starter `game.title` localization key.
+    pub title: String,
+    /// Primary fallback locale (e.g. `"en"`, `"ar"`, `"ja"`).
+    pub default_locale: String,
+    /// Optional additional starter locales (each receives complete starter keys).
+    pub extra_locales: Vec<String>,
+    /// When `true`, writes a starter `graph.json` instead of `story.json`.
+    pub use_graph_file: bool,
+    /// Must be `true` to initialize inside a non-empty existing directory.
+    pub overwrite: bool,
+}
+
+impl Default for NewProjectOptions {
+    fn default() -> Self {
+        Self {
+            game_id: "my_vn_project".to_string(),
+            title: "My Visual Novel".to_string(),
+            default_locale: "en".to_string(),
+            extra_locales: Vec::new(),
+            use_graph_file: false,
+            overwrite: false,
+        }
+    }
+}
 
 /// High-level summary extracted from `project.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,12 +142,220 @@ pub struct Workspace {
     i18n: I18nDoc,
     graph: GraphDoc,
     text_buffers: BTreeMap<String, String>,
-    dirty_buffers: std::collections::BTreeSet<String>,
+    dirty_buffers: BTreeSet<String>,
     diagnostics: Diagnostics,
     undo: UndoStack,
 }
 
 impl Workspace {
+    /// Creates a new, valid, compilable Marko VN project skeleton inside `target_dir`
+    /// and opens it ready to edit.
+    ///
+    /// Enforces Phase A path-jail rules:
+    /// - Rejects symlinked `target_dir` or any symlinked subdirectory escaping `target_dir`.
+    /// - Rejects unsafe `game_id` or invalid BCP-47 locale tags.
+    /// - Refuses a non-empty `target_dir` unless `opts.overwrite` is `true`.
+    pub fn create(
+        target_dir: impl Into<PathBuf>,
+        opts: &NewProjectOptions,
+    ) -> Result<Self, EditorError> {
+        let root = target_dir.into();
+        let game_id = opts.game_id.trim();
+        validate_safe_filename_stem(game_id)?;
+        if !game_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(EditorError::Parse(format!(
+                "game_id '{game_id}' must contain only ASCII letters, digits, '_', or '-'"
+            )));
+        }
+
+        let default_locale = opts.default_locale.trim();
+        if !is_valid_locale_tag(default_locale) {
+            return Err(EditorError::InvalidLocale(opts.default_locale.clone()));
+        }
+
+        let mut locales = vec![default_locale.to_string()];
+        let mut seen = BTreeSet::new();
+        seen.insert(default_locale.to_string());
+        for extra in &opts.extra_locales {
+            let trimmed = extra.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !is_valid_locale_tag(trimmed) {
+                return Err(EditorError::InvalidLocale(extra.clone()));
+            }
+            if seen.insert(trimmed.to_string()) {
+                locales.push(trimmed.to_string());
+            }
+        }
+
+        // Reject symlinked target_dir before creating or writing anything.
+        if let Ok(meta) = std::fs::symlink_metadata(&root) {
+            if meta.file_type().is_symlink() {
+                return Err(EditorError::Io {
+                    path: root,
+                    message: "refusing to create project inside a symlinked directory".to_string(),
+                });
+            }
+            if !meta.is_dir() {
+                return Err(EditorError::Io {
+                    path: root,
+                    message: "target path exists and is not a directory".to_string(),
+                });
+            }
+            let has_entries = std::fs::read_dir(&root)
+                .map_err(|e| EditorError::Io {
+                    path: root.clone(),
+                    message: e.to_string(),
+                })?
+                .next()
+                .is_some();
+            if has_entries && !opts.overwrite {
+                return Err(EditorError::TargetNotEmpty(root));
+            }
+        } else {
+            std::fs::create_dir_all(&root).map_err(|e| EditorError::Io {
+                path: root.clone(),
+                message: e.to_string(),
+            })?;
+        }
+
+        // Verify subdirectories are path-jailed inside `root`.
+        for sub in ["i18n", "assets", "catalogs", "ui", "ui/screens", "scripts"] {
+            let dir = resolve_safe_relative_path(&root, sub).map_err(|e| EditorError::Io {
+                path: root.join(sub),
+                message: format!("unsafe project subdirectory '{sub}': {e}"),
+            })?;
+            std::fs::create_dir_all(&dir).map_err(|e| EditorError::Io {
+                path: dir,
+                message: e.to_string(),
+            })?;
+        }
+
+        let story_rel = if opts.use_graph_file {
+            "graph.json"
+        } else {
+            "story.json"
+        };
+        let story_key = if opts.use_graph_file {
+            "graph_file"
+        } else {
+            "story_file"
+        };
+
+        // 1. project.json
+        let mut project_json = String::from("{\n  \"format_version\": 1,\n  \"game_id\": ");
+        write_json_str(&mut project_json, game_id);
+        project_json
+            .push_str(",\n  \"title_key\": \"game.title\",\n  \"entry_label\": \"start\",\n  ");
+        write_json_str(&mut project_json, story_key);
+        project_json.push_str(": ");
+        write_json_str(&mut project_json, story_rel);
+        project_json
+            .push_str(",\n  \"vars\": {\n    \"player_name\": \"Player\"\n  },\n  \"locales\": [");
+        for (i, loc) in locales.iter().enumerate() {
+            if i > 0 {
+                project_json.push_str(", ");
+            }
+            write_json_str(&mut project_json, loc);
+        }
+        project_json.push_str("],\n  \"default_locale\": ");
+        write_json_str(&mut project_json, default_locale);
+        project_json.push_str(",\n  \"asset_root\": \"assets\"\n}\n");
+        write_jailed_file(&root, "project.json", project_json.as_bytes())?;
+
+        // 2. story.json or graph.json
+        let story_content = if opts.use_graph_file {
+            starter_graph_json()
+        } else {
+            starter_story_json()
+        };
+        write_jailed_file(&root, story_rel, story_content.as_bytes())?;
+
+        // 3. i18n/<locale>.json for every declared locale
+        let title_str = if opts.title.trim().is_empty() {
+            game_id
+        } else {
+            opts.title.trim()
+        };
+        for loc in &locales {
+            let mut i18n_json = String::from("{\n");
+            let pairs = [
+                ("actor.narrator.name", "Narrator"),
+                ("game.title", title_str),
+                ("story.choice.explore", "Look around"),
+                ("story.choice.finish", "End scene"),
+                ("story.choice.prompt", "What would you like to do?"),
+                (
+                    "story.explore.line",
+                    "Everything is quiet and ready for your story.",
+                ),
+                (
+                    "story.welcome",
+                    "Welcome to your new visual novel, {player}!",
+                ),
+            ];
+            for (i, (k, v)) in pairs.iter().enumerate() {
+                i18n_json.push_str("  ");
+                write_json_str(&mut i18n_json, k);
+                i18n_json.push_str(": ");
+                write_json_str(&mut i18n_json, v);
+                if i + 1 < pairs.len() {
+                    i18n_json.push(',');
+                }
+                i18n_json.push('\n');
+            }
+            i18n_json.push_str("}\n");
+            write_jailed_file(&root, &format!("i18n/{loc}.json"), i18n_json.as_bytes())?;
+        }
+
+        // 4. assets/assets.json
+        write_jailed_file(&root, "assets/assets.json", b"{\n  \"assets\": []\n}\n")?;
+
+        // 5. catalogs/*.json
+        write_jailed_file(&root, "catalogs/actors.json", b"{\n  \"actors\": []\n}\n")?;
+        write_jailed_file(
+            &root,
+            "catalogs/world.json",
+            b"{\n  \"locations\": [],\n  \"schedules\": [],\n  \"quests\": [],\n  \"triggers\": [],\n  \"clues\": []\n}\n",
+        )?;
+        write_jailed_file(
+            &root,
+            "catalogs/sim.json",
+            b"{\n  \"currencies\": [],\n  \"items\": [],\n  \"shops\": [],\n  \"recipes\": [],\n  \"loot_tables\": []\n}\n",
+        )?;
+        write_jailed_file(
+            &root,
+            "catalogs/achievements.json",
+            b"{\n  \"achievements\": []\n}\n",
+        )?;
+
+        // 6. ui/theme.json & ui/screens/dialogue.json
+        write_jailed_file(
+            &root,
+            "ui/theme.json",
+            ThemeDoc::default().to_json().as_bytes(),
+        )?;
+        write_jailed_file(
+            &root,
+            "ui/screens/dialogue.json",
+            UiDoc::default_dialogue_screen().to_json().as_bytes(),
+        )?;
+
+        // 7. scripts/sample.rhai
+        let starter_script = concat!(
+            "// Deterministic integer-only Rhai starter script.\n",
+            "let roll = rng_range(1, 6);\n",
+            "roll\n"
+        );
+        write_jailed_file(&root, "scripts/sample.rhai", starter_script.as_bytes())?;
+
+        Self::open(root)
+    }
+
     /// Opens an existing `vn-tools` project directory and loads its metadata,
     /// multilingual i18n catalogs, and initial validation diagnostics.
     pub fn open(project_dir: impl Into<PathBuf>) -> Result<Self, EditorError> {
@@ -188,7 +454,7 @@ impl Workspace {
             i18n,
             graph,
             text_buffers,
-            dirty_buffers: std::collections::BTreeSet::new(),
+            dirty_buffers: BTreeSet::new(),
             diagnostics,
             undo: UndoStack::default(),
         })
@@ -210,6 +476,11 @@ impl Workspace {
     #[must_use]
     pub const fn i18n(&self) -> &I18nDoc {
         &self.i18n
+    }
+
+    /// Mutable access to the multilingual localization document (e.g. for bulk CSV/JSON import).
+    pub fn i18n_mut(&mut self) -> &mut I18nDoc {
+        &mut self.i18n
     }
 
     /// Read-only access to the visual story graph document.
@@ -286,11 +557,7 @@ impl Workspace {
     /// and adds it via undoable [`EditorCommand::AddLocale`].
     pub fn add_locale(&mut self, raw_code: &str) -> Result<bool, EditorError> {
         let code = raw_code.trim();
-        let valid = !code.is_empty()
-            && code
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !valid {
+        if !is_valid_locale_tag(code) {
             return Err(EditorError::InvalidLocale(raw_code.to_string()));
         }
         if self.i18n.locales().iter().any(|l| l == code) {
@@ -469,9 +736,112 @@ impl Workspace {
     }
 }
 
+fn write_jailed_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), EditorError> {
+    let target = resolve_safe_relative_path(root, rel).map_err(|e| EditorError::Io {
+        path: root.join(rel),
+        message: format!("unsafe project file path '{rel}': {e}"),
+    })?;
+    write_atomic_bytes(&target, bytes).map_err(|e| EditorError::Io {
+        path: target,
+        message: e.to_string(),
+    })
+}
+
+fn starter_story_json() -> String {
+    r#"{
+  "labels": {
+    "start": "n_welcome",
+    "explore": "n_explore",
+    "finish": "n_end"
+  },
+  "nodes": [
+    {
+      "id": "n_welcome",
+      "kind": "say",
+      "speaker": "actor.narrator.name",
+      "text": "story.welcome",
+      "args": {
+        "player": "player_name"
+      }
+    },
+    {
+      "id": "n_choice",
+      "kind": "menu",
+      "text": "story.choice.prompt",
+      "options": [
+        {
+          "label_key": "story.choice.explore",
+          "target": "explore"
+        },
+        {
+          "label_key": "story.choice.finish",
+          "target": "finish"
+        }
+      ]
+    },
+    {
+      "id": "n_explore",
+      "kind": "say",
+      "speaker": "actor.narrator.name",
+      "text": "story.explore.line"
+    },
+    {
+      "id": "n_end",
+      "kind": "end"
+    }
+  ]
+}
+"#
+    .to_string()
+}
+
+fn starter_graph_json() -> String {
+    r#"{
+  "labels": {
+    "start": "n_welcome",
+    "explore": "n_explore",
+    "finish": "n_end"
+  },
+  "nodes": [
+    {
+      "id": "n_welcome",
+      "kind": "say",
+      "speaker": "actor.narrator.name",
+      "text": "story.welcome",
+      "args": {
+        "player": "player_name"
+      }
+    },
+    {
+      "id": "n_choice",
+      "kind": "menu",
+      "text": "story.choice.prompt"
+    },
+    {
+      "id": "n_explore",
+      "kind": "say",
+      "speaker": "actor.narrator.name",
+      "text": "story.explore.line"
+    },
+    {
+      "id": "n_end",
+      "kind": "end"
+    }
+  ],
+  "edges": [
+    { "from": "n_welcome", "from_port": "next", "to": "n_choice", "to_port": "in" },
+    { "from": "n_choice", "from_port": "option", "to": "n_explore", "to_port": "in", "label_key": "story.choice.explore" },
+    { "from": "n_choice", "from_port": "option", "to": "n_end", "to_port": "in", "label_key": "story.choice.finish" },
+    { "from": "n_explore", "from_port": "next", "to": "n_end", "to_port": "in" }
+  ]
+}
+"#
+    .to_string()
+}
+
 /// Validates that `stem` is a safe single filename component (no path separators,
 /// traversal segments, NUL bytes, or Windows drive prefixes).
-fn validate_safe_filename_stem(stem: &str) -> Result<(), EditorError> {
+pub(crate) fn validate_safe_filename_stem(stem: &str) -> Result<(), EditorError> {
     if stem.is_empty()
         || stem == "."
         || stem == ".."
@@ -481,7 +851,7 @@ fn validate_safe_filename_stem(stem: &str) -> Result<(), EditorError> {
         || stem.contains(':')
     {
         return Err(EditorError::Parse(format!(
-            "unsafe game_id '{stem}' for output filenames"
+            "unsafe identifier '{stem}' for output filenames"
         )));
     }
     Ok(())

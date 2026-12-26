@@ -4,9 +4,12 @@
 //! scaled device-frame canvas so layout math, RTL/LTR mirroring, and text alignment
 //! match standalone `vn-app` with zero divergence.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect as EguiRect, Sense, Stroke, StrokeKind, Ui,
-    Vec2,
+    Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect as EguiRect, Sense, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use vn_editor_core::{
     PlaySession, ScreenTemplate, ThemeDoc, UiDoc, UiNodeDoc, UiSizeMode, Workspace, WIDGET_KINDS,
@@ -67,6 +70,7 @@ pub struct UiDesignerPanel {
     dir_mode: DirMode,
     loaded_project: String,
     drag_resize_origin: Option<(f32, f32)>,
+    textures: BTreeMap<String, Option<TextureHandle>>,
 }
 
 impl Default for UiDesignerPanel {
@@ -80,6 +84,7 @@ impl Default for UiDesignerPanel {
             dir_mode: DirMode::Auto,
             loaded_project: String::new(),
             drag_resize_origin: None,
+            textures: BTreeMap::new(),
         }
     }
 }
@@ -88,6 +93,23 @@ impl UiDesignerPanel {
     /// Resets cached screen state when switching projects.
     pub fn reset(&mut self) {
         self.loaded_project.clear();
+        self.textures.clear();
+    }
+
+    fn resolve_texture(
+        &mut self,
+        ctx: &egui::Context,
+        project_root: &Path,
+        asset_id: &str,
+    ) -> Option<&TextureHandle> {
+        if asset_id.is_empty() {
+            return None;
+        }
+        if !self.textures.contains_key(asset_id) {
+            let handle = load_project_image_texture(ctx, project_root, asset_id, "ui_img");
+            self.textures.insert(asset_id.to_string(), handle);
+        }
+        self.textures.get(asset_id).and_then(Option::as_ref)
     }
 
     fn ensure_loaded(&mut self, ws: &Workspace) {
@@ -297,8 +319,15 @@ impl UiDesignerPanel {
                 let painter = ui.painter_at(canvas_rect);
                 painter.rect_filled(canvas_rect, CornerRadius::ZERO, to_egui_color(clear_col));
 
+                let project_root = ws.root().to_path_buf();
+                let egui_ctx = ui.ctx().clone();
                 for cmd in &cmds {
-                    paint_draw_cmd(&painter, canvas_rect.min, scale, cmd);
+                    if let DrawCmd::Image { asset, .. } = cmd {
+                        let _ = self.resolve_texture(&egui_ctx, &project_root, asset);
+                    }
+                }
+                for cmd in &cmds {
+                    paint_draw_cmd(&painter, canvas_rect.min, scale, cmd, &self.textures);
                 }
 
                 // Device frame border.
@@ -595,7 +624,13 @@ fn to_egui_rect(origin: Pos2, scale: f32, r: vn_ui::Rect) -> EguiRect {
     )
 }
 
-fn paint_draw_cmd(painter: &egui::Painter, origin: Pos2, scale: f32, cmd: &DrawCmd) {
+fn paint_draw_cmd(
+    painter: &egui::Painter,
+    origin: Pos2,
+    scale: f32,
+    cmd: &DrawCmd,
+    textures: &BTreeMap<String, Option<TextureHandle>>,
+) {
     match cmd {
         DrawCmd::PushClip { .. } | DrawCmd::PopClip => {}
         DrawCmd::Rect {
@@ -618,16 +653,38 @@ fn paint_draw_cmd(painter: &egui::Painter, origin: Pos2, scale: f32, cmd: &DrawC
                 );
             }
         }
-        DrawCmd::Image { asset, rect, .. } => {
+        DrawCmd::Image {
+            asset,
+            rect,
+            opacity,
+            ..
+        } => {
             let er = to_egui_rect(origin, scale, *rect);
-            painter.rect_filled(er, CornerRadius::same(4), Color32::from_rgb(55, 65, 80));
-            painter.text(
-                er.center(),
-                Align2::CENTER_CENTER,
-                if asset.is_empty() { "[image]" } else { asset },
-                FontId::proportional((14.0 * scale).max(8.0)),
-                Color32::LIGHT_GRAY,
-            );
+            if let Some(Some(tex)) = textures.get(asset) {
+                let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let tint = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+                let uv = EguiRect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+                painter.image(tex.id(), er, uv, tint);
+            } else {
+                painter.rect_stroke(
+                    er,
+                    CornerRadius::same(2),
+                    Stroke::new(1.5, Color32::from_rgb(220, 90, 90)),
+                    StrokeKind::Inside,
+                );
+                let msg = if asset.is_empty() {
+                    "Unset image asset".to_string()
+                } else {
+                    format!("Missing asset: {asset}")
+                };
+                painter.text(
+                    er.center(),
+                    Align2::CENTER_CENTER,
+                    msg,
+                    FontId::proportional((12.0 * scale).max(8.0)),
+                    Color32::from_rgb(235, 130, 130),
+                );
+            }
         }
         DrawCmd::Text {
             text,
@@ -669,6 +726,23 @@ fn paint_draw_cmd(painter: &egui::Painter, origin: Pos2, scale: f32, cmd: &DrawC
             painter.circle_filled(p, (size * scale * 0.4).max(2.0), to_egui_color(*color));
         }
     }
+}
+
+fn load_project_image_texture(
+    ctx: &egui::Context,
+    project_root: &Path,
+    asset_id: &str,
+    prefix: &str,
+) -> Option<TextureHandle> {
+    let by_id = vn_player::load_safe_audio_asset_map(project_root);
+    let path = by_id.get(asset_id)?;
+    let bytes = std::fs::read(path).ok()?;
+    let decoded = vn_media::decode_image(asset_id, &bytes).ok()?;
+    let img = ColorImage::from_rgba_unmultiplied(
+        [decoded.width as usize, decoded.height as usize],
+        &decoded.rgba,
+    );
+    Some(ctx.load_texture(format!("{prefix}_{asset_id}"), img, TextureOptions::LINEAR))
 }
 
 fn load_safe_theme(project_root: &std::path::Path) -> ThemeDoc {

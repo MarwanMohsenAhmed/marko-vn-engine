@@ -463,6 +463,7 @@ fn vnbundle_roundtrip_is_deterministic_same_hash_and_boots_engine() {
         achievements: &f.achievements,
         external_vars: &f.external_vars,
         required_effects: &f.required_effects,
+        builtin_effects: &[],
         i18n: Some(&f.i18n),
     };
 
@@ -553,6 +554,7 @@ fn hostile_vnbundle_truncated_bitflip_future_trailing_typed_errors_no_panic() {
         achievements: &f.achievements,
         external_vars: &f.external_vars,
         required_effects: &f.required_effects,
+        builtin_effects: &[],
         i18n: Some(&f.i18n),
     };
     let valid = encode_bundle(&spec).unwrap();

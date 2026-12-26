@@ -3835,14 +3835,10 @@ name = "vn-app"
 version = "0.1.0"
 dependencies = [
  "vn-audio",
- "vn-core",
- "vn-editor-core",
  "vn-gpu",
- "vn-i18n",
  "vn-media",
- "vn-runtime",
+ "vn-player",
  "vn-story",
- "vn-tools",
  "vn-ui",
  "winit",
 ]
@@ -3889,6 +3885,7 @@ dependencies = [
  "vn-gpu",
  "vn-i18n",
  "vn-media",
+ "vn-player",
  "vn-script",
  "vn-story",
  "vn-tools",
@@ -3903,6 +3900,7 @@ dependencies = [
  "vn-bundle",
  "vn-core",
  "vn-i18n",
+ "vn-player",
  "vn-runtime",
  "vn-script",
  "vn-sim",
@@ -3935,6 +3933,22 @@ version = "0.1.0"
 dependencies = [
  "image",
  "vn-bundle",
+]
+
+[[package]]
+name = "vn-player"
+version = "0.1.0"
+dependencies = [
+ "vn-bundle",
+ "vn-core",
+ "vn-i18n",
+ "vn-runtime",
+ "vn-script",
+ "vn-sim",
+ "vn-state",
+ "vn-story",
+ "vn-tools",
+ "vn-ui",
 ]
 
 [[package]]

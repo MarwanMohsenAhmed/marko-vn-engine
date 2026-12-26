@@ -1,7 +1,7 @@
 # Architecture
 
 This document defines the locked architecture of the **Marko VN Engine**
-across all **15 workspace crates** (`crates/*`). Changes go through
+across all **20 workspace crates** (`crates/*`). Changes go through
 design review first, then land here.
 
 ## Principles
@@ -40,7 +40,7 @@ design review first, then land here.
    story graph, expression, catalog, i18n key, asset budget, and staging
    invariant with file/line/column spans before runtime.
 
-## Workspace crates (15 crates, bottom to top)
+## Workspace crates (20 crates, bottom to top)
 
 ### Layer 0 — `std`-only leaf crates
 - **`vn-core`** — `Value` (including `Value::Id` and `FiniteF64`), `u32`
@@ -122,11 +122,69 @@ design review first, then land here.
   `--update-hashes`), span-tracking JSON parser, CFG staging scanner,
   decoded RGBA RAM budget checker, and deterministic playthrough runner.
 
+
+### Layer 5b — Sandboxed scripting & shared playback layer
+- **`vn-script`** (`vn-core`, `rhai` integer-only sandbox) — deterministic,
+  integer-only, OS/FS/clock-free Rhai script compiler and evaluator with
+  operation-count limits and transactional mutation buffers.
+- **`vn-player`** (`vn-core`, `vn-i18n`, `vn-state`, `vn-story`, `vn-sim`,
+  `vn-runtime`, `vn-bundle`, `vn-tools`, `vn-ui`, `vn-script`) — headless
+  shared playback engine (`PlaySession`), canonical `vn-ui` draw-list &
+  menu hit-testing, canonical deterministic `std.run_rhai` host bridge,
+  and path-jailed project/bundle asset loading. Zero GUI (`egui`/`winit`/
+  `wgpu`) dependencies and `#![forbid(unsafe_code)]`.
+
+### Layer 6 — Standalone player & desktop editor (strictly separated)
+- **`vn-app`** (`vn-player`, `vn-gpu`, `vn-media`, `vn-audio`, `vn-story`,
+  `vn-ui`, `winit`) — standalone desktop game player shell. Runs both
+  source projects (`project.json`) and exported build packages
+  (`.vnbundle` + `.vnpak`). **MUST NEVER depend on `vn-editor-core` or
+  `vn-editor-app`.**
+- **`vn-editor-core`** (`vn-player`, `vn-core`, `vn-i18n`, `vn-state`,
+  `vn-story`, `vn-sim`, `vn-runtime`, `vn-bundle`, `vn-tools`, `vn-ui`,
+  `vn-script`) — headless, UI-agnostic authoring backend: `Workspace`
+  (`open`, `create`, `save_all`, undo/redo), multilingual `I18nDoc` with
+  CSV/JSON round-trip, `GraphDoc`, `UiDoc`, `CatalogsDoc`, path-jailed
+  asset import, weak-device budget gate, and Windows build packaging.
+- **`vn-editor-app`** (`vn-editor-core`, `vn-player`, `vn-gpu`, `vn-media`,
+  `vn-audio`, `vn-i18n`, `vn-script`, `vn-story`, `vn-tools`, `vn-ui`,
+  `eframe`/`egui`) — native docked desktop GUI editor consuming
+  `vn-editor-core` and sharing the exact same `vn-player` runtime/Rhai/
+  draw-list path as standalone `vn-app`.
+
+### Crate Dependency Direction (Godot/Unity-style separation)
+
+```text
+  vn-app (standalone player)          vn-editor-app (GUI editor)
+         │                                     │
+         │                                     ▼
+         │                            vn-editor-core (headless authoring)
+         │                                     │
+         └──────────────► vn-player ◄──────────┘
+                 (canonical PlaySession, Rhai host,
+                  vn-ui draw-list & menu hit-test)
+                              │
+                              ▼
+         vn-tools / vn-bundle / vn-runtime / vn-script / vn-ui / vn-i18n
+                              │
+                              ▼
+              vn-story / vn-actor / vn-world / vn-sim / vn-state
+                              │
+                              ▼
+                           vn-core
+```
+
+**Separation invariant:** `vn-app` has **zero** dependency edge (direct or
+transitive) to `vn-editor-core` or `vn-editor-app`. Both standalone
+playback (`vn-app`) and editor Play Mode preview (`vn-editor-app`) go
+through `vn-player`, guaranteeing identical runtime, Rhai, and `vn-ui`
+layout/draw behavior.
+
 ## Dependency rule
 
 A crate may depend only on crates in lower layers above. No cycles are
 permitted. Host game shells and the future desktop UI editor sit above
-these 15 crates and consume their public Rust APIs (documented per crate
+the lower engine layers and consume their public Rust APIs (documented per crate
 in `docs/api/`).
 
 ## Save & rollback invariants

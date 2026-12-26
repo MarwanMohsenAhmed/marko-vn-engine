@@ -2,11 +2,12 @@
 name = "vn-editor-core"
 version = "0.1.0"
 edition = "2021"
-description = "Headless, UI-agnostic editor backend for the Marko VN Engine (multilingual i18n, undo/redo, diagnostics, PlaySession)"
+description = "Headless, UI-agnostic editor backend for the Marko VN Engine (multilingual i18n, undo/redo, diagnostics, project creation, asset/i18n import-export)"
 
 [dependencies]
 vn-core = { path = "../vn-core" }
 vn-i18n = { path = "../vn-i18n" }
+vn-player = { path = "../vn-player" }
 vn-state = { path = "../vn-state" }
 vn-story = { path = "../vn-story" }
 vn-runtime = { path = "../vn-runtime" }

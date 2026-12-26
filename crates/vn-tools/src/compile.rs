@@ -9,8 +9,8 @@ use vn_actor::{
     ActorCatalog, ActorCatalogBuilder, ActorDef, LayerDef, OutfitDef, PoseDef, StatDef,
 };
 use vn_bundle::{
-    encode_bundle, write_bundle_file, BundleSpec, BundleWriteSummary, PakBuilder, PakSummary,
-    ProgramSource,
+    encode_bundle, write_bundle_file, BuiltinEffectBinding, BuiltinEffectKind, BundleSpec,
+    BundleWriteSummary, PakBuilder, PakSummary, ProgramSource,
 };
 use vn_core::{
     BinOp, BuiltinFn, Expr, Id, Interner, NodeKind, StateHasher, UnaryOp, Value, VarLookup,
@@ -192,6 +192,8 @@ pub struct CompiledProject {
     pub required_effects: Vec<Id>,
     /// Full manifest host effect declarations (including optional built-in bindings).
     pub effect_declarations: Vec<HostEffectDecl>,
+    /// Resolved interned built-in host effect bindings for `.vnbundle` packaging and boot.
+    pub builtin_effects: Vec<BuiltinEffectBinding>,
     /// Validated `vn-i18n` [`Localizer`].
     pub i18n: Localizer,
     /// Default locale tag from `project.json`.
@@ -240,6 +242,7 @@ impl CompiledProject {
             achievements: &self.achievements,
             external_vars: &self.external_vars,
             required_effects: &self.required_effects,
+            builtin_effects: &self.builtin_effects,
             i18n: Some(&self.i18n),
         }
     }
@@ -595,6 +598,9 @@ fn compile_loaded_project(
         asset_total_bytes: assets.total_bytes,
     };
 
+    let builtin_effects =
+        resolve_builtin_effect_bindings(&raw.manifest.required_effects, &interner);
+
     Some(CompiledProject {
         game_id: raw.manifest.game_id.clone(),
         interner,
@@ -608,6 +614,7 @@ fn compile_loaded_project(
         var_defaults,
         required_effects,
         effect_declarations: raw.manifest.required_effects.clone(),
+        builtin_effects,
         i18n,
         default_locale: raw.manifest.default_locale.clone(),
         voice_lines,
@@ -3411,4 +3418,138 @@ fn hash_achievements(achievements: &[AchievementDef]) -> u64 {
         }
     }
     h.finish()
+}
+
+fn resolve_builtin_effect_bindings(
+    decls: &[HostEffectDecl],
+    interner: &Interner,
+) -> Vec<BuiltinEffectBinding> {
+    let id = |s: &str| interner.get(s).unwrap_or(Id::INVALID);
+    let mut out = Vec::new();
+    for decl in decls {
+        let (Some(effect_id), Some(spec)) = (interner.get(&decl.id), &decl.builtin) else {
+            continue;
+        };
+        let kind = match spec {
+            BuiltinEffectSpec::GiveItem { item } => BuiltinEffectKind::GiveItem { item: id(item) },
+            BuiltinEffectSpec::GiveItemFixed { item, qty } => BuiltinEffectKind::GiveItemFixed {
+                item: id(item),
+                qty: *qty,
+            },
+            BuiltinEffectSpec::RemoveItem { item } => {
+                BuiltinEffectKind::RemoveItem { item: id(item) }
+            }
+            BuiltinEffectSpec::RemoveItemFixed { item, qty } => {
+                BuiltinEffectKind::RemoveItemFixed {
+                    item: id(item),
+                    qty: *qty,
+                }
+            }
+            BuiltinEffectSpec::AddCurrency { currency } => BuiltinEffectKind::AddCurrency {
+                currency: id(currency),
+            },
+            BuiltinEffectSpec::AddCurrencyFixed { currency, amount } => {
+                BuiltinEffectKind::AddCurrencyFixed {
+                    currency: id(currency),
+                    amount: *amount,
+                }
+            }
+            BuiltinEffectSpec::RemoveCurrency { currency } => BuiltinEffectKind::RemoveCurrency {
+                currency: id(currency),
+            },
+            BuiltinEffectSpec::RemoveCurrencyFixed { currency, amount } => {
+                BuiltinEffectKind::RemoveCurrencyFixed {
+                    currency: id(currency),
+                    amount: *amount,
+                }
+            }
+            BuiltinEffectSpec::SetActorStat { actor, stat } => BuiltinEffectKind::SetActorStat {
+                actor: id(actor),
+                stat: id(stat),
+            },
+            BuiltinEffectSpec::SetActorStatFixed { actor, stat, value } => {
+                BuiltinEffectKind::SetActorStatFixed {
+                    actor: id(actor),
+                    stat: id(stat),
+                    value: *value,
+                }
+            }
+            BuiltinEffectSpec::AddActorStat { actor, stat } => BuiltinEffectKind::AddActorStat {
+                actor: id(actor),
+                stat: id(stat),
+            },
+            BuiltinEffectSpec::AddActorStatFixed { actor, stat, delta } => {
+                BuiltinEffectKind::AddActorStatFixed {
+                    actor: id(actor),
+                    stat: id(stat),
+                    delta: *delta,
+                }
+            }
+            BuiltinEffectSpec::SetOutfit { actor } => {
+                BuiltinEffectKind::SetOutfit { actor: id(actor) }
+            }
+            BuiltinEffectSpec::SetOutfitFixed { actor, outfit } => {
+                BuiltinEffectKind::SetOutfitFixed {
+                    actor: id(actor),
+                    outfit: id(outfit),
+                }
+            }
+            BuiltinEffectSpec::SetPose { actor } => BuiltinEffectKind::SetPose { actor: id(actor) },
+            BuiltinEffectSpec::SetPoseFixed { actor, pose } => BuiltinEffectKind::SetPoseFixed {
+                actor: id(actor),
+                pose: id(pose),
+            },
+            BuiltinEffectSpec::SetActorLocation { actor } => {
+                BuiltinEffectKind::SetActorLocation { actor: id(actor) }
+            }
+            BuiltinEffectSpec::SetActorLocationFixed { actor, location } => {
+                BuiltinEffectKind::SetActorLocationFixed {
+                    actor: id(actor),
+                    location: location.as_deref().map(id),
+                }
+            }
+            BuiltinEffectSpec::AdvanceQuest { quest } => {
+                BuiltinEffectKind::AdvanceQuest { quest: id(quest) }
+            }
+            BuiltinEffectSpec::AdvanceQuestTo { quest, to_stage } => {
+                BuiltinEffectKind::AdvanceQuestTo {
+                    quest: id(quest),
+                    to_stage: id(to_stage),
+                }
+            }
+            BuiltinEffectSpec::Travel => BuiltinEffectKind::Travel,
+            BuiltinEffectSpec::TravelTo { to } => BuiltinEffectKind::TravelTo { to: id(to) },
+            BuiltinEffectSpec::RestockShop => BuiltinEffectKind::RestockShop,
+            BuiltinEffectSpec::RestockShopFixed { shop } => {
+                BuiltinEffectKind::RestockShopFixed { shop: id(shop) }
+            }
+            BuiltinEffectSpec::RollLoot => BuiltinEffectKind::RollLoot,
+            BuiltinEffectSpec::RollLootFixed { table } => {
+                BuiltinEffectKind::RollLootFixed { table: id(table) }
+            }
+            BuiltinEffectSpec::GrantBundle { grants } => BuiltinEffectKind::GrantBundle {
+                grants: grants
+                    .iter()
+                    .map(|g| match g {
+                        RawGrant::Currency { currency, amount } => Grant::Currency {
+                            currency: id(currency),
+                            amount: *amount,
+                        },
+                        RawGrant::Item { item, qty } => Grant::Item {
+                            item: id(item),
+                            qty: *qty,
+                        },
+                    })
+                    .collect(),
+            },
+            BuiltinEffectSpec::AdvanceClock => BuiltinEffectKind::AdvanceClock,
+            BuiltinEffectSpec::AdvanceClockFixed { minutes } => {
+                BuiltinEffectKind::AdvanceClockFixed { minutes: *minutes }
+            }
+        };
+        out.push(BuiltinEffectBinding { effect_id, kind });
+    }
+    out.sort_by_key(|b| b.effect_id);
+    out.dedup_by_key(|b| b.effect_id);
+    out
 }

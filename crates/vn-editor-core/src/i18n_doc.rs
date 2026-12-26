@@ -53,6 +53,23 @@ pub struct I18nRowSummary {
     pub filled_locales: usize,
 }
 
+/// Structured diff & validation summary returned by CSV and JSON translation imports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranslationImportReport {
+    /// Number of translation cells whose value changed or was newly populated.
+    pub updated_cells: usize,
+    /// Number of imported cells that already matched the existing value.
+    pub unchanged_cells: usize,
+    /// New locale tags added to the project during import.
+    pub added_locales: Vec<String>,
+    /// Keys existing in the project before import that were absent from the imported file.
+    pub missing_keys: Vec<String>,
+    /// Keys present in the imported file that did not exist in the project before import.
+    pub extra_keys: Vec<String>,
+    /// Non-fatal warnings (e.g. `{placeholder}` mismatches against `default_locale`).
+    pub placeholder_warnings: Vec<String>,
+}
+
 /// Editable in-memory multilingual string catalog for a project.
 ///
 /// Unlike a fixed AR/EN table, `I18nDoc` dynamically tracks any number of
@@ -455,6 +472,254 @@ impl I18nDoc {
         out
     }
 
+    /// Exports all keys and locales to deterministic RFC 4180 UTF-8 CSV (`key,<loc1>,<loc2>,...`).
+    ///
+    /// Preserves commas, quotes, newlines, Unicode text, and `{placeholder}` tokens losslessly.
+    #[must_use]
+    pub fn export_csv(&self) -> String {
+        let mut out = String::new();
+        write_csv_field(&mut out, "key");
+        for loc in &self.locales {
+            out.push(',');
+            write_csv_field(&mut out, loc);
+        }
+        out.push('\n');
+        for key in &self.all_keys {
+            write_csv_field(&mut out, key);
+            for loc in &self.locales {
+                out.push(',');
+                let val = self.get(key, loc).unwrap_or("");
+                write_csv_field(&mut out, val);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Imports translations from RFC 4180 UTF-8 CSV (`key,<loc1>,<loc2>,...`), reporting
+    /// updated/unchanged cells, added locales, missing project keys, extra imported keys,
+    /// and any `{placeholder}` mismatches against `default_locale`.
+    pub fn import_csv(&mut self, csv_text: &str) -> Result<TranslationImportReport, EditorError> {
+        let rows = parse_rfc4180_csv(csv_text)?;
+        let Some((header, data_rows)) = rows.split_first() else {
+            return Err(EditorError::Parse(
+                "CSV translation file is empty".to_string(),
+            ));
+        };
+        if header.len() < 2 || header[0].trim() != "key" {
+            return Err(EditorError::Parse(
+                "CSV header must start with `key` followed by at least one locale column"
+                    .to_string(),
+            ));
+        }
+
+        let mut col_locales = Vec::with_capacity(header.len() - 1);
+        for raw in &header[1..] {
+            let code = raw.trim();
+            if !is_valid_locale_tag(code) {
+                return Err(EditorError::InvalidLocale(raw.clone()));
+            }
+            col_locales.push(code.to_string());
+        }
+
+        let mut incoming: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (row_idx, row) in data_rows.iter().enumerate() {
+            if row.iter().all(|c| c.is_empty()) {
+                continue;
+            }
+            if row.len() != header.len() {
+                return Err(EditorError::Parse(format!(
+                    "CSV row {} has {} column(s), expected {}",
+                    row_idx + 2,
+                    row.len(),
+                    header.len()
+                )));
+            }
+            let key = row[0].trim();
+            if key.is_empty() {
+                return Err(EditorError::Parse(format!(
+                    "CSV row {} has an empty localization key",
+                    row_idx + 2
+                )));
+            }
+            for (ci, loc) in col_locales.iter().enumerate() {
+                let val = &row[ci + 1];
+                incoming
+                    .entry(loc.clone())
+                    .or_default()
+                    .insert(key.to_string(), val.clone());
+            }
+        }
+
+        Ok(self.apply_imported_tables(&col_locales, incoming))
+    }
+
+    /// Exports all locales into a single deterministic multilingual JSON bundle:
+    /// `{ "default_locale": "...", "locales": { "<loc>": { "<key>": "<val>" } } }`.
+    #[must_use]
+    pub fn export_bundle_json(&self) -> String {
+        let mut out = String::from("{\n  \"default_locale\": ");
+        write_json_str(&mut out, &self.default_locale);
+        out.push_str(",\n  \"locales\": {\n");
+        let loc_count = self.locales.len();
+        for (li, loc) in self.locales.iter().enumerate() {
+            out.push_str("    ");
+            write_json_str(&mut out, loc);
+            out.push_str(": {\n");
+            if let Some(entries) = self.tables.get(loc) {
+                let len = entries.len();
+                for (ki, (k, v)) in entries.iter().enumerate() {
+                    out.push_str("      ");
+                    write_json_str(&mut out, k);
+                    out.push_str(": ");
+                    write_json_str(&mut out, v);
+                    if ki + 1 < len {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+            }
+            out.push_str("    }");
+            if li + 1 < loc_count {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  }\n}\n");
+        out
+    }
+
+    /// Imports a multilingual JSON bundle produced by [`Self::export_bundle_json`].
+    pub fn import_bundle_json(
+        &mut self,
+        json_text: &str,
+    ) -> Result<TranslationImportReport, EditorError> {
+        let parsed = parse_json_bytes("translations.json", json_text.as_bytes())
+            .map_err(|d| EditorError::Parse(d.message))?;
+        let JsonValue::Object(root) = parsed.value else {
+            return Err(EditorError::Parse(
+                "translation JSON root must be an object".to_string(),
+            ));
+        };
+        let Some(locales_entry) = root.get("locales") else {
+            return Err(EditorError::Parse(
+                "translation JSON bundle must contain a `locales` object".to_string(),
+            ));
+        };
+        let JsonValue::Object(locales_obj) = &locales_entry.value.value else {
+            return Err(EditorError::Parse(
+                "`locales` field must be a JSON object mapping locale tags to key/value maps"
+                    .to_string(),
+            ));
+        };
+
+        let mut ordered_locales = Vec::new();
+        let mut incoming: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (loc_code, entry) in locales_obj {
+            if !is_valid_locale_tag(loc_code) {
+                return Err(EditorError::InvalidLocale(loc_code.clone()));
+            }
+            let JsonValue::Object(map) = &entry.value.value else {
+                return Err(EditorError::Parse(format!(
+                    "locale `{loc_code}` must map to a JSON object of string entries"
+                )));
+            };
+            ordered_locales.push(loc_code.clone());
+            let mut tbl = BTreeMap::new();
+            for (k, val_entry) in map {
+                match &val_entry.value.value {
+                    JsonValue::Str(s) => {
+                        tbl.insert(k.clone(), s.clone());
+                    }
+                    _ => {
+                        return Err(EditorError::Parse(format!(
+                            "locale `{loc_code}` key `{k}` must be a string"
+                        )));
+                    }
+                }
+            }
+            incoming.insert(loc_code.clone(), tbl);
+        }
+
+        Ok(self.apply_imported_tables(&ordered_locales, incoming))
+    }
+
+    /// Imports a single-locale flat JSON object (`{ "<key>": "<value>" }`) into `locale`.
+    pub fn import_locale_json(
+        &mut self,
+        locale: &str,
+        json_text: &str,
+    ) -> Result<TranslationImportReport, EditorError> {
+        let code = locale.trim();
+        if !is_valid_locale_tag(code) {
+            return Err(EditorError::InvalidLocale(locale.to_string()));
+        }
+        let table = parse_locale_table(&format!("{code}.json"), json_text.as_bytes())?;
+        let mut incoming = BTreeMap::new();
+        incoming.insert(code.to_string(), table);
+        Ok(self.apply_imported_tables(&[code.to_string()], incoming))
+    }
+
+    fn apply_imported_tables(
+        &mut self,
+        imported_locales: &[String],
+        incoming: BTreeMap<String, BTreeMap<String, String>>,
+    ) -> TranslationImportReport {
+        let existing_keys: BTreeSet<String> = self.all_keys.iter().cloned().collect();
+        let mut imported_keys: BTreeSet<String> = BTreeSet::new();
+        for tbl in incoming.values() {
+            for k in tbl.keys() {
+                imported_keys.insert(k.clone());
+            }
+        }
+
+        let missing_keys: Vec<String> = existing_keys.difference(&imported_keys).cloned().collect();
+        let extra_keys: Vec<String> = imported_keys.difference(&existing_keys).cloned().collect();
+
+        let mut report = TranslationImportReport {
+            missing_keys,
+            extra_keys,
+            ..TranslationImportReport::default()
+        };
+
+        for loc in imported_locales {
+            if !self.tables.contains_key(loc) && self.add_locale(loc) {
+                report.added_locales.push(loc.clone());
+            }
+        }
+
+        for (loc, tbl) in incoming {
+            let map = self.tables.entry(loc.clone()).or_default();
+            let mut loc_changed = false;
+            for (k, v) in tbl {
+                let prev = map.get(&k).map(String::as_str);
+                if prev == Some(v.as_str()) {
+                    report.unchanged_cells += 1;
+                } else {
+                    map.insert(k, v);
+                    report.updated_cells += 1;
+                    loc_changed = true;
+                }
+            }
+            if loc_changed {
+                self.dirty_locales.insert(loc);
+            }
+        }
+
+        self.rebuild_key_index();
+
+        for key in &imported_keys {
+            if self.row_status(key).status == I18nRowStatus::PlaceholderError {
+                report.placeholder_warnings.push(format!(
+                    "key `{key}` has placeholder mismatch or invalid syntax relative to `{}`",
+                    self.default_locale
+                ));
+            }
+        }
+
+        report
+    }
+
     fn rebuild_key_index(&mut self) {
         let mut set = BTreeSet::new();
         for map in self.tables.values() {
@@ -488,4 +753,87 @@ fn parse_locale_table(label: &str, bytes: &[u8]) -> Result<BTreeMap<String, Stri
         }
     }
     Ok(entries)
+}
+
+fn write_csv_field(out: &mut String, field: &str) {
+    let needs_quotes =
+        field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r');
+    if !needs_quotes {
+        out.push_str(field);
+        return;
+    }
+    out.push('"');
+    for ch in field.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+}
+
+fn parse_rfc4180_csv(raw: &str) -> Result<Vec<Vec<String>>, EditorError> {
+    let input = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut field_started = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else {
+            match ch {
+                '"' if !field_started => {
+                    in_quotes = true;
+                    field_started = true;
+                }
+                ',' => {
+                    row.push(std::mem::take(&mut field));
+                    field_started = false;
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                    field_started = false;
+                }
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                    field_started = false;
+                }
+                other => {
+                    field.push(other);
+                    field_started = true;
+                }
+            }
+        }
+    }
+    if in_quotes {
+        return Err(EditorError::Parse(
+            "unclosed quoted field in CSV translation file".to_string(),
+        ));
+    }
+    if field_started || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    Ok(rows)
 }

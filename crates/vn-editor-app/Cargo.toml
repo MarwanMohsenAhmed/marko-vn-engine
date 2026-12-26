@@ -10,6 +10,7 @@ vn-editor-core = { path = "../vn-editor-core" }
 vn-gpu = { path = "../vn-gpu" }
 vn-i18n = { path = "../vn-i18n" }
 vn-media = { path = "../vn-media" }
+vn-player = { path = "../vn-player" }
 vn-script = { path = "../vn-script" }
 vn-story = { path = "../vn-story" }
 vn-tools = { path = "../vn-tools" }

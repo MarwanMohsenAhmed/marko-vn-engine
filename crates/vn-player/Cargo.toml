@@ -1,0 +1,17 @@
+[package]
+name = "vn-player"
+version = "0.1.0"
+edition = "2021"
+description = "Shared headless playback session, canonical draw-list/hit-test path, and deterministic Rhai host bridge for both vn-app and vn-editor-core"
+
+[dependencies]
+vn-bundle = { path = "../vn-bundle" }
+vn-core = { path = "../vn-core" }
+vn-i18n = { path = "../vn-i18n" }
+vn-runtime = { path = "../vn-runtime" }
+vn-script = { path = "../vn-script" }
+vn-sim = { path = "../vn-sim" }
+vn-state = { path = "../vn-state" }
+vn-story = { path = "../vn-story" }
+vn-tools = { path = "../vn-tools" }
+vn-ui = { path = "../vn-ui" }

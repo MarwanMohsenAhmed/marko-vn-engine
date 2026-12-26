@@ -1,7 +1,13 @@
 //! Schema-driven Catalog Editors (`actors.json`, `world.json`, `sim.json`, `achievements.json`)
 //! including an interactive 6-layer doll preview & budget indicator (`Phase 6`).
 
-use egui::{Color32, CornerRadius, Rect, Stroke, StrokeKind, Ui, Vec2};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use egui::{
+    Color32, ColorImage, CornerRadius, Pos2, Rect, Stroke, StrokeKind, TextureHandle,
+    TextureOptions, Ui, Vec2,
+};
 use vn_editor_core::{CatalogsDoc, PlaySession, Workspace, MAX_DOLL_LAYERS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +26,7 @@ pub struct CatalogsPanel {
     selected_actor: usize,
     selected_outfit: usize,
     selected_pose: usize,
+    textures: BTreeMap<String, Option<TextureHandle>>,
 }
 
 impl Default for CatalogsPanel {
@@ -31,6 +38,7 @@ impl Default for CatalogsPanel {
             selected_actor: 0,
             selected_outfit: 0,
             selected_pose: 0,
+            textures: BTreeMap::new(),
         }
     }
 }
@@ -42,6 +50,7 @@ impl CatalogsPanel {
         self.selected_actor = 0;
         self.selected_outfit = 0;
         self.selected_pose = 0;
+        self.textures.clear();
     }
 
     fn ensure_loaded(&mut self, ws: &Workspace) {
@@ -218,44 +227,77 @@ impl CatalogsPanel {
                         format!("Doll layer stack: {count} / {MAX_DOLL_LAYERS} layers"),
                     );
 
-                    // Visual layered doll stack diagram.
+                    // Real composited doll layer preview (decoded via vn-media in z-order).
+                    let mut ordered_layers = outfit.layers.clone();
+                    ordered_layers.sort_by_key(|l| l.z);
+                    let project_root = ws.root().to_path_buf();
+                    let egui_ctx = ui.ctx().clone();
+                    for layer in &ordered_layers {
+                        if !self.textures.contains_key(&layer.asset) {
+                            let h = load_doll_texture(&egui_ctx, &project_root, &layer.asset);
+                            self.textures.insert(layer.asset.clone(), h);
+                        }
+                    }
+                    if let Some((_, passet)) = actor.poses.get(self.selected_pose) {
+                        if !self.textures.contains_key(passet) {
+                            let h = load_doll_texture(&egui_ctx, &project_root, passet);
+                            self.textures.insert(passet.clone(), h);
+                        }
+                    }
+
                     let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(280.0, 180.0), egui::Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(260.0, 260.0), egui::Sense::hover());
                     let painter = ui.painter_at(rect);
-                    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(36, 40, 48));
+                    painter.rect_filled(rect, CornerRadius::same(6), Color32::from_rgb(28, 30, 36));
                     painter.rect_stroke(
                         rect,
-                        CornerRadius::same(8),
-                        Stroke::new(1.0, Color32::from_gray(90)),
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, Color32::from_gray(85)),
                         StrokeKind::Inside,
                     );
-                    for (idx, layer) in outfit.layers.iter().enumerate() {
-                        let y = rect.bottom() - 28.0 - (idx as f32 * 24.0);
-                        let layer_rect = Rect::from_min_max(
-                            egui::pos2(rect.left() + 14.0, y),
-                            egui::pos2(rect.right() - 14.0, y + 20.0),
-                        );
-                        painter.rect_filled(
-                            layer_rect,
-                            CornerRadius::same(4),
-                            Color32::from_rgb(65 + (idx as u8 * 18) % 100, 110, 155),
-                        );
+                    let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+                    let mut drawn_any = false;
+                    for layer in &ordered_layers {
+                        if let Some(Some(tex)) = self.textures.get(&layer.asset) {
+                            painter.image(tex.id(), rect.shrink(6.0), uv, Color32::WHITE);
+                            drawn_any = true;
+                        }
+                    }
+                    if let Some((_, passet)) = actor.poses.get(self.selected_pose) {
+                        if let Some(Some(tex)) = self.textures.get(passet) {
+                            painter.image(tex.id(), rect.shrink(6.0), uv, Color32::WHITE);
+                            drawn_any = true;
+                        }
+                    }
+                    if !drawn_any {
                         painter.text(
-                            layer_rect.center(),
+                            rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            format!("z={} {} → {}", layer.z, layer.slot, layer.asset),
+                            "No decodable doll image files on disk",
                             egui::FontId::proportional(11.0),
-                            Color32::WHITE,
+                            Color32::from_rgb(235, 130, 130),
                         );
                     }
+                    for layer in &ordered_layers {
+                        let ok_tex = self.textures.get(&layer.asset).is_some_and(Option::is_some);
+                        let badge = if ok_tex { "OK" } else { "MISSING" };
+                        let col = if ok_tex {
+                            Color32::from_rgb(95, 200, 120)
+                        } else {
+                            Color32::from_rgb(235, 120, 120)
+                        };
+                        ui.horizontal(|ui| {
+                            ui.colored_label(col, format!("[{badge}]"));
+                            ui.monospace(format!(
+                                "z={} {} -> {}",
+                                layer.z, layer.slot, layer.asset
+                            ));
+                        });
+                    }
                     if let Some((pid, passet)) = actor.poses.get(self.selected_pose) {
-                        painter.text(
-                            egui::pos2(rect.center().x, rect.top() + 14.0),
-                            egui::Align2::CENTER_CENTER,
-                            format!("pose: {pid} ({passet})"),
-                            egui::FontId::proportional(11.0),
-                            Color32::LIGHT_GRAY,
-                        );
+                        let ok_tex = self.textures.get(passet).is_some_and(Option::is_some);
+                        let badge = if ok_tex { "OK" } else { "MISSING" };
+                        ui.monospace(format!("pose [{badge}]: {pid} ({passet})"));
                     }
                 }
                 if !actor.stats.is_empty() {
@@ -509,4 +551,23 @@ impl CatalogsPanel {
             }
         }
     }
+}
+
+fn load_doll_texture(
+    ctx: &egui::Context,
+    project_root: &Path,
+    asset_id: &str,
+) -> Option<TextureHandle> {
+    if asset_id.is_empty() {
+        return None;
+    }
+    let by_id = vn_player::load_safe_audio_asset_map(project_root);
+    let path = by_id.get(asset_id)?;
+    let bytes = std::fs::read(path).ok()?;
+    let decoded = vn_media::decode_image(asset_id, &bytes).ok()?;
+    let img = ColorImage::from_rgba_unmultiplied(
+        [decoded.width as usize, decoded.height as usize],
+        &decoded.rgba,
+    );
+    Some(ctx.load_texture(format!("doll_{asset_id}"), img, TextureOptions::LINEAR))
 }

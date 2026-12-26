@@ -126,3 +126,32 @@ jobs:
           test -s "$OUT/slice-voice-ar.csv"
           test -s "$OUT/slice-voice-en.csv"
           test -s "$OUT/slice-trace.json"
+
+  windows-artifacts:
+    name: Build Windows Artifacts (vn-tools, vn-app, vn-editor-app)
+    runs-on: windows-latest
+    steps:
+      - name: Preserve LF line endings on Windows
+        shell: bash
+        run: git config --global core.autocrlf input
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --locked -p vn-tools -p vn-app -p vn-editor-app
+      - name: Stage Windows artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = Join-Path $env:RUNNER_TEMP "windows-artifacts"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "target/release/vn-tools.exe" $out
+          Copy-Item "target/release/vn-app.exe" $out
+          Copy-Item "target/release/vn-editor-app.exe" $out
+          Copy-Item "README.md" $out
+          Compress-Archive -Path "$out/*" -DestinationPath "$env:RUNNER_TEMP/marko-vn-windows-x64.zip" -Force
+      - name: Upload Windows binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: marko-vn-windows-x64
+          path: ${{ runner.temp }}/marko-vn-windows-x64.zip

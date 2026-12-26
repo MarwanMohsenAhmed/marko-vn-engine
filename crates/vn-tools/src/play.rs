@@ -208,12 +208,7 @@ pub fn run_playthrough_with_options(
 #[must_use]
 pub fn build_builtin_host_registry(compiled: &CompiledProject) -> HostRegistry {
     let mut host_registry = HostRegistry::new();
-    let interner = &compiled.interner;
-    for decl in &compiled.effect_declarations {
-        if let (Some(effect_id), Some(spec)) = (interner.get(&decl.id), &decl.builtin) {
-            register_builtin(&mut host_registry, effect_id, spec, interner);
-        }
-    }
+    vn_bundle::register_builtin_effects(&compiled.builtin_effects, &mut host_registry);
     host_registry
 }
 

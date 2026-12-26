@@ -19,8 +19,9 @@ mod wire;
 
 pub use crate::bundle::{
     decode_bundle, encode_bundle, load_content_bundle, load_content_bundle_file, read_bundle_file,
-    write_bundle_file, BundleSpec, BundleWriteSummary, LoadedBundle, ProgramSource,
-    BUNDLE_FORMAT_VERSION, BUNDLE_HEADER_LEN, BUNDLE_MAGIC,
+    register_builtin_effects, write_bundle_file, BuiltinEffectBinding, BuiltinEffectKind,
+    BundleSpec, BundleWriteSummary, LoadedBundle, ProgramSource, BUNDLE_FORMAT_VERSION,
+    BUNDLE_HEADER_LEN, BUNDLE_MAGIC,
 };
 pub use crate::checksum::{fnv1a64, Fnv1a64, FNV1A64_OFFSET_BASIS, FNV1A64_PRIME};
 pub use crate::error::BundleError;

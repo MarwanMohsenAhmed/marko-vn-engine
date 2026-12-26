@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Margin, Stroke, Ui};
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
-use vn_editor_core::{EditorCommand, PlaySession, ProjectWatcher, Workspace};
+use vn_editor_core::{EditorCommand, NewProjectOptions, PlaySession, ProjectWatcher, Workspace};
 use vn_tools::Severity;
 
 use crate::assets_panel::AssetsPanel;
@@ -101,6 +101,35 @@ impl DockPreset {
     }
 }
 
+/// Modal state for the "New Project..." creation dialog.
+struct NewProjectDialog {
+    open: bool,
+    target_dir: String,
+    game_id: String,
+    title: String,
+    default_locale: String,
+    extra_locales: String,
+    use_graph_file: bool,
+    overwrite: bool,
+    error: Option<String>,
+}
+
+impl Default for NewProjectDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            target_dir: String::new(),
+            game_id: "my_vn_project".to_string(),
+            title: "My Visual Novel".to_string(),
+            default_locale: "en".to_string(),
+            extra_locales: String::new(),
+            use_graph_file: false,
+            overwrite: false,
+            error: None,
+        }
+    }
+}
+
 /// Top-level `eframe::App` state.
 pub struct EditorApp {
     dock: DockState<EditorTab>,
@@ -120,6 +149,7 @@ pub struct EditorApp {
     dbg_var_name: String,
     dbg_var_value: String,
     status_msg: String,
+    new_project_dialog: NewProjectDialog,
 }
 
 impl EditorApp {
@@ -153,6 +183,7 @@ impl EditorApp {
             status_msg: format!(
                 "Ready ({font_count} fallback font(s), {mode_label}) — open a project."
             ),
+            new_project_dialog: NewProjectDialog::default(),
         };
 
         // Auto-open CLI path or default showcase slice if present.
@@ -396,6 +427,11 @@ impl eframe::App for EditorApp {
             .show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
+                        if ui.button("New Project...").clicked() {
+                            ui.close();
+                            self.new_project_dialog.open = true;
+                            self.new_project_dialog.error = None;
+                        }
                         if ui.button("Open Project...").clicked() {
                             ui.close();
                             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -754,6 +790,104 @@ impl eframe::App for EditorApp {
         if i18n_changed {
             self.sync_localizer_to_play();
         }
+
+        if self.new_project_dialog.open {
+            let mut created_dir: Option<PathBuf> = None;
+            let mut open = self.new_project_dialog.open;
+            egui::Window::new("New Project")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Folder:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_project_dialog.target_dir)
+                                .desired_width(260.0),
+                        );
+                        if ui.button("Browse...").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.new_project_dialog.target_dir = dir.display().to_string();
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Game ID:");
+                        ui.text_edit_singleline(&mut self.new_project_dialog.game_id);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Title:");
+                        ui.text_edit_singleline(&mut self.new_project_dialog.title);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Default locale:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_project_dialog.default_locale)
+                                .desired_width(80.0),
+                        );
+                        ui.label("Extra locales (comma):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_project_dialog.extra_locales)
+                                .hint_text("ar, fr, ja")
+                                .desired_width(120.0),
+                        );
+                    });
+                    ui.checkbox(
+                        &mut self.new_project_dialog.use_graph_file,
+                        "Use visual graph.json instead of linear story.json",
+                    );
+                    ui.checkbox(
+                        &mut self.new_project_dialog.overwrite,
+                        "Allow overwriting a non-empty folder",
+                    );
+                    if let Some(err) = &self.new_project_dialog.error {
+                        ui.colored_label(theme::STATUS_ERR, err);
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Create & Open").clicked() {
+                            let target = self.new_project_dialog.target_dir.trim();
+                            if target.is_empty() {
+                                self.new_project_dialog.error =
+                                    Some("Choose a destination folder first.".to_string());
+                            } else {
+                                let extra_locales: Vec<String> = self
+                                    .new_project_dialog
+                                    .extra_locales
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                                    .collect();
+                                let opts = NewProjectOptions {
+                                    game_id: self.new_project_dialog.game_id.clone(),
+                                    title: self.new_project_dialog.title.clone(),
+                                    default_locale: self.new_project_dialog.default_locale.clone(),
+                                    extra_locales,
+                                    use_graph_file: self.new_project_dialog.use_graph_file,
+                                    overwrite: self.new_project_dialog.overwrite,
+                                };
+                                let dir = PathBuf::from(target);
+                                match Workspace::create(&dir, &opts) {
+                                    Ok(_) => {
+                                        created_dir = Some(dir);
+                                        self.new_project_dialog.error = None;
+                                    }
+                                    Err(e) => {
+                                        self.new_project_dialog.error = Some(e.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+            self.new_project_dialog.open = open;
+            if let Some(dir) = created_dir {
+                self.new_project_dialog.open = false;
+                self.open_project(dir);
+            }
+        }
+
         if let Some(node_name) = jump_to_node {
             if let Some(session) = &mut self.play_session {
                 match session.jump_to_node_name(&node_name) {
@@ -922,7 +1056,7 @@ impl TabViewer for EditorTabViewer<'_> {
                 }
             }
             EditorTab::Assets => {
-                if let Some(ws) = self.workspace.as_deref() {
+                if let Some(ws) = self.workspace.as_deref_mut() {
                     self.assets_panel.show(ui, ws, self.audio, self.status_msg);
                 } else {
                     ui.label("Open a project to inspect assets & export.");

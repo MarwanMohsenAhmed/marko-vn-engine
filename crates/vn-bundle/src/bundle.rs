@@ -21,7 +21,8 @@ use std::path::Path;
 use vn_actor::{ActorCatalog, ActorDef, LayerDef, OutfitDef, PoseDef, StatDef};
 use vn_core::{Id, Interner};
 use vn_i18n::{Catalog, Locale, Localizer};
-use vn_runtime::{AchievementDef, ContentBundle};
+use vn_runtime::host::builtin;
+use vn_runtime::{AchievementDef, ContentBundle, HostRegistry};
 use vn_sim::{
     CurrencyDef, Grant, ItemDef, LootEntry, LootReward, LootTableDef, RecipeCurrencyCost,
     RecipeDef, RecipeItem, ShopDef, ShopEntry, SimCatalog, SimCatalogBuilder, Stock,
@@ -43,7 +44,7 @@ use crate::wire::{write_atomic, Reader, Writer};
 pub const BUNDLE_MAGIC: [u8; 8] = *b"VNBNDL\0\0";
 
 /// Current `.vnbundle` binary format version.
-pub const BUNDLE_FORMAT_VERSION: u32 = 1;
+pub const BUNDLE_FORMAT_VERSION: u32 = 2;
 
 /// Fixed byte length of the `.vnbundle` header.
 pub const BUNDLE_HEADER_LEN: usize = 28;
@@ -86,6 +87,289 @@ impl ProgramSource {
     }
 }
 
+/// Serializable `vn-runtime::host::builtin` handler specification stored in `.vnbundle`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuiltinEffectKind {
+    /// `builtin::give_item(item)` (`ArgKind::Int`).
+    GiveItem {
+        /// Item ID.
+        item: Id,
+    },
+    /// `builtin::give_item_fixed(item, qty)` (`ArgKind::None`).
+    GiveItemFixed {
+        /// Item ID.
+        item: Id,
+        /// Fixed quantity (`>= 1`).
+        qty: u32,
+    },
+    /// `builtin::remove_item(item)` (`ArgKind::Int`).
+    RemoveItem {
+        /// Item ID.
+        item: Id,
+    },
+    /// `builtin::remove_item_fixed(item, qty)` (`ArgKind::None`).
+    RemoveItemFixed {
+        /// Item ID.
+        item: Id,
+        /// Fixed quantity (`>= 1`).
+        qty: u32,
+    },
+    /// `builtin::add_currency(currency)` (`ArgKind::Int`).
+    AddCurrency {
+        /// Currency ID.
+        currency: Id,
+    },
+    /// `builtin::add_currency_fixed(currency, amount)` (`ArgKind::None`).
+    AddCurrencyFixed {
+        /// Currency ID.
+        currency: Id,
+        /// Fixed amount (`>= 1`).
+        amount: i64,
+    },
+    /// `builtin::remove_currency(currency)` (`ArgKind::Int`).
+    RemoveCurrency {
+        /// Currency ID.
+        currency: Id,
+    },
+    /// `builtin::remove_currency_fixed(currency, amount)` (`ArgKind::None`).
+    RemoveCurrencyFixed {
+        /// Currency ID.
+        currency: Id,
+        /// Fixed amount (`>= 1`).
+        amount: i64,
+    },
+    /// `builtin::set_actor_stat(actor, stat)` (`ArgKind::Int`).
+    SetActorStat {
+        /// Actor ID.
+        actor: Id,
+        /// Stat ID.
+        stat: Id,
+    },
+    /// `builtin::set_actor_stat_fixed(actor, stat, value)` (`ArgKind::None`).
+    SetActorStatFixed {
+        /// Actor ID.
+        actor: Id,
+        /// Stat ID.
+        stat: Id,
+        /// Fixed stat value.
+        value: i64,
+    },
+    /// `builtin::add_actor_stat(actor, stat)` (`ArgKind::Int`).
+    AddActorStat {
+        /// Actor ID.
+        actor: Id,
+        /// Stat ID.
+        stat: Id,
+    },
+    /// `builtin::add_actor_stat_fixed(actor, stat, delta)` (`ArgKind::None`).
+    AddActorStatFixed {
+        /// Actor ID.
+        actor: Id,
+        /// Stat ID.
+        stat: Id,
+        /// Fixed stat delta.
+        delta: i64,
+    },
+    /// `builtin::set_outfit(actor)` (`ArgKind::Id`).
+    SetOutfit {
+        /// Actor ID.
+        actor: Id,
+    },
+    /// `builtin::set_outfit_fixed(actor, outfit)` (`ArgKind::None`).
+    SetOutfitFixed {
+        /// Actor ID.
+        actor: Id,
+        /// Outfit ID.
+        outfit: Id,
+    },
+    /// `builtin::set_pose(actor)` (`ArgKind::Id`).
+    SetPose {
+        /// Actor ID.
+        actor: Id,
+    },
+    /// `builtin::set_pose_fixed(actor, pose)` (`ArgKind::None`).
+    SetPoseFixed {
+        /// Actor ID.
+        actor: Id,
+        /// Pose ID.
+        pose: Id,
+    },
+    /// `builtin::set_actor_location(actor)` (`ArgKind::OptionalId`).
+    SetActorLocation {
+        /// Actor ID.
+        actor: Id,
+    },
+    /// `builtin::set_actor_location_fixed(actor, location)` (`ArgKind::None`).
+    SetActorLocationFixed {
+        /// Actor ID.
+        actor: Id,
+        /// Optional location ID (`None` clears placement).
+        location: Option<Id>,
+    },
+    /// `builtin::advance_quest(quest)` (`ArgKind::Id`).
+    AdvanceQuest {
+        /// Quest ID.
+        quest: Id,
+    },
+    /// `builtin::advance_quest_to(quest, to_stage)` (`ArgKind::None`).
+    AdvanceQuestTo {
+        /// Quest ID.
+        quest: Id,
+        /// Target stage ID.
+        to_stage: Id,
+    },
+    /// `builtin::travel()` (`ArgKind::Id`).
+    Travel,
+    /// `builtin::travel_to(to)` (`ArgKind::None`).
+    TravelTo {
+        /// Destination location ID.
+        to: Id,
+    },
+    /// `builtin::restock_shop()` (`ArgKind::Id`).
+    RestockShop,
+    /// `builtin::restock_shop_fixed(shop)` (`ArgKind::None`).
+    RestockShopFixed {
+        /// Shop ID.
+        shop: Id,
+    },
+    /// `builtin::roll_loot()` (`ArgKind::Id`).
+    RollLoot,
+    /// `builtin::roll_loot_fixed(table)` (`ArgKind::None`).
+    RollLootFixed {
+        /// Loot table ID.
+        table: Id,
+    },
+    /// `builtin::grant_bundle(grants)` (`ArgKind::None`).
+    GrantBundle {
+        /// Atomic grant bundle.
+        grants: Vec<Grant>,
+    },
+    /// `builtin::advance_clock()` (`ArgKind::Int`).
+    AdvanceClock,
+    /// `builtin::advance_clock_fixed(minutes)` (`ArgKind::None`).
+    AdvanceClockFixed {
+        /// Fixed logical minutes to advance.
+        minutes: u64,
+    },
+}
+
+/// Binding of an interned `required_effects` host effect ID to a built-in handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinEffectBinding {
+    /// Interned host effect identifier.
+    pub effect_id: Id,
+    /// Built-in handler constructor specification.
+    pub kind: BuiltinEffectKind,
+}
+
+/// Registers every [`BuiltinEffectBinding`] onto `reg` using canonical `vn-runtime` built-ins.
+pub fn register_builtin_effects(bindings: &[BuiltinEffectBinding], reg: &mut HostRegistry) {
+    for b in bindings {
+        let effect_id = b.effect_id;
+        match &b.kind {
+            BuiltinEffectKind::GiveItem { item } => {
+                let _ = reg.register(effect_id, builtin::give_item(*item));
+            }
+            BuiltinEffectKind::GiveItemFixed { item, qty } => {
+                let _ = reg.register(effect_id, builtin::give_item_fixed(*item, *qty));
+            }
+            BuiltinEffectKind::RemoveItem { item } => {
+                let _ = reg.register(effect_id, builtin::remove_item(*item));
+            }
+            BuiltinEffectKind::RemoveItemFixed { item, qty } => {
+                let _ = reg.register(effect_id, builtin::remove_item_fixed(*item, *qty));
+            }
+            BuiltinEffectKind::AddCurrency { currency } => {
+                let _ = reg.register(effect_id, builtin::add_currency(*currency));
+            }
+            BuiltinEffectKind::AddCurrencyFixed { currency, amount } => {
+                let _ = reg.register(effect_id, builtin::add_currency_fixed(*currency, *amount));
+            }
+            BuiltinEffectKind::RemoveCurrency { currency } => {
+                let _ = reg.register(effect_id, builtin::remove_currency(*currency));
+            }
+            BuiltinEffectKind::RemoveCurrencyFixed { currency, amount } => {
+                let _ = reg.register(
+                    effect_id,
+                    builtin::remove_currency_fixed(*currency, *amount),
+                );
+            }
+            BuiltinEffectKind::SetActorStat { actor, stat } => {
+                let _ = reg.register(effect_id, builtin::set_actor_stat(*actor, *stat));
+            }
+            BuiltinEffectKind::SetActorStatFixed { actor, stat, value } => {
+                let _ = reg.register(
+                    effect_id,
+                    builtin::set_actor_stat_fixed(*actor, *stat, *value),
+                );
+            }
+            BuiltinEffectKind::AddActorStat { actor, stat } => {
+                let _ = reg.register(effect_id, builtin::add_actor_stat(*actor, *stat));
+            }
+            BuiltinEffectKind::AddActorStatFixed { actor, stat, delta } => {
+                let _ = reg.register(
+                    effect_id,
+                    builtin::add_actor_stat_fixed(*actor, *stat, *delta),
+                );
+            }
+            BuiltinEffectKind::SetOutfit { actor } => {
+                let _ = reg.register(effect_id, builtin::set_outfit(*actor));
+            }
+            BuiltinEffectKind::SetOutfitFixed { actor, outfit } => {
+                let _ = reg.register(effect_id, builtin::set_outfit_fixed(*actor, *outfit));
+            }
+            BuiltinEffectKind::SetPose { actor } => {
+                let _ = reg.register(effect_id, builtin::set_pose(*actor));
+            }
+            BuiltinEffectKind::SetPoseFixed { actor, pose } => {
+                let _ = reg.register(effect_id, builtin::set_pose_fixed(*actor, *pose));
+            }
+            BuiltinEffectKind::SetActorLocation { actor } => {
+                let _ = reg.register(effect_id, builtin::set_actor_location(*actor));
+            }
+            BuiltinEffectKind::SetActorLocationFixed { actor, location } => {
+                let _ = reg.register(
+                    effect_id,
+                    builtin::set_actor_location_fixed(*actor, *location),
+                );
+            }
+            BuiltinEffectKind::AdvanceQuest { quest } => {
+                let _ = reg.register(effect_id, builtin::advance_quest(*quest));
+            }
+            BuiltinEffectKind::AdvanceQuestTo { quest, to_stage } => {
+                let _ = reg.register(effect_id, builtin::advance_quest_to(*quest, *to_stage));
+            }
+            BuiltinEffectKind::Travel => {
+                let _ = reg.register(effect_id, builtin::travel());
+            }
+            BuiltinEffectKind::TravelTo { to } => {
+                let _ = reg.register(effect_id, builtin::travel_to(*to));
+            }
+            BuiltinEffectKind::RestockShop => {
+                let _ = reg.register(effect_id, builtin::restock_shop());
+            }
+            BuiltinEffectKind::RestockShopFixed { shop } => {
+                let _ = reg.register(effect_id, builtin::restock_shop_fixed(*shop));
+            }
+            BuiltinEffectKind::RollLoot => {
+                let _ = reg.register(effect_id, builtin::roll_loot());
+            }
+            BuiltinEffectKind::RollLootFixed { table } => {
+                let _ = reg.register(effect_id, builtin::roll_loot_fixed(*table));
+            }
+            BuiltinEffectKind::GrantBundle { grants } => {
+                let _ = reg.register(effect_id, builtin::grant_bundle(grants.clone()));
+            }
+            BuiltinEffectKind::AdvanceClock => {
+                let _ = reg.register(effect_id, builtin::advance_clock());
+            }
+            BuiltinEffectKind::AdvanceClockFixed { minutes } => {
+                let _ = reg.register(effect_id, builtin::advance_clock_fixed(*minutes));
+            }
+        }
+    }
+}
+
 /// Borrowed inputs required to encode a deterministic `.vnbundle`.
 #[derive(Debug)]
 pub struct BundleSpec<'a> {
@@ -109,6 +393,8 @@ pub struct BundleSpec<'a> {
     pub external_vars: &'a [Id],
     /// Declared required host effect IDs.
     pub required_effects: &'a [Id],
+    /// Built-in host effect bindings for `required_effects`.
+    pub builtin_effects: &'a [BuiltinEffectBinding],
     /// Optional localization tables.
     pub i18n: Option<&'a Localizer>,
 }
@@ -128,14 +414,18 @@ pub struct LoadedBundle {
     pub i18n: Localizer,
     /// Reconstructed [`ProgramSource`] (enables lossless re-encoding).
     pub program_source: ProgramSource,
+    /// Built-in host effect bindings decoded from the bundle.
+    pub builtin_effects: Vec<BuiltinEffectBinding>,
     /// Ready-to-run [`ContentBundle`] for [`vn_runtime::Engine::new`].
     pub content: ContentBundle,
 }
 
 impl LoadedBundle {
-    /// Consumes this loaded bundle and returns its [`ContentBundle`].
+    /// Consumes this loaded bundle and returns its [`ContentBundle`] with
+    /// declared built-in host effects registered.
     #[must_use]
-    pub fn into_content_bundle(self) -> ContentBundle {
+    pub fn into_content_bundle(mut self) -> ContentBundle {
+        register_builtin_effects(&self.builtin_effects, &mut self.content.host_registry);
         self.content
     }
 
@@ -153,6 +443,7 @@ impl LoadedBundle {
             achievements: &self.content.achievements,
             external_vars: &self.content.external_vars,
             required_effects: &self.content.required_effects,
+            builtin_effects: &self.builtin_effects,
             i18n: Some(&self.i18n),
         }
     }
@@ -228,6 +519,9 @@ pub fn encode_bundle(spec: &BundleSpec<'_>) -> Result<Vec<u8>, BundleError> {
 
     // 10. i18n Localizer catalogs
     write_i18n(&mut w, spec.i18n)?;
+
+    // 11. Built-in host effect bindings (sorted & deduplicated by effect_id)
+    write_builtin_effects(&mut w, spec.builtin_effects)?;
 
     let payload = w.into_bytes();
     let payload_len = u32::try_from(payload.len()).map_err(|_| BundleError::InvalidData {
@@ -404,6 +698,13 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<LoadedBundle, BundleError> {
     // 10. i18n
     let i18n = read_i18n(&mut r, &default_locale)?;
 
+    // 11. Built-in host effect bindings (format v2+; empty for v1 bundles)
+    let builtin_effects = if version >= 2 {
+        read_builtin_effects(&mut r)?
+    } else {
+        Vec::new()
+    };
+
     r.ensure_eof("vnbundle")?;
 
     let content = ContentBundle::builder(program, interner)
@@ -422,6 +723,7 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<LoadedBundle, BundleError> {
         default_locale,
         i18n,
         program_source,
+        builtin_effects,
         content,
     })
 }
@@ -1550,4 +1852,265 @@ fn read_i18n(r: &mut Reader<'_>, default_locale: &str) -> Result<Localizer, Bund
         localizer.add_catalog(catalog);
     }
     Ok(localizer)
+}
+
+fn write_builtin_effects(
+    w: &mut Writer,
+    bindings: &[BuiltinEffectBinding],
+) -> Result<(), BundleError> {
+    let mut sorted: Vec<&BuiltinEffectBinding> = bindings.iter().collect();
+    sorted.sort_by_key(|b| b.effect_id);
+    sorted.dedup_by_key(|b| b.effect_id);
+    w.write_len(sorted.len(), "vnbundle.builtin_effects")?;
+    for b in sorted {
+        w.write_id(b.effect_id, "vnbundle.builtin_effect.id")?;
+        match &b.kind {
+            BuiltinEffectKind::GiveItem { item } => {
+                w.write_u8(0);
+                w.write_id(*item, "vnbundle.builtin.item")?;
+            }
+            BuiltinEffectKind::GiveItemFixed { item, qty } => {
+                w.write_u8(1);
+                w.write_id(*item, "vnbundle.builtin.item")?;
+                w.write_u32(*qty);
+            }
+            BuiltinEffectKind::RemoveItem { item } => {
+                w.write_u8(2);
+                w.write_id(*item, "vnbundle.builtin.item")?;
+            }
+            BuiltinEffectKind::RemoveItemFixed { item, qty } => {
+                w.write_u8(3);
+                w.write_id(*item, "vnbundle.builtin.item")?;
+                w.write_u32(*qty);
+            }
+            BuiltinEffectKind::AddCurrency { currency } => {
+                w.write_u8(4);
+                w.write_id(*currency, "vnbundle.builtin.currency")?;
+            }
+            BuiltinEffectKind::AddCurrencyFixed { currency, amount } => {
+                w.write_u8(5);
+                w.write_id(*currency, "vnbundle.builtin.currency")?;
+                w.write_i64(*amount);
+            }
+            BuiltinEffectKind::RemoveCurrency { currency } => {
+                w.write_u8(6);
+                w.write_id(*currency, "vnbundle.builtin.currency")?;
+            }
+            BuiltinEffectKind::RemoveCurrencyFixed { currency, amount } => {
+                w.write_u8(7);
+                w.write_id(*currency, "vnbundle.builtin.currency")?;
+                w.write_i64(*amount);
+            }
+            BuiltinEffectKind::SetActorStat { actor, stat } => {
+                w.write_u8(8);
+                w.write_id(*actor, "vnbundle.builtin.actor")?;
+                w.write_id(*stat, "vnbundle.builtin.stat")?;
+            }
+            BuiltinEffectKind::SetActorStatFixed { actor, stat, value } => {
+                w.write_u8(9);
+                w.write_id(*actor, "vnbundle.builtin.actor")?;
+                w.write_id(*stat, "vnbundle.builtin.stat")?;
+                w.write_i64(*value);
+            }
+            BuiltinEffectKind::AddActorStat { actor, stat } => {
+                w.write_u8(10);
+                w.write_id(*actor, "vnbundle.builtin.actor")?;
+                w.write_id(*stat, "vnbundle.builtin.stat")?;
+            }
+            BuiltinEffectKind::AddActorStatFixed { actor, stat, delta } => {
+                w.write_u8(11);
+                w.write_id(*actor, "vnbundle.builtin.actor")?;
+                w.write_id(*stat, "vnbundle.builtin.stat")?;
+                w.write_i64(*delta);
+            }
+            BuiltinEffectKind::SetOutfit { actor } => {
+                w.write_u8(12);
+                w.write_id(*actor, "vnbundle.builtin.actor")?;
+            }
+            BuiltinEffectKind::SetOutfitFixed { actor, outfit } => {
+                w.write_u8(13);
+                w.write_id(*actor, "vnbundle.builtin.actor")?;
+                w.write_id(*outfit, "vnbundle.builtin.outfit")?;
+            }
+            BuiltinEffectKind::SetPose { actor } => {
+                w.write_u8(14);
+                w.write_id(*actor, "vnbundle.builtin.actor")?;
+            }
+            BuiltinEffectKind::SetPoseFixed { actor, pose } => {
+                w.write_u8(15);
+                w.write_id(*actor, "vnbundle.builtin.actor")?;
+                w.write_id(*pose, "vnbundle.builtin.pose")?;
+            }
+            BuiltinEffectKind::SetActorLocation { actor } => {
+                w.write_u8(16);
+                w.write_id(*actor, "vnbundle.builtin.actor")?;
+            }
+            BuiltinEffectKind::SetActorLocationFixed { actor, location } => {
+                w.write_u8(17);
+                w.write_id(*actor, "vnbundle.builtin.actor")?;
+                w.write_opt_id(*location, "vnbundle.builtin.location")?;
+            }
+            BuiltinEffectKind::AdvanceQuest { quest } => {
+                w.write_u8(18);
+                w.write_id(*quest, "vnbundle.builtin.quest")?;
+            }
+            BuiltinEffectKind::AdvanceQuestTo { quest, to_stage } => {
+                w.write_u8(19);
+                w.write_id(*quest, "vnbundle.builtin.quest")?;
+                w.write_id(*to_stage, "vnbundle.builtin.stage")?;
+            }
+            BuiltinEffectKind::Travel => {
+                w.write_u8(20);
+            }
+            BuiltinEffectKind::TravelTo { to } => {
+                w.write_u8(21);
+                w.write_id(*to, "vnbundle.builtin.to")?;
+            }
+            BuiltinEffectKind::RestockShop => {
+                w.write_u8(22);
+            }
+            BuiltinEffectKind::RestockShopFixed { shop } => {
+                w.write_u8(23);
+                w.write_id(*shop, "vnbundle.builtin.shop")?;
+            }
+            BuiltinEffectKind::RollLoot => {
+                w.write_u8(24);
+            }
+            BuiltinEffectKind::RollLootFixed { table } => {
+                w.write_u8(25);
+                w.write_id(*table, "vnbundle.builtin.table")?;
+            }
+            BuiltinEffectKind::GrantBundle { grants } => {
+                w.write_u8(26);
+                w.write_len(grants.len(), "vnbundle.builtin.grants")?;
+                for g in grants {
+                    write_grant(w, g)?;
+                }
+            }
+            BuiltinEffectKind::AdvanceClock => {
+                w.write_u8(27);
+            }
+            BuiltinEffectKind::AdvanceClockFixed { minutes } => {
+                w.write_u8(28);
+                w.write_u64(*minutes);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_builtin_effects(r: &mut Reader<'_>) -> Result<Vec<BuiltinEffectBinding>, BundleError> {
+    let count = r.read_count(MAX_SMALL_VEC, 5, "vnbundle.builtin_effects")?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let effect_id = r.read_id("vnbundle.builtin_effect.id")?;
+        let kind = match r.read_u8("vnbundle.builtin_effect.tag")? {
+            0 => BuiltinEffectKind::GiveItem {
+                item: r.read_id("vnbundle.builtin.item")?,
+            },
+            1 => BuiltinEffectKind::GiveItemFixed {
+                item: r.read_id("vnbundle.builtin.item")?,
+                qty: r.read_u32("vnbundle.builtin.qty")?,
+            },
+            2 => BuiltinEffectKind::RemoveItem {
+                item: r.read_id("vnbundle.builtin.item")?,
+            },
+            3 => BuiltinEffectKind::RemoveItemFixed {
+                item: r.read_id("vnbundle.builtin.item")?,
+                qty: r.read_u32("vnbundle.builtin.qty")?,
+            },
+            4 => BuiltinEffectKind::AddCurrency {
+                currency: r.read_id("vnbundle.builtin.currency")?,
+            },
+            5 => BuiltinEffectKind::AddCurrencyFixed {
+                currency: r.read_id("vnbundle.builtin.currency")?,
+                amount: r.read_i64("vnbundle.builtin.amount")?,
+            },
+            6 => BuiltinEffectKind::RemoveCurrency {
+                currency: r.read_id("vnbundle.builtin.currency")?,
+            },
+            7 => BuiltinEffectKind::RemoveCurrencyFixed {
+                currency: r.read_id("vnbundle.builtin.currency")?,
+                amount: r.read_i64("vnbundle.builtin.amount")?,
+            },
+            8 => BuiltinEffectKind::SetActorStat {
+                actor: r.read_id("vnbundle.builtin.actor")?,
+                stat: r.read_id("vnbundle.builtin.stat")?,
+            },
+            9 => BuiltinEffectKind::SetActorStatFixed {
+                actor: r.read_id("vnbundle.builtin.actor")?,
+                stat: r.read_id("vnbundle.builtin.stat")?,
+                value: r.read_i64("vnbundle.builtin.value")?,
+            },
+            10 => BuiltinEffectKind::AddActorStat {
+                actor: r.read_id("vnbundle.builtin.actor")?,
+                stat: r.read_id("vnbundle.builtin.stat")?,
+            },
+            11 => BuiltinEffectKind::AddActorStatFixed {
+                actor: r.read_id("vnbundle.builtin.actor")?,
+                stat: r.read_id("vnbundle.builtin.stat")?,
+                delta: r.read_i64("vnbundle.builtin.delta")?,
+            },
+            12 => BuiltinEffectKind::SetOutfit {
+                actor: r.read_id("vnbundle.builtin.actor")?,
+            },
+            13 => BuiltinEffectKind::SetOutfitFixed {
+                actor: r.read_id("vnbundle.builtin.actor")?,
+                outfit: r.read_id("vnbundle.builtin.outfit")?,
+            },
+            14 => BuiltinEffectKind::SetPose {
+                actor: r.read_id("vnbundle.builtin.actor")?,
+            },
+            15 => BuiltinEffectKind::SetPoseFixed {
+                actor: r.read_id("vnbundle.builtin.actor")?,
+                pose: r.read_id("vnbundle.builtin.pose")?,
+            },
+            16 => BuiltinEffectKind::SetActorLocation {
+                actor: r.read_id("vnbundle.builtin.actor")?,
+            },
+            17 => BuiltinEffectKind::SetActorLocationFixed {
+                actor: r.read_id("vnbundle.builtin.actor")?,
+                location: r.read_opt_id("vnbundle.builtin.location")?,
+            },
+            18 => BuiltinEffectKind::AdvanceQuest {
+                quest: r.read_id("vnbundle.builtin.quest")?,
+            },
+            19 => BuiltinEffectKind::AdvanceQuestTo {
+                quest: r.read_id("vnbundle.builtin.quest")?,
+                to_stage: r.read_id("vnbundle.builtin.stage")?,
+            },
+            20 => BuiltinEffectKind::Travel,
+            21 => BuiltinEffectKind::TravelTo {
+                to: r.read_id("vnbundle.builtin.to")?,
+            },
+            22 => BuiltinEffectKind::RestockShop,
+            23 => BuiltinEffectKind::RestockShopFixed {
+                shop: r.read_id("vnbundle.builtin.shop")?,
+            },
+            24 => BuiltinEffectKind::RollLoot,
+            25 => BuiltinEffectKind::RollLootFixed {
+                table: r.read_id("vnbundle.builtin.table")?,
+            },
+            26 => {
+                let gcount = r.read_count(MAX_SMALL_VEC, 9, "vnbundle.builtin.grants")?;
+                let mut grants = Vec::with_capacity(gcount);
+                for _ in 0..gcount {
+                    grants.push(read_grant(r)?);
+                }
+                BuiltinEffectKind::GrantBundle { grants }
+            }
+            27 => BuiltinEffectKind::AdvanceClock,
+            28 => BuiltinEffectKind::AdvanceClockFixed {
+                minutes: r.read_u64("vnbundle.builtin.minutes")?,
+            },
+            other => {
+                return Err(BundleError::InvalidData {
+                    context: "vnbundle.builtin_effect.tag",
+                    message: format!("unknown builtin effect tag {other}"),
+                });
+            }
+        };
+        out.push(BuiltinEffectBinding { effect_id, kind });
+    }
+    Ok(out)
 }

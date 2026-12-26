@@ -3,7 +3,7 @@
 //! - Transition player & active-speaker auto-dimming
 //! - Playback assist (`Skip Read` & `Auto-Advance`)
 //! - All 6 classic VN meta-screen templates validated by `vn_tools::validate_ui_dir`
-//! - Multi-platform export (`export_web_pack`, `export_android_pack`, Windows `manifest.json`/`launch.bat`)
+//! - Honest rejection of unsupported Web/Android exporters (no empty shells / fake scripts)
 //! - NVL mode + TTS / AccessKit `accessibility_announcement()`
 //! - Arabic/Egyptian/BiDi `T01`–`T12` corpus (pure `\u{...}` escapes; zero Arabic literals in `.rs`)
 
@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vn_editor_core::{
-    export_android_pack, export_web_pack, speaker_dim_opacity, BudgetLimits, PlaySession,
-    PlaybackAssist, ScreenTemplate, TransitionKind, TransitionPlayer, Workspace,
+    export_android_pack, export_web_pack, speaker_dim_opacity, BudgetLimits, EditorError,
+    PlaySession, PlaybackAssist, ScreenTemplate, TransitionKind, TransitionPlayer, Workspace,
 };
 use vn_ui::richtext::parse_rich_text;
 use vn_ui::Color;
@@ -98,19 +98,22 @@ fn all_six_meta_screen_templates_validate_cleanly() {
 }
 
 #[test]
-fn web_and_android_export_packs_pass_budget_gate() {
+fn web_and_android_exporters_fail_honestly_without_emitting_stub_shells() {
     let ws = Workspace::open(slice_dir()).expect("open slice");
     let web_dir = temp_dir("web");
     let android_dir = temp_dir("android");
 
-    export_web_pack(&ws, &web_dir, &BudgetLimits::default()).expect("web pack");
-    assert!(web_dir.join("index.html").is_file());
-    assert!(web_dir.join("manifest.json").is_file());
-    assert!(web_dir.join("launch.bat").is_file());
+    let web_err = export_web_pack(&ws, &web_dir, &BudgetLimits::default())
+        .expect_err("web exporter must reject unsupported WASM runtime honestly");
+    assert!(matches!(web_err, EditorError::UnsupportedExport { .. }));
+    assert!(!web_dir.join("index.html").exists());
+    assert!(!web_dir.join("manifest.json").exists());
 
-    export_android_pack(&ws, &android_dir, &BudgetLimits::default()).expect("android pack");
-    assert!(android_dir.join("android-pack.json").is_file());
-    assert!(android_dir.join("build-apk.ps1").is_file());
+    let android_err = export_android_pack(&ws, &android_dir, &BudgetLimits::default())
+        .expect_err("android exporter must reject unsupported APK pipeline honestly");
+    assert!(matches!(android_err, EditorError::UnsupportedExport { .. }));
+    assert!(!android_dir.join("android-pack.json").exists());
+    assert!(!android_dir.join("build-apk.ps1").exists());
 
     let _ = std::fs::remove_dir_all(&web_dir);
     let _ = std::fs::remove_dir_all(&android_dir);

@@ -1,20 +1,31 @@
-//! Asset Browser, Weak-Android RAM/Dimension Budget Audit & Windows Export (`Phases 7 & 8a`).
+//! Asset Browser, Path-Jailed Asset Import, Weak-Android Budget Audit & Real Windows Export.
 
 use std::path::PathBuf;
 
 use crate::audio::EditorAudio;
 use egui::{Color32, Ui};
 use vn_editor_core::{
-    audit_project_assets, export_android_pack, export_web_pack, export_windows_bundle,
-    BudgetLimits, BudgetReport, Workspace,
+    audit_project_assets, build_and_export_windows_package, import_asset, BudgetLimits,
+    BudgetReport, WindowsBuildOptions, Workspace,
 };
 
 /// Persistent UI state for the Assets & Export tab.
-#[derive(Default)]
 pub struct AssetsPanel {
     loaded_project: String,
     report: Option<BudgetReport>,
     vn_app_exe_path: String,
+    release_build: bool,
+}
+
+impl Default for AssetsPanel {
+    fn default() -> Self {
+        Self {
+            loaded_project: String::new(),
+            report: None,
+            vn_app_exe_path: String::new(),
+            release_build: true,
+        }
+    }
 }
 
 impl AssetsPanel {
@@ -31,11 +42,11 @@ impl AssetsPanel {
         }
     }
 
-    /// Renders asset inventory, audio preview buttons, budget status, and export buttons.
+    /// Renders asset inventory, asset import, audio preview, budget status, and export controls.
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        ws: &Workspace,
+        ws: &mut Workspace,
         audio: &mut EditorAudio,
         status_msg: &mut String,
     ) {
@@ -47,54 +58,71 @@ impl AssetsPanel {
                 self.report = Some(audit_project_assets(ws.root(), &limits));
                 *status_msg = "Rescanned assets and weak-device budgets".to_string();
             }
+            if ui.button("Import Asset...").clicked() {
+                if let Some(src) = rfd::FileDialog::new()
+                    .add_filter("VN Assets", &["png", "webp", "jpg", "jpeg", "ogg", "wav"])
+                    .pick_file()
+                {
+                    match import_asset(ws.root(), &src, None, None, &limits) {
+                        Ok(imported) => {
+                            self.report = Some(audit_project_assets(ws.root(), &limits));
+                            let _ = ws.revalidate();
+                            *status_msg = format!(
+                                "Imported '{}' -> {} ({}, {} B)",
+                                imported.id, imported.rel_path, imported.kind, imported.file_bytes
+                            );
+                        }
+                        Err(e) => *status_msg = format!("Asset import rejected: {e}"),
+                    }
+                }
+            }
             ui.separator();
-            if ui.button("Export Windows Folder...").clicked() {
+            ui.checkbox(&mut self.release_build, "Release");
+            if ui.button("Build & Export Windows...").clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    let exe_opt = if self.vn_app_exe_path.trim().is_empty() {
+                    let prebuilt_exe = if self.vn_app_exe_path.trim().is_empty() {
                         None
                     } else {
                         Some(PathBuf::from(self.vn_app_exe_path.trim()))
                     };
-                    match export_windows_bundle(ws, &dir, exe_opt.as_deref(), &limits) {
+                    let opts = WindowsBuildOptions {
+                        cargo_manifest_dir: None,
+                        prebuilt_exe,
+                        release: self.release_build,
+                        target: None,
+                        include_assets_dir: true,
+                    };
+                    match build_and_export_windows_package(ws, &dir, &opts, &limits) {
                         Ok(res) => {
                             *status_msg = format!(
-                                "Exported {} ({} + report){}",
-                                dir.display(),
+                                "Exported runnable Windows package '{}' to {} (exe={}, {} assets)",
                                 ws.summary().game_id,
-                                if res.exe_path.is_some() {
-                                    " + vn-app.exe"
-                                } else {
-                                    ""
-                                }
+                                dir.display(),
+                                res.exe_path
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("none"),
+                                res.copied_assets_count
                             );
                         }
-                        Err(e) => *status_msg = format!("Export blocked: {e}"),
+                        Err(e) => *status_msg = format!("Windows export failed: {e}"),
                     }
                 }
             }
-            if ui.button("Export Web Pack...").clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    match export_web_pack(ws, &dir, &limits) {
-                        Ok(_) => *status_msg = format!("Exported Web pack to {}", dir.display()),
-                        Err(e) => *status_msg = format!("Web export blocked: {e}"),
-                    }
-                }
-            }
-            if ui.button("Export Android Pack...").clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    match export_android_pack(ws, &dir, &limits) {
-                        Ok(_) => {
-                            *status_msg = format!("Exported Android pack to {}", dir.display());
-                        }
-                        Err(e) => *status_msg = format!("Android export blocked: {e}"),
-                    }
-                }
-            }
+            ui.add_enabled(false, egui::Button::new("Web Export (Unsupported)"))
+                .on_disabled_hover_text(
+                    "No runnable WASM/WebGPU player runtime exists yet; empty HTML shells are disabled.",
+                );
+            ui.add_enabled(false, egui::Button::new("Android APK (Unsupported)"))
+                .on_disabled_hover_text(
+                    "No runnable Android Gradle/JNI player shell exists yet; stub build scripts are disabled.",
+                );
         });
 
         ui.horizontal(|ui| {
-            ui.label("Optional vn-app.exe:");
-            ui.add(egui::TextEdit::singleline(&mut self.vn_app_exe_path).desired_width(300.0));
+            ui.label("Prebuilt vn-app.exe (optional; empty = cargo build):");
+            ui.add(egui::TextEdit::singleline(&mut self.vn_app_exe_path).desired_width(280.0));
             if ui.button("Browse...").clicked() {
                 if let Some(f) = rfd::FileDialog::new()
                     .add_filter("Executable", &["exe"])
@@ -136,10 +164,7 @@ impl AssetsPanel {
         if !report.warnings.is_empty() {
             ui.colored_label(
                 Color32::from_rgb(230, 180, 75),
-                format!(
-                    "{} stub/placeholder warning(s) (non-blocking for slice)",
-                    report.warnings.len()
-                ),
+                format!("{} invalid-header warning(s)", report.warnings.len()),
             );
         }
         ui.separator();
@@ -178,7 +203,7 @@ impl AssetsPanel {
                         if a.header_valid {
                             ui.colored_label(Color32::from_rgb(95, 200, 120), "OK");
                         } else {
-                            ui.colored_label(Color32::from_rgb(230, 180, 75), "Stub");
+                            ui.colored_label(Color32::from_rgb(230, 180, 75), "Invalid");
                         }
                         if a.kind == "audio" {
                             let is_playing = audio.last_preview() == Some(a.rel_path.as_str());

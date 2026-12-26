@@ -1,7 +1,8 @@
-//! `vn-app` — Standalone reference desktop game player (`P0.7`).
+//! `vn-app` — Standalone reference desktop game player (`P0.7` / Phase C).
 //!
-//! Launches any Marko VN Engine project directory directly on `winit` + `vn-gpu`
-//! (`wgpu 30`) + `vn-ui` + `vn-runtime` + `vn-i18n` with zero editor chrome.
+//! Launches any Marko VN Engine source project directory (`project.json`) or exported
+//! build folder (`.vnbundle` + `.vnpak`) directly on `winit` + `vn-gpu` (`wgpu 30`) +
+//! `vn-ui` + `vn-player` with zero editor dependency.
 
 #![forbid(unsafe_code)]
 
@@ -11,9 +12,10 @@ use std::sync::Arc;
 
 use vn_audio::desktop::{AudioAssetLoader, FileAssetLoader, RodioBackend};
 use vn_audio::{AudioError, AudioMixer};
-use vn_editor_core::{load_project_rhai_scripts, PlaySession, Workspace};
 use vn_gpu::GpuRenderer;
+use vn_player::{load_safe_audio_asset_map, PlaySession};
 use vn_story::FrameKind;
+use vn_ui::UiState;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -43,6 +45,9 @@ struct PlayerApp {
     renderer: Option<GpuRenderer>,
     session: Option<PlaySession>,
     audio: Option<AudioMixer<RodioBackend>>,
+    cursor_pos: Option<(f32, f32)>,
+    hovered_choice: Option<usize>,
+    focused_choice: usize,
 }
 
 impl PlayerApp {
@@ -54,26 +59,19 @@ impl PlayerApp {
             renderer: None,
             session: None,
             audio: None,
+            cursor_pos: None,
+            hovered_choice: None,
+            focused_choice: 0,
         }
     }
 
     fn init_session(&mut self) -> Result<(), String> {
-        let ws = Workspace::open(&self.project_dir).map_err(|e| e.to_string())?;
-        let compiled = ws.compile().map_err(|e| e.to_string())?;
-        let locale = self
-            .locale_override
-            .clone()
-            .unwrap_or_else(|| ws.summary().default_locale.clone());
-        let scripts = load_project_rhai_scripts(&self.project_dir).map_err(|e| e.to_string())?;
-        let mut session = PlaySession::from_compiled_with_scripts(
-            &compiled,
-            ws.i18n().to_localizer(),
-            &locale,
+        let session = PlaySession::open_project_or_bundle(
+            &self.project_dir,
+            self.locale_override.as_deref(),
             1,
-            scripts,
         )
         .map_err(|e| e.to_string())?;
-        session.register_project_assets(&self.project_dir);
 
         // Best-effort live desktop audio playback (runs silently if no output device).
         let by_id = load_safe_audio_asset_map(&self.project_dir);
@@ -90,29 +88,110 @@ impl PlayerApp {
         }
 
         self.session = Some(session);
+        self.focused_choice = 0;
+        self.hovered_choice = None;
         Ok(())
     }
 
-    fn advance(&mut self) {
-        if let Some(session) = &mut self.session {
-            let kind = session.engine().current_frame().map(|f| f.kind);
-            let res = match kind {
-                Some(FrameKind::Menu) => session.choose(0),
-                _ => session.continue_step(),
-            };
-            if let Err(err) = res {
-                eprintln!("vn-app step error: {err}");
-            }
-            if let Some(mixer) = &mut self.audio {
-                let _ = mixer.sync_from_stage_audio(
-                    session.engine().stage().audio(),
-                    session.engine().interner(),
-                );
-            }
+    fn sync_audio(&mut self) {
+        if let (Some(session), Some(mixer)) = (&self.session, &mut self.audio) {
+            let _ = mixer.sync_from_stage_audio(
+                session.engine().stage().audio(),
+                session.engine().interner(),
+            );
         }
     }
 
+    fn choose_index(&mut self, index: usize) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if index >= session.menu_option_count() {
+            return;
+        }
+        if let Err(err) = session.choose(index) {
+            eprintln!("vn-app choose({index}) error: {err}");
+        }
+        self.focused_choice = 0;
+        self.hovered_choice = None;
+        self.sync_audio();
+    }
+
+    fn advance_non_menu(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if session.engine().current_frame().map(|f| f.kind) == Some(FrameKind::Menu) {
+            return;
+        }
+        if let Err(err) = session.continue_step() {
+            eprintln!("vn-app step error: {err}");
+        }
+        self.focused_choice = 0;
+        self.hovered_choice = None;
+        self.sync_audio();
+    }
+
+    fn handle_left_click(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if session.engine().current_frame().map(|f| f.kind) == Some(FrameKind::Menu) {
+            let hit = self.window.as_ref().and_then(|win| {
+                let size = win.inner_size();
+                let (cx, cy) = self.cursor_pos?;
+                session.hit_test_menu_choice(cx, cy, size.width as f32, size.height as f32)
+            });
+            if let Some(idx) = hit {
+                self.choose_index(idx);
+            }
+        } else {
+            self.advance_non_menu();
+        }
+    }
+
+    fn handle_confirm_key(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let count = session.menu_option_count();
+        if count > 0 {
+            let idx = self.focused_choice.min(count - 1);
+            self.choose_index(idx);
+        } else {
+            self.advance_non_menu();
+        }
+    }
+
+    fn move_menu_focus(&mut self, delta: isize) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let count = session.menu_option_count();
+        if count == 0 {
+            return;
+        }
+        let next = (self.focused_choice as isize + delta).rem_euclid(count as isize) as usize;
+        self.focused_choice = next;
+    }
+
+    fn current_ui_state(&self) -> UiState {
+        let mut state = UiState::default();
+        if let Some(session) = &self.session {
+            let count = session.menu_option_count();
+            if count > 0 {
+                let focus_idx = self.focused_choice.min(count - 1);
+                state.focused = Some(format!("opt_{focus_idx}"));
+                if let Some(hov) = self.hovered_choice.filter(|&i| i < count) {
+                    state.hovered = Some(format!("opt_{hov}"));
+                }
+            }
+        }
+        state
+    }
+
     fn render(&mut self) {
+        let ui_state = self.current_ui_state();
         let (Some(window), Some(renderer), Some(session)) =
             (&self.window, &mut self.renderer, &self.session)
         else {
@@ -122,16 +201,17 @@ impl PlayerApp {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        for (asset_id, path) in session.active_image_assets() {
+        for asset_id in session.active_image_asset_ids() {
             if !renderer.has_image(&asset_id) {
-                if let Ok(bytes) = std::fs::read(&path) {
+                if let Some(bytes) = session.read_asset_bytes(&asset_id) {
                     if let Ok(decoded) = vn_media::decode_image(&asset_id, &bytes) {
                         renderer.ensure_image(&asset_id, &decoded);
                     }
                 }
             }
         }
-        let (clear, cmds) = session.render_draw_list(size.width as f32, size.height as f32);
+        let (clear, cmds) =
+            session.render_draw_list_with_state(size.width as f32, size.height as f32, &ui_state);
         if let Err(err) = renderer.render_to_surface(&cmds, clear, size.width, size.height) {
             eprintln!("vn-app render error: {err}");
         }
@@ -187,12 +267,31 @@ impl ApplicationHandler for PlayerApp {
                 }
                 self.render();
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                let cx = position.x as f32;
+                let cy = position.y as f32;
+                self.cursor_pos = Some((cx, cy));
+                let next_hover = match (&self.window, &self.session) {
+                    (Some(win), Some(session)) => {
+                        let size = win.inner_size();
+                        session.hit_test_menu_choice(cx, cy, size.width as f32, size.height as f32)
+                    }
+                    _ => None,
+                };
+                if next_hover != self.hovered_choice {
+                    self.hovered_choice = next_hover;
+                    if let Some(idx) = next_hover {
+                        self.focused_choice = idx;
+                    }
+                    self.render();
+                }
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
-                self.advance();
+                self.handle_left_click();
                 self.render();
             }
             WindowEvent::KeyboardInput {
@@ -205,13 +304,32 @@ impl ApplicationHandler for PlayerApp {
                 ..
             } => match logical_key {
                 Key::Named(NamedKey::Space | NamedKey::Enter) => {
-                    self.advance();
+                    self.handle_confirm_key();
                     self.render();
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    self.move_menu_focus(-1);
+                    self.render();
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    self.move_menu_focus(1);
+                    self.render();
+                }
+                Key::Character(ref s) if s.len() == 1 => {
+                    let b = s.as_bytes()[0];
+                    if (b'1'..=b'9').contains(&b) {
+                        let idx = usize::from(b - b'1');
+                        self.choose_index(idx);
+                        self.render();
+                    }
                 }
                 Key::Named(NamedKey::Backspace) => {
                     if let Some(session) = &mut self.session {
                         let _ = session.undo();
                     }
+                    self.focused_choice = 0;
+                    self.hovered_choice = None;
+                    self.sync_audio();
                     self.render();
                 }
                 Key::Named(NamedKey::Escape) => event_loop.exit(),
@@ -242,82 +360,5 @@ fn main() {
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("vn-app runtime error: {err}");
         std::process::exit(1);
-    }
-}
-
-fn load_safe_audio_asset_map(project_root: &std::path::Path) -> BTreeMap<String, PathBuf> {
-    let mut by_id = BTreeMap::new();
-    let Ok(canon_project) = std::fs::canonicalize(project_root) else {
-        return by_id;
-    };
-    let assets_dir = project_root.join("assets");
-    let Ok(canon_assets) = std::fs::canonicalize(&assets_dir) else {
-        return by_id;
-    };
-    if !canon_assets.starts_with(&canon_project) {
-        return by_id;
-    }
-    let Ok(manifest_path) =
-        vn_tools::resolve_safe_relative_path(project_root, "assets/assets.json")
-    else {
-        return by_id;
-    };
-    let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
-        return by_id;
-    };
-    let Ok(json) = vn_tools::json::parse_json_str("assets/assets.json", &raw) else {
-        return by_id;
-    };
-    if let Some(arr) = json
-        .as_object()
-        .and_then(|o| o.get("assets"))
-        .and_then(|e| e.value.as_array())
-    {
-        for item in arr {
-            if let Some(obj) = item.as_object() {
-                if let (Some(id), Some(rel)) = (
-                    obj.get("id").and_then(|e| e.value.as_str()),
-                    obj.get("path").and_then(|e| e.value.as_str()),
-                ) {
-                    if let Ok(safe) = vn_tools::resolve_safe_relative_path(&canon_assets, rel) {
-                        if safe.starts_with(&canon_project) {
-                            by_id.insert(id.to_string(), safe);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    by_id
-}
-
-#[cfg(test)]
-mod tests {
-    use super::load_safe_audio_asset_map;
-
-    #[cfg(unix)]
-    #[test]
-    fn audio_asset_map_rejects_symlinked_assets_root() {
-        let base =
-            std::env::temp_dir().join(format!("vn_app_symlink_assets_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let project = base.join("project");
-        let outside = base.join("outside_assets");
-        std::fs::create_dir_all(&project).expect("create project");
-        std::fs::create_dir_all(&outside).expect("create outside");
-        std::fs::write(outside.join("bgm.ogg"), b"OggS").expect("write ogg");
-        std::fs::write(
-            outside.join("assets.json"),
-            r#"{"assets":[{"id":"bgm","path":"bgm.ogg"}]}"#,
-        )
-        .expect("write outside assets.json");
-        std::os::unix::fs::symlink(&outside, project.join("assets")).expect("symlink assets");
-
-        let map = load_safe_audio_asset_map(&project);
-        assert!(
-            map.is_empty(),
-            "symlinked assets/ outside project root must not register assets"
-        );
-        let _ = std::fs::remove_dir_all(&base);
     }
 }
