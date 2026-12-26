@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use vn_tools::json::{parse_json_bytes, write_json_str, JsonValue};
 use vn_tools::{
-    compile_project, pack_assets_archive, validate_project, write_atomic_bytes, CompiledProject,
-    Diagnostics,
+    compile_project, pack_assets_archive, resolve_safe_relative_path, validate_project,
+    write_atomic_bytes, CompiledProject, Diagnostics,
 };
 
 use crate::graph_doc::GraphDoc;
@@ -92,7 +92,11 @@ impl Workspace {
     /// multilingual i18n catalogs, and initial validation diagnostics.
     pub fn open(project_dir: impl Into<PathBuf>) -> Result<Self, EditorError> {
         let root = project_dir.into();
-        let manifest_path = root.join("project.json");
+        let manifest_path =
+            resolve_safe_relative_path(&root, "project.json").map_err(|e| EditorError::Io {
+                path: root.join("project.json"),
+                message: format!("unsafe manifest path 'project.json': {e}"),
+            })?;
         let manifest_bytes = std::fs::read(&manifest_path).map_err(|e| EditorError::Io {
             path: manifest_path.clone(),
             message: e.to_string(),
@@ -119,6 +123,10 @@ impl Workspace {
         let story_or_graph_file = get_str("graph_file")
             .or_else(|| get_str("story_file"))
             .unwrap_or_else(|| "story.json".to_string());
+        resolve_safe_relative_path(&root, &story_or_graph_file).map_err(|e| EditorError::Io {
+            path: root.join(&story_or_graph_file),
+            message: format!("unsafe story/graph path '{story_or_graph_file}': {e}"),
+        })?;
 
         let mut declared_locales = Vec::new();
         if let Some(entry) = obj.get("locales") {
@@ -146,7 +154,9 @@ impl Workspace {
             "catalogs/sim.json",
             "catalogs/achievements.json",
         ] {
-            let p = root.join(rel);
+            let Ok(p) = resolve_safe_relative_path(&root, rel) else {
+                continue;
+            };
             if p.is_file() {
                 if let Ok(content) = std::fs::read_to_string(&p) {
                     text_buffers.insert(rel.to_string(), content);
@@ -316,7 +326,11 @@ impl Workspace {
         let dirty_paths: Vec<String> = self.dirty_buffers.iter().cloned().collect();
         for rel in dirty_paths {
             if let Some(content) = self.text_buffers.get(&rel) {
-                let target = self.root.join(&rel);
+                let target =
+                    resolve_safe_relative_path(&self.root, &rel).map_err(|e| EditorError::Io {
+                        path: self.root.join(&rel),
+                        message: format!("unsafe buffer path '{rel}': {e}"),
+                    })?;
                 write_atomic_bytes(&target, content.as_bytes()).map_err(|e| EditorError::Io {
                     path: target,
                     message: e.to_string(),
@@ -331,18 +345,34 @@ impl Workspace {
 
     /// Exports deterministic `.vnbundle` and `.vnpak` artifacts into `out_dir`.
     pub fn export_bundles(&self, out_dir: &Path) -> Result<ExportSummary, EditorError> {
+        validate_safe_filename_stem(&self.summary.game_id)?;
         std::fs::create_dir_all(out_dir).map_err(|e| EditorError::Io {
             path: out_dir.to_path_buf(),
             message: e.to_string(),
         })?;
         let compiled = self.compile()?;
-        let bundle_path = out_dir.join(format!("{}.vnbundle", self.summary.game_id));
+        let bundle_name = format!("{}.vnbundle", self.summary.game_id);
+        let bundle_path =
+            resolve_safe_relative_path(out_dir, &bundle_name).map_err(|e| EditorError::Io {
+                path: out_dir.join(&bundle_name),
+                message: e.to_string(),
+            })?;
         let bundle_summary = compiled
             .write_bundle(&bundle_path)
             .map_err(|e| EditorError::Parse(e.to_string()))?;
 
-        let manifest_path = out_dir.join(format!("{}-manifest.json", self.summary.game_id));
-        let pak_path = out_dir.join(format!("{}.vnpak", self.summary.game_id));
+        let manifest_name = format!("{}-manifest.json", self.summary.game_id);
+        let manifest_path =
+            resolve_safe_relative_path(out_dir, &manifest_name).map_err(|e| EditorError::Io {
+                path: out_dir.join(&manifest_name),
+                message: e.to_string(),
+            })?;
+        let pak_name = format!("{}.vnpak", self.summary.game_id);
+        let pak_path =
+            resolve_safe_relative_path(out_dir, &pak_name).map_err(|e| EditorError::Io {
+                path: out_dir.join(&pak_name),
+                message: e.to_string(),
+            })?;
         let pack_out = pack_assets_archive(&self.root, Some(&manifest_path), Some(&pak_path))
             .map_err(|e| EditorError::Parse(e.to_string()))?;
         let pak_bytes = pack_out.archive.map(|a| a.total_bytes).unwrap_or(0);
@@ -398,10 +428,32 @@ impl Workspace {
             EditorCommand::EditTextBuffer {
                 rel_path, after, ..
             } => {
+                resolve_safe_relative_path(&self.root, rel_path).map_err(|e| EditorError::Io {
+                    path: self.root.join(rel_path),
+                    message: format!("unsafe buffer path '{rel_path}': {e}"),
+                })?;
                 self.text_buffers.insert(rel_path.clone(), after.clone());
                 self.dirty_buffers.insert(rel_path.clone());
             }
         }
         Ok(())
     }
+}
+
+/// Validates that `stem` is a safe single filename component (no path separators,
+/// traversal segments, NUL bytes, or Windows drive prefixes).
+fn validate_safe_filename_stem(stem: &str) -> Result<(), EditorError> {
+    if stem.is_empty()
+        || stem == "."
+        || stem == ".."
+        || stem.contains('/')
+        || stem.contains('\\')
+        || stem.contains('\0')
+        || stem.contains(':')
+    {
+        return Err(EditorError::Parse(format!(
+            "unsafe game_id '{stem}' for output filenames"
+        )));
+    }
+    Ok(())
 }

@@ -133,16 +133,16 @@ impl ScriptSandbox {
         }
 
         // Deterministic seeded RNG only (never wall-clock or OS entropy).
+        // Delegates to `vn_core::Rng::next_range_inclusive` so full `[i64::MIN, i64::MAX]`
+        // and spans exceeding `i64::MAX` never divide by zero, overflow, or suffer modulo bias.
         {
             let r = Arc::clone(&rng);
             engine.register_fn("rng_range", move |min: i64, max: i64| -> i64 {
                 if max <= min {
                     return min;
                 }
-                let span = (max as i128 - min as i128 + 1) as u64;
                 if let Ok(mut guard) = r.lock() {
-                    let offset = guard.next_u64() % span;
-                    return min.saturating_add(offset as i64);
+                    return guard.next_range_inclusive(min, max).unwrap_or(min);
                 }
                 min
             });

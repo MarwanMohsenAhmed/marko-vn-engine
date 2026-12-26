@@ -69,3 +69,33 @@ fn deterministic_seeded_rng_and_transactional_mutations() {
         ScriptMutation::AddCurrency { currency, delta } if currency == "egp" && *delta >= 11 && *delta <= 16
     ));
 }
+
+#[test]
+fn rng_range_full_i64_and_extreme_bounds_never_div_zero_or_overflow() {
+    let snap = ScriptSnapshot {
+        rng_seed: 0xCAFE_BABE_1234_5678,
+        ..Default::default()
+    };
+
+    // Full i64::MIN..=i64::MAX previously truncated span (2^64) to 0u64 -> div-by-zero panic.
+    let full_src = "rng_range(-9223372036854775808, 9223372036854775807)";
+    let a = eval_script(full_src, &snap).expect("full i64 range must not panic");
+    let b = eval_script(full_src, &snap).expect("full i64 range must be deterministic");
+    assert_eq!(a, b);
+    assert!(matches!(a.value, ScriptValue::Int(_)));
+
+    // Spans exceeding i64::MAX must stay within [min, max] without negative-wrap saturation.
+    let neg_half = eval_script("rng_range(-9223372036854775808, 0)", &snap)
+        .expect("i64::MIN..=0 must not panic");
+    assert!(matches!(neg_half.value, ScriptValue::Int(v) if v <= 0));
+
+    let pos_half = eval_script("rng_range(-1, 9223372036854775807)", &snap)
+        .expect("-1..=i64::MAX must not panic");
+    assert!(matches!(pos_half.value, ScriptValue::Int(v) if v >= -1));
+
+    // Degenerate / inverted bounds return min cleanly.
+    let eq = eval_script("rng_range(7, 7)", &snap).expect("equal bounds");
+    assert_eq!(eq.value, ScriptValue::Int(7));
+    let inv = eval_script("rng_range(10, 3)", &snap).expect("inverted bounds");
+    assert_eq!(inv.value, ScriptValue::Int(10));
+}

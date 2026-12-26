@@ -100,8 +100,22 @@ impl PlaySession {
     /// renderers can resolve background, doll, and icon IDs to real image files.
     pub fn register_project_assets(&mut self, project_root: &Path) {
         self.asset_paths.clear();
+        let Ok(canon_project) = std::fs::canonicalize(project_root) else {
+            return;
+        };
         let assets_dir = project_root.join("assets");
-        let Ok(raw) = std::fs::read_to_string(assets_dir.join("assets.json")) else {
+        let Ok(canon_assets) = std::fs::canonicalize(&assets_dir) else {
+            return;
+        };
+        if !canon_assets.starts_with(&canon_project) {
+            return;
+        }
+        let Ok(manifest_path) =
+            vn_tools::resolve_safe_relative_path(project_root, "assets/assets.json")
+        else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
             return;
         };
         let Ok(json) = vn_tools::json::parse_json_str("assets/assets.json", &raw) else {
@@ -118,9 +132,10 @@ impl PlaySession {
                         obj.get("id").and_then(|e| e.value.as_str()),
                         obj.get("path").and_then(|e| e.value.as_str()),
                     ) {
-                        let full = assets_dir.join(rel);
-                        if full.is_file() {
-                            self.asset_paths.insert(id.to_string(), full);
+                        if let Ok(full) = vn_tools::resolve_safe_relative_path(&canon_assets, rel) {
+                            if full.starts_with(&canon_project) && full.is_file() {
+                                self.asset_paths.insert(id.to_string(), full);
+                            }
                         }
                     }
                 }

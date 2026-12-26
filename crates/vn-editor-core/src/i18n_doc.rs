@@ -6,7 +6,17 @@ use std::path::Path;
 
 use vn_i18n::{extract_placeholders, Catalog, Direction, Locale, Localizer};
 use vn_tools::json::{parse_json_bytes, write_json_str, JsonValue};
-use vn_tools::write_atomic_bytes;
+use vn_tools::{resolve_safe_relative_path, write_atomic_bytes};
+
+/// Returns `true` when `code` is a safe BCP-47 locale tag suitable as a single
+/// `i18n/<code>.json` filename without any path separators or traversal segments.
+#[must_use]
+pub fn is_valid_locale_tag(code: &str) -> bool {
+    !code.is_empty()
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 use crate::workspace::EditorError;
 
@@ -63,17 +73,33 @@ impl I18nDoc {
         default_locale: &str,
         declared_locales: &[String],
     ) -> Result<Self, EditorError> {
+        let default_trimmed = default_locale.trim();
+        if !is_valid_locale_tag(default_trimmed) {
+            return Err(EditorError::InvalidLocale(default_locale.to_string()));
+        }
+
         let mut tables: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut locales: Vec<String> = Vec::new();
         let mut seen = BTreeSet::new();
 
         for code in declared_locales {
             let trimmed = code.trim();
-            if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !is_valid_locale_tag(trimmed) {
+                return Err(EditorError::InvalidLocale(code.clone()));
+            }
+            if !seen.insert(trimmed.to_string()) {
                 continue;
             }
             locales.push(trimmed.to_string());
-            let path = project_dir.join("i18n").join(format!("{trimmed}.json"));
+            let rel = format!("i18n/{trimmed}.json");
+            let path =
+                resolve_safe_relative_path(project_dir, &rel).map_err(|e| EditorError::Io {
+                    path: project_dir.join(&rel),
+                    message: e.to_string(),
+                })?;
             let mut entries = BTreeMap::new();
             if path.is_file() {
                 let bytes = std::fs::read(&path).map_err(|e| EditorError::Io {
@@ -110,13 +136,16 @@ impl I18nDoc {
                             None
                         }
                     })
-                    .filter(|code| !seen.contains(code))
+                    .filter(|code| is_valid_locale_tag(code) && !seen.contains(code))
                     .collect();
                 extras.sort();
                 for code in extras {
+                    let rel = format!("i18n/{code}.json");
+                    let Ok(path) = resolve_safe_relative_path(project_dir, &rel) else {
+                        continue;
+                    };
                     seen.insert(code.clone());
                     locales.push(code.clone());
-                    let path = i18n_dir.join(format!("{code}.json"));
                     let mut entries = BTreeMap::new();
                     if let Ok(bytes) = std::fs::read(&path) {
                         let label = format!("i18n/{code}.json");
@@ -180,12 +209,12 @@ impl I18nDoc {
         Locale::new(locale).direction()
     }
 
-    /// Adds a new locale (e.g. `"fr"`, `"zh-Hans"`, `"ja"`, `"ko"`) if not already present.
+    /// Adds a new locale (e.g. `"fr"`, `"zh-Hans"`, `"ja"`, `"ko"`) if valid and not already present.
     ///
-    /// Returns `true` if the locale was newly added, or `false` if it already existed.
+    /// Returns `true` if the locale was newly added, or `false` if it is invalid or already existed.
     pub fn add_locale(&mut self, locale: &str) -> bool {
         let code = locale.trim();
-        if code.is_empty() || self.tables.contains_key(code) {
+        if !is_valid_locale_tag(code) || self.tables.contains_key(code) {
             return false;
         }
         self.locales.push(code.to_string());
@@ -371,7 +400,15 @@ impl I18nDoc {
         })?;
         let dirty: Vec<String> = self.dirty_locales.iter().cloned().collect();
         for code in &dirty {
-            let path = i18n_dir.join(format!("{code}.json"));
+            if !is_valid_locale_tag(code) {
+                return Err(EditorError::InvalidLocale(code.clone()));
+            }
+            let rel = format!("i18n/{code}.json");
+            let path =
+                resolve_safe_relative_path(project_dir, &rel).map_err(|e| EditorError::Io {
+                    path: project_dir.join(&rel),
+                    message: e.to_string(),
+                })?;
             let json = self.serialize_locale_json(code);
             write_atomic_bytes(&path, json.as_bytes()).map_err(|e| EditorError::Io {
                 path,

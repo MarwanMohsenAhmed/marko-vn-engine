@@ -122,92 +122,125 @@ pub struct WindowsExportReport {
 pub fn audit_project_assets(project_root: &Path, limits: &BudgetLimits) -> BudgetReport {
     let mut report = BudgetReport::default();
     let assets_dir = project_root.join("assets");
-    let kind_map = load_asset_kinds(&assets_dir.join("assets.json"));
+    let canon_project_root = std::fs::canonicalize(project_root).ok();
 
-    if let Ok(entries) = std::fs::read_dir(&assets_dir) {
-        let mut files: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file() && p.file_name().and_then(|s| s.to_str()) != Some("assets.json")
-            })
-            .collect();
-        files.sort();
-
-        for path in files {
-            let fname = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_string();
-            let rel_path = format!("assets/{fname}");
-            let bytes = std::fs::read(&path).unwrap_or_default();
-            let file_bytes = bytes.len() as u64;
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-
-            let kind = kind_map
-                .get(&fname)
-                .cloned()
-                .unwrap_or_else(|| infer_kind(&fname, &ext));
-
-            let (dimensions, header_valid) = if ext == "png" {
-                match read_png_ihdr_dims(&bytes) {
-                    Some(d) => (Some(d), true),
-                    None => (None, false),
-                }
-            } else if ext == "webp" {
-                match read_webp_dims(&bytes) {
-                    Some(d) => (Some(d), true),
-                    None => (
-                        None,
-                        bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
-                    ),
-                }
-            } else if ext == "ogg" {
-                (None, bytes.starts_with(b"OggS"))
-            } else {
-                (None, true)
-            };
-
-            let est_rgba_bytes = dimensions.map_or(0, |(w, h)| u64::from(w) * u64::from(h) * 4);
-
-            if !header_valid {
+    let assets_dir_allowed = if std::fs::symlink_metadata(&assets_dir).is_ok() {
+        match (&canon_project_root, std::fs::canonicalize(&assets_dir)) {
+            (Some(canon_proj), Ok(canon_assets)) if canon_assets.starts_with(canon_proj) => {
+                Some((canon_proj.clone(), canon_assets))
+            }
+            _ => {
                 report
-                    .warnings
-                    .push(format!("{rel_path}: stub or invalid {ext} header"));
+                    .violations
+                    .push("assets: symlink or path escapes project root directory".to_string());
+                None
             }
-            if file_bytes > limits.max_single_file_bytes {
-                report.violations.push(format!(
-                    "{rel_path}: size {file_bytes} B exceeds single-file cap {} B",
-                    limits.max_single_file_bytes
-                ));
-            }
-            if kind == "background" {
-                if let Some((w, h)) = dimensions {
-                    if w > limits.max_bg_width || h > limits.max_bg_height {
+        }
+    } else {
+        None
+    };
+
+    let kind_map = vn_tools::resolve_safe_relative_path(project_root, "assets/assets.json")
+        .map(|p| load_asset_kinds(&p))
+        .unwrap_or_default();
+
+    if let Some((canon_proj, canon_assets)) = assets_dir_allowed {
+        if let Ok(entries) = std::fs::read_dir(&assets_dir) {
+            let mut files: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file() && p.file_name().and_then(|s| s.to_str()) != Some("assets.json")
+                })
+                .collect();
+            files.sort();
+
+            for path in files {
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let rel_path = format!("assets/{fname}");
+                match std::fs::canonicalize(&path) {
+                    Ok(canon_target)
+                        if canon_target.starts_with(&canon_proj)
+                            && canon_target.starts_with(&canon_assets) => {}
+                    _ => {
                         report.violations.push(format!(
-                            "{rel_path}: background {w}x{h} exceeds {}x{} weak-device cap",
-                            limits.max_bg_width, limits.max_bg_height
+                            "{rel_path}: symlink or path escapes project assets directory"
                         ));
+                        continue;
                     }
                 }
-            }
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                let file_bytes = bytes.len() as u64;
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
 
-            report.total_disk_bytes = report.total_disk_bytes.saturating_add(file_bytes);
-            report.total_est_rgba_bytes =
-                report.total_est_rgba_bytes.saturating_add(est_rgba_bytes);
-            report.assets.push(AssetInfo {
-                rel_path,
-                kind,
-                file_bytes,
-                dimensions,
-                est_rgba_bytes,
-                header_valid,
-            });
+                let kind = kind_map
+                    .get(&fname)
+                    .cloned()
+                    .unwrap_or_else(|| infer_kind(&fname, &ext));
+
+                let (dimensions, header_valid) = if ext == "png" {
+                    match read_png_ihdr_dims(&bytes) {
+                        Some(d) => (Some(d), true),
+                        None => (None, false),
+                    }
+                } else if ext == "webp" {
+                    match read_webp_dims(&bytes) {
+                        Some(d) => (Some(d), true),
+                        None => (
+                            None,
+                            bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+                        ),
+                    }
+                } else if ext == "ogg" {
+                    (None, bytes.starts_with(b"OggS"))
+                } else {
+                    (None, true)
+                };
+
+                let est_rgba_bytes = dimensions.map_or(0, |(w, h)| u64::from(w) * u64::from(h) * 4);
+
+                if !header_valid {
+                    report
+                        .warnings
+                        .push(format!("{rel_path}: stub or invalid {ext} header"));
+                }
+                if file_bytes > limits.max_single_file_bytes {
+                    report.violations.push(format!(
+                        "{rel_path}: size {file_bytes} B exceeds single-file cap {} B",
+                        limits.max_single_file_bytes
+                    ));
+                }
+                if kind == "background" {
+                    if let Some((w, h)) = dimensions {
+                        if w > limits.max_bg_width || h > limits.max_bg_height {
+                            report.violations.push(format!(
+                                "{rel_path}: background {w}x{h} exceeds {}x{} weak-device cap",
+                                limits.max_bg_width, limits.max_bg_height
+                            ));
+                        }
+                    }
+                }
+
+                report.total_disk_bytes = report.total_disk_bytes.saturating_add(file_bytes);
+                report.total_est_rgba_bytes =
+                    report.total_est_rgba_bytes.saturating_add(est_rgba_bytes);
+                report.assets.push(AssetInfo {
+                    rel_path,
+                    kind,
+                    file_bytes,
+                    dimensions,
+                    est_rgba_bytes,
+                    header_valid,
+                });
+            }
         }
     }
 
@@ -285,15 +318,16 @@ pub fn export_windows_bundle(
 
     // Sprint 7: Write itch.io / Steam-friendly launch manifest & Windows launcher script.
     let manifest_path = out_dir.join("manifest.json");
-    let manifest_json = format!(
-        "{{\n  \"game_id\": \"{}\",\n  \"platform\": \"windows-x64\",\n  \"bundle\": \"{}.vnbundle\",\n  \"pak\": \"{}.vnpak\",\n  \"exe\": \"vn-app.exe\"\n}}\n",
-        ws.summary().game_id,
-        ws.summary().game_id,
-        ws.summary().game_id
-    );
-    let _ = vn_tools::write_json_atomic(&manifest_path, &manifest_json);
+    let manifest_json = format_windows_manifest_json(&ws.summary().game_id);
+    vn_tools::write_json_atomic(&manifest_path, &manifest_json).map_err(|e| EditorError::Io {
+        path: manifest_path,
+        message: e.to_string(),
+    })?;
     let bat_path = out_dir.join("launch.bat");
-    let _ = std::fs::write(&bat_path, "@echo off\r\nvn-app.exe .\r\n");
+    std::fs::write(&bat_path, "@echo off\r\nvn-app.exe .\r\n").map_err(|e| EditorError::Io {
+        path: bat_path,
+        message: e.to_string(),
+    })?;
 
     Ok(WindowsExportReport {
         bundles,
@@ -301,6 +335,63 @@ pub fn export_windows_bundle(
         exe_path,
         report_path,
     })
+}
+
+/// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) to prevent markup or
+/// attribute injection in generated HTML bootstrap pages.
+#[must_use]
+pub fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Formats the Windows launch `manifest.json` with strict RFC 8259 JSON string escaping.
+#[must_use]
+pub fn format_windows_manifest_json(game_id: &str) -> String {
+    let mut out = String::from("{\n  \"game_id\": ");
+    write_json_str(&mut out, game_id);
+    out.push_str(",\n  \"platform\": \"windows-x64\",\n  \"bundle\": ");
+    write_json_str(&mut out, &format!("{game_id}.vnbundle"));
+    out.push_str(",\n  \"pak\": ");
+    write_json_str(&mut out, &format!("{game_id}.vnpak"));
+    out.push_str(",\n  \"exe\": \"vn-app.exe\"\n}\n");
+    out
+}
+
+/// Formats the Web/HTML5 `index.html` bootstrap page with HTML-escaped attributes and text.
+#[must_use]
+pub fn format_web_index_html(default_locale: &str, game_id: &str) -> String {
+    let safe_locale = escape_html(default_locale);
+    let safe_id = escape_html(game_id);
+    format!(
+        "<!doctype html>\n<html lang=\"{safe_locale}\">\n<head><meta charset=\"utf-8\"><title>{safe_id}</title></head>\n<body><canvas id=\"vn-canvas\" width=\"1280\" height=\"720\"></canvas><p>Marko VN Web Pack — bundle: {safe_id}.vnbundle</p></body>\n</html>\n"
+    )
+}
+
+/// Formats the Android `android-pack.json` metadata with strict RFC 8259 JSON string escaping.
+#[must_use]
+pub fn format_android_pack_json(game_id: &str, limits: &BudgetLimits) -> String {
+    let mut out = String::from("{\n  \"game_id\": ");
+    write_json_str(&mut out, game_id);
+    out.push_str(",\n  \"platform\": \"android-arm64\",\n  \"bundle\": ");
+    write_json_str(&mut out, &format!("{game_id}.vnbundle"));
+    out.push_str(",\n  \"pak\": ");
+    write_json_str(&mut out, &format!("{game_id}.vnpak"));
+    out.push_str(&format!(
+        ",\n  \"max_doll_layers\": {},\n  \"max_rgba_bytes\": {}\n}}\n",
+        limits.max_doll_layers, limits.max_total_rgba_bytes
+    ));
+    out
 }
 
 /// Exports a budget-gated **Web / HTML5 (WASM)** packaging folder containing
@@ -311,12 +402,7 @@ pub fn export_web_pack(
     limits: &BudgetLimits,
 ) -> Result<WindowsExportReport, EditorError> {
     let report = export_windows_bundle(ws, out_dir, None, limits)?;
-    let html = format!(
-        "<!doctype html>\n<html lang=\"{}\">\n<head><meta charset=\"utf-8\"><title>{}</title></head>\n<body><canvas id=\"vn-canvas\" width=\"1280\" height=\"720\"></canvas><p>Marko VN Web Pack — bundle: {}.vnbundle</p></body>\n</html>\n",
-        ws.summary().default_locale,
-        ws.summary().game_id,
-        ws.summary().game_id
-    );
+    let html = format_web_index_html(&ws.summary().default_locale, &ws.summary().game_id);
     let html_path = out_dir.join("index.html");
     std::fs::write(&html_path, html).map_err(|e| EditorError::Io {
         path: html_path,
@@ -333,14 +419,7 @@ pub fn export_android_pack(
     limits: &BudgetLimits,
 ) -> Result<WindowsExportReport, EditorError> {
     let report = export_windows_bundle(ws, out_dir, None, limits)?;
-    let meta = format!(
-        "{{\n  \"game_id\": \"{}\",\n  \"platform\": \"android-arm64\",\n  \"bundle\": \"{}.vnbundle\",\n  \"pak\": \"{}.vnpak\",\n  \"max_doll_layers\": {},\n  \"max_rgba_bytes\": {}\n}}\n",
-        ws.summary().game_id,
-        ws.summary().game_id,
-        ws.summary().game_id,
-        limits.max_doll_layers,
-        limits.max_total_rgba_bytes
-    );
+    let meta = format_android_pack_json(&ws.summary().game_id, limits);
     vn_tools::write_json_atomic(&out_dir.join("android-pack.json"), &meta).map_err(|e| {
         EditorError::Io {
             path: out_dir.join("android-pack.json"),

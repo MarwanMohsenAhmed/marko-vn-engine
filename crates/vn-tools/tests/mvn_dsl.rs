@@ -44,3 +44,28 @@ fn mvn_rejects_dangling_label_and_bad_menu() {
         compile_mvn_to_story_json("label a:\n  menu \"q\":\n    \"opt_no_arrow\"\n  end").is_err()
     );
 }
+
+#[test]
+fn mvn_rejects_reversed_nested_and_stray_label_parentheses() {
+    let malformed = [
+        "label foo)(bar:\n  end",
+        "label )(:\n  end",
+        "label foo):\n  end",
+        "label foo((a)):\n  end",
+        "label foo(a) trailing:\n  end",
+        "label foo(a:\n  end",
+    ];
+    for script in malformed {
+        assert!(
+            compile_mvn_to_story_json(script).is_err(),
+            "malformed .mvn header must error without panic: {script:?}"
+        );
+    }
+
+    // Valid parameterized label still compiles cleanly.
+    let ok = compile_mvn_to_story_json("label sub_serve(cup, sugar):\n  return\n")
+        .expect("valid parameterized label");
+    assert_eq!(ok.label_count, 1);
+    assert!(ok.story_json.contains("\"cup\""));
+    assert!(ok.story_json.contains("\"sugar\""));
+}

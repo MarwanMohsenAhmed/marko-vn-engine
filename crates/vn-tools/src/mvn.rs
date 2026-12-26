@@ -127,18 +127,40 @@ pub fn compile_mvn_to_story_json(source: &str) -> Result<MvnCompileOutput, MvnPa
                 message: "label header must end with `:`".to_string(),
             })?;
             let (name, params) = if let Some(paren) = header.find('(') {
-                let end = header.find(')').ok_or_else(|| MvnParseError {
+                let name_part = header[..paren].trim();
+                if name_part.contains(')') {
+                    return Err(MvnParseError {
+                        line: line_no,
+                        message: "unexpected `)` before `(` in label header".to_string(),
+                    });
+                }
+                let after_open = &header[paren + 1..];
+                let rel_end = after_open.find(')').ok_or_else(|| MvnParseError {
                     line: line_no,
                     message: "unclosed `(` in label params".to_string(),
                 })?;
-                let params: Vec<String> = header[paren + 1..end]
+                let inside = &after_open[..rel_end];
+                let trailing = after_open[rel_end + 1..].trim();
+                if inside.contains('(') || !trailing.is_empty() {
+                    return Err(MvnParseError {
+                        line: line_no,
+                        message: "malformed parameter parentheses in label header".to_string(),
+                    });
+                }
+                let params: Vec<String> = inside
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned)
                     .collect();
-                (header[..paren].trim().to_string(), params)
+                (name_part.to_string(), params)
             } else {
+                if header.contains(')') {
+                    return Err(MvnParseError {
+                        line: line_no,
+                        message: "unexpected `)` in label header".to_string(),
+                    });
+                }
                 (header.trim().to_string(), Vec::new())
             };
             if name.is_empty() {

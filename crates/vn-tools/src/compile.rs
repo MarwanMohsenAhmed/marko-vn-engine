@@ -362,7 +362,12 @@ pub fn pack_assets_archive(
     let archive = if let Some(archive_path) = output_archive {
         let mut pak = PakBuilder::new();
         for asset in &compiled.assets.assets {
-            let disk_path = project_dir.join(&asset.path);
+            let disk_path = crate::vfs::resolve_safe_relative_path(project_dir, &asset.path)
+                .map_err(|source| ToolError::Io {
+                    operation: "resolve asset path",
+                    path: project_dir.join(&asset.path),
+                    source,
+                })?;
             pak.add_file(&asset.id, &asset.path, &disk_path)?;
         }
         Some(pak.write_file(archive_path)?)

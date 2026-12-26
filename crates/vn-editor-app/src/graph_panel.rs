@@ -202,7 +202,7 @@ impl StoryGraphPanel {
                     x: 200.0,
                     y: 160.0,
                     comment: String::new(),
-                    raw_fields: BTreeMap::from([("target".to_string(), format!("\"{entry}\""))]),
+                    raw_fields: BTreeMap::from([("target".to_string(), json_quote(&entry))]),
                 });
                 self.rebuild_from_workspace(ws, &active_locale);
                 *status_msg = format!("Added Jump node '{id}'");
@@ -221,7 +221,7 @@ impl StoryGraphPanel {
                     comment: String::new(),
                     raw_fields: BTreeMap::from([
                         ("condition".to_string(), "\"true\"".to_string()),
-                        ("target".to_string(), format!("\"{entry}\"")),
+                        ("target".to_string(), json_quote(&entry)),
                     ]),
                 });
                 self.rebuild_from_workspace(ws, &active_locale);
@@ -239,7 +239,7 @@ impl StoryGraphPanel {
                     x: 240.0,
                     y: 200.0,
                     comment: String::new(),
-                    raw_fields: BTreeMap::from([("target".to_string(), format!("\"{entry}\""))]),
+                    raw_fields: BTreeMap::from([("target".to_string(), json_quote(&entry))]),
                 });
                 self.rebuild_from_workspace(ws, &active_locale);
                 *status_msg = format!("Added Call node '{id}'");
@@ -610,4 +610,10 @@ fn truncate_chars(s: &str, max: usize) -> String {
     } else {
         collected
     }
+}
+
+fn json_quote(s: &str) -> String {
+    let mut out = String::new();
+    vn_tools::json::write_json_str(&mut out, s);
+    out
 }

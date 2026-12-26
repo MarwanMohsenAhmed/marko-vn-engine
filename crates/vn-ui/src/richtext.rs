@@ -217,6 +217,11 @@ pub fn parse_rich_text(input: &str) -> RichText {
 
 fn parse_hex_color(hex: &str) -> Option<Color> {
     let digits = hex.strip_prefix('#')?;
+    // Guard against multi-byte UTF-8 inputs whose byte length happens to be 6 or 8
+    // (e.g. Arabic or emoji), which would otherwise panic on ASCII byte slicing.
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     if digits.len() == 6 {
         let r = u8::from_str_radix(&digits[0..2], 16).ok()?;
         let g = u8::from_str_radix(&digits[2..4], 16).ok()?;

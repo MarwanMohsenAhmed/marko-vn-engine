@@ -95,17 +95,14 @@ impl UiDesignerPanel {
             return;
         }
         self.loaded_project = ws.summary().game_id.clone();
-        let theme_path = ws.root().join("ui").join("theme.json");
-        self.theme = std::fs::read_to_string(&theme_path)
-            .ok()
-            .and_then(|raw| ThemeDoc::from_json(&raw).ok())
-            .unwrap_or_default();
-        let path = ws.root().join("ui").join("screens").join(&self.screen_name);
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(doc) = UiDoc::from_json(&self.screen_name, &raw) {
-                self.selected_id = doc.root.id.clone();
-                self.doc = doc;
-                return;
+        self.theme = load_safe_theme(ws.root());
+        if let Ok(path) = resolve_safe_screen_path(ws.root(), &self.screen_name) {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(doc) = UiDoc::from_json(&self.screen_name, &raw) {
+                    self.selected_id = doc.root.id.clone();
+                    self.doc = doc;
+                    return;
+                }
             }
         }
         self.doc = UiDoc::default_dialogue_screen();
@@ -153,29 +150,38 @@ impl UiDesignerPanel {
             ui.selectable_value(&mut self.dir_mode, DirMode::Rtl, "RTL");
             ui.separator();
             if ui.button("Save & Validate").clicked() {
-                let target = ws.root().join("ui").join("screens").join(&self.screen_name);
-                let json = self.doc.to_json();
-                match vn_tools::write_json_atomic(&target, &json) {
-                    Ok(()) => {
-                        let diags = ws.revalidate();
-                        *status_msg = format!(
-                            "Saved {} ({} errors, {} warnings)",
-                            target.display(),
-                            diags.error_count(),
-                            diags.warning_count()
-                        );
+                match resolve_safe_screen_path(ws.root(), &self.screen_name) {
+                    Ok(target) => {
+                        let json = self.doc.to_json();
+                        match vn_tools::write_json_atomic(&target, &json) {
+                            Ok(()) => {
+                                let diags = ws.revalidate();
+                                *status_msg = format!(
+                                    "Saved {} ({} errors, {} warnings)",
+                                    target.display(),
+                                    diags.error_count(),
+                                    diags.warning_count()
+                                );
+                            }
+                            Err(e) => *status_msg = format!("UI save failed: {e}"),
+                        }
                     }
-                    Err(e) => *status_msg = format!("UI save failed: {e}"),
+                    Err(e) => *status_msg = format!("Invalid screen path: {e}"),
                 }
             }
             if ui.button("Load").clicked() {
-                let target = ws.root().join("ui").join("screens").join(&self.screen_name);
-                match std::fs::read_to_string(&target)
+                match resolve_safe_screen_path(ws.root(), &self.screen_name)
                     .map_err(|e| e.to_string())
-                    .and_then(|raw| {
-                        UiDoc::from_json(&self.screen_name, &raw).map_err(|e| e.to_string())
+                    .and_then(|target| {
+                        std::fs::read_to_string(&target)
+                            .map_err(|e| e.to_string())
+                            .and_then(|raw| {
+                                UiDoc::from_json(&self.screen_name, &raw)
+                                    .map(|doc| (target, doc))
+                                    .map_err(|e| e.to_string())
+                            })
                     }) {
-                    Ok(doc) => {
+                    Ok((target, doc)) => {
                         self.selected_id = doc.root.id.clone();
                         self.doc = doc;
                         *status_msg = format!("Loaded {}", target.display());
@@ -662,5 +668,76 @@ fn paint_draw_cmd(painter: &egui::Painter, origin: Pos2, scale: f32, cmd: &DrawC
             let p = Pos2::new(origin.x + cx * scale, origin.y + cy * scale);
             painter.circle_filled(p, (size * scale * 0.4).max(2.0), to_egui_color(*color));
         }
+    }
+}
+
+fn load_safe_theme(project_root: &std::path::Path) -> ThemeDoc {
+    vn_tools::resolve_safe_relative_path(project_root, "ui/theme.json")
+        .ok()
+        .and_then(|theme_path| std::fs::read_to_string(&theme_path).ok())
+        .and_then(|raw| ThemeDoc::from_json(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn resolve_safe_screen_path(
+    project_root: &std::path::Path,
+    screen_name: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let screens_dir = project_root.join("ui").join("screens");
+    let _ = vn_tools::resolve_safe_relative_path(&screens_dir, screen_name)?;
+    let rel = format!("ui/screens/{screen_name}");
+    let resolved = vn_tools::resolve_safe_relative_path(project_root, &rel)?;
+    if let (Ok(canon_root), Ok(canon_screens)) = (
+        std::fs::canonicalize(project_root),
+        std::fs::canonicalize(&screens_dir),
+    ) {
+        if !canon_screens.starts_with(&canon_root) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "ui/screens directory escapes project root via symlink",
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_safe_theme, resolve_safe_screen_path};
+
+    #[cfg(unix)]
+    #[test]
+    fn ui_designer_rejects_symlinked_screens_and_theme_outside_project() {
+        let base = std::env::temp_dir().join(format!(
+            "vn_editor_ui_symlink_screens_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let outside = base.join("outside_ui");
+        std::fs::create_dir_all(project.join("ui")).expect("create project ui");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(outside.join("dialogue.json"), r#"{"name":"evil"}"#).expect("write screen");
+        std::fs::write(outside.join("theme.json"), r#"{"accent":[1,2,3,255]}"#)
+            .expect("write theme");
+        std::os::unix::fs::symlink(&outside, project.join("ui/screens")).expect("symlink screens");
+        std::os::unix::fs::symlink(outside.join("theme.json"), project.join("ui/theme.json"))
+            .expect("symlink theme");
+
+        assert!(
+            resolve_safe_screen_path(&project, "dialogue.json").is_err(),
+            "symlinked ui/screens/ outside project root must be rejected"
+        );
+        assert!(
+            resolve_safe_screen_path(&project, "new_screen.json").is_err(),
+            "writing new screen inside symlinked ui/screens/ outside project root must be rejected"
+        );
+        let theme = load_safe_theme(&project);
+        assert_ne!(
+            theme.accent,
+            [1, 2, 3, 255],
+            "symlinked ui/theme.json outside project root must not be loaded"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

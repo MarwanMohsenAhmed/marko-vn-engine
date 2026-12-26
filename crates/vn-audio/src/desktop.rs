@@ -56,8 +56,11 @@ fn validate_contained_audio_path(root: &Path, track: &str) -> Result<PathBuf, Au
             }
         }
     }
-    // Also reject backslash parent traversal on Unix hosts where `\` is not a separator.
-    if track.split(['/', '\\']).any(|seg| seg == "..")
+    // Also reject leading slashes/backslashes, NUL bytes, drive prefixes, and backslash traversal.
+    if track.starts_with('/')
+        || track.starts_with('\\')
+        || track.contains('\0')
+        || track.split(['/', '\\']).any(|seg| seg == "..")
         || (track.len() >= 2
             && track.as_bytes()[0].is_ascii_alphabetic()
             && track.as_bytes()[1] == b':')

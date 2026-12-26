@@ -54,7 +54,7 @@ pub use crate::play::{
 };
 pub use crate::schema::{BuiltinEffectSpec, HostEffectDecl, RawGrant, PROJECT_FORMAT_VERSION};
 pub use crate::ui_schema::validate_ui_dir;
-pub use crate::vfs::{DiskFs, OverlayFs, VirtualFs};
+pub use crate::vfs::{resolve_safe_relative_path, DiskFs, OverlayFs, VirtualFs};
 pub use crate::voice::{
     export_voice_csv, export_voice_csv_compiled, VoiceExportReport, VoiceLineRow, VoiceLineSpec,
 };

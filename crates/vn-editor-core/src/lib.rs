@@ -25,11 +25,14 @@ pub use crate::catalogs_doc::{
     LocationEntry, OutfitEntry, QuestEntry, MAX_DOLL_LAYERS,
 };
 pub use crate::export::{
-    audit_project_assets, export_android_pack, export_web_pack, export_windows_bundle,
+    audit_project_assets, escape_html, export_android_pack, export_web_pack, export_windows_bundle,
+    format_android_pack_json, format_web_index_html, format_windows_manifest_json,
     read_png_ihdr_dims, read_webp_dims, AssetInfo, BudgetLimits, BudgetReport, WindowsExportReport,
 };
 pub use crate::graph_doc::{GraphDoc, GraphEdge, GraphLabel, GraphNode, GraphPort};
-pub use crate::i18n_doc::{I18nDoc, I18nFilter, I18nRowStatus, I18nRowSummary};
+pub use crate::i18n_doc::{
+    is_valid_locale_tag, I18nDoc, I18nFilter, I18nRowStatus, I18nRowSummary,
+};
 pub use crate::meta_screens::ScreenTemplate;
 pub use crate::play_session::{PlayError, PlaySession};
 pub use crate::presentation::{
