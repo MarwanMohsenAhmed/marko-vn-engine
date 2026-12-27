@@ -217,6 +217,7 @@ fn arabic_lam_alef_ligature_reveal_is_cluster_stable() {
         .render_to_rgba_with_reveals(&cmd, &[(0, 1)], clear, 300, 100)
         .unwrap();
     let layout_count_after_1 = gpu.layout_cache_len();
+    let text_count_after_1 = gpu.text_cache_len();
     let r2 = gpu
         .render_to_rgba_with_reveals(&cmd, &[(0, 2)], clear, 300, 100)
         .unwrap();
@@ -224,6 +225,11 @@ fn arabic_lam_alef_ligature_reveal_is_cluster_stable() {
         gpu.layout_cache_len(),
         layout_count_after_1,
         "layout cache must not grow across typewriter reveal steps"
+    );
+    assert_eq!(
+        gpu.text_cache_len(),
+        text_count_after_1,
+        "text cache must not grow across typewriter reveal steps"
     );
     let rfull = gpu
         .render_to_rgba_with_reveals(&cmd, &[], clear, 300, 100)
@@ -257,4 +263,55 @@ fn arabic_lam_alef_ligature_reveal_is_cluster_stable() {
             );
         }
     }
+}
+
+#[test]
+fn rgba_equality_reveal_some_total_matches_none() {
+    let Some(font_bytes) = load_arabic_font() else {
+        eprintln!("skipping reveal RGBA equality test (no Arabic TTF found on host)");
+        return;
+    };
+    let Some(mut gpu) = headless(360, 120, vec![font_bytes]) else {
+        return;
+    };
+    // Escaped Arabic with tashkeel + Lam-Alef ligature + mixed digits/Latin.
+    let text = "\u{0633}\u{0644}\u{0627}\u{0645}\u{064c} 500 VIP";
+    let total_clusters = text.chars().count();
+    let clear = Color::rgb(12, 16, 24);
+
+    let cmd_none = vec![DrawCmd::Text {
+        text: text.to_string(),
+        rect: Rect::new(20.0, 20.0, 320.0, 80.0),
+        size: 28.0,
+        color: Color::rgb(255, 255, 255),
+        align: Align::Start,
+        direction: Direction::Rtl,
+        reveal_clusters: None,
+    }];
+    let cmd_some_total = vec![DrawCmd::Text {
+        text: text.to_string(),
+        rect: Rect::new(20.0, 20.0, 320.0, 80.0),
+        size: 28.0,
+        color: Color::rgb(255, 255, 255),
+        align: Align::Start,
+        direction: Direction::Rtl,
+        reveal_clusters: Some(total_clusters),
+    }];
+
+    let rgba_none = gpu.render_to_rgba(&cmd_none, clear, 360, 120).unwrap();
+    let rgba_some_cmd = gpu
+        .render_to_rgba(&cmd_some_total, clear, 360, 120)
+        .unwrap();
+    let rgba_some_override = gpu
+        .render_to_rgba_with_reveals(&cmd_none, &[(0, total_clusters)], clear, 360, 120)
+        .unwrap();
+
+    assert_eq!(
+        rgba_some_cmd, rgba_none,
+        "DrawCmd::Text with reveal_clusters=Some(total) must produce byte-identical RGBA to None"
+    );
+    assert_eq!(
+        rgba_some_override, rgba_none,
+        "render_to_rgba_with_reveals(Some(total)) must produce byte-identical RGBA to None"
+    );
 }

@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use vn_audio::desktop::{AudioAssetLoader, FileAssetLoader, RodioBackend};
 use vn_audio::{AudioError, AudioMixer};
@@ -18,7 +19,7 @@ use vn_story::FrameKind;
 use vn_ui::UiState;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -48,6 +49,7 @@ struct PlayerApp {
     cursor_pos: Option<(f32, f32)>,
     hovered_choice: Option<usize>,
     focused_choice: usize,
+    last_tick: Instant,
 }
 
 impl PlayerApp {
@@ -62,6 +64,7 @@ impl PlayerApp {
             cursor_pos: None,
             hovered_choice: None,
             focused_choice: 0,
+            last_tick: Instant::now(),
         }
     }
 
@@ -124,12 +127,15 @@ impl PlayerApp {
         if session.engine().current_frame().map(|f| f.kind) == Some(FrameKind::Menu) {
             return;
         }
-        if let Err(err) = session.continue_step() {
-            eprintln!("vn-app step error: {err}");
+        match session.advance_or_complete() {
+            Ok(true) => {
+                self.focused_choice = 0;
+                self.hovered_choice = None;
+                self.sync_audio();
+            }
+            Ok(false) => {}
+            Err(err) => eprintln!("vn-app step error: {err}"),
         }
-        self.focused_choice = 0;
-        self.hovered_choice = None;
-        self.sync_audio();
     }
 
     fn handle_left_click(&mut self) {
@@ -139,8 +145,15 @@ impl PlayerApp {
         if session.engine().current_frame().map(|f| f.kind) == Some(FrameKind::Menu) {
             let hit = self.window.as_ref().and_then(|win| {
                 let size = win.inner_size();
+                let scale = win.scale_factor() as f32;
                 let (cx, cy) = self.cursor_pos?;
-                session.hit_test_menu_choice(cx, cy, size.width as f32, size.height as f32)
+                session.hit_test_menu_choice_scaled(
+                    cx,
+                    cy,
+                    size.width as f32,
+                    size.height as f32,
+                    scale,
+                )
             });
             if let Some(idx) = hit {
                 self.choose_index(idx);
@@ -210,8 +223,15 @@ impl PlayerApp {
                 }
             }
         }
-        let (clear, cmds) =
-            session.render_draw_list_with_state(size.width as f32, size.height as f32, &ui_state);
+        let scale = window.scale_factor() as f32;
+        let measurer = renderer.text_measurer();
+        let (clear, cmds) = session.render_draw_list_scaled(
+            size.width as f32,
+            size.height as f32,
+            scale,
+            &ui_state,
+            Some(&measurer),
+        );
         if let Err(err) = renderer.render_to_surface(&cmds, clear, size.width, size.height) {
             eprintln!("vn-app render error: {err}");
         }
@@ -274,7 +294,14 @@ impl ApplicationHandler for PlayerApp {
                 let next_hover = match (&self.window, &self.session) {
                     (Some(win), Some(session)) => {
                         let size = win.inner_size();
-                        session.hit_test_menu_choice(cx, cy, size.width as f32, size.height as f32)
+                        let scale = win.scale_factor() as f32;
+                        session.hit_test_menu_choice_scaled(
+                            cx,
+                            cy,
+                            size.width as f32,
+                            size.height as f32,
+                            scale,
+                        )
                     }
                     _ => None,
                 };
@@ -337,6 +364,28 @@ impl ApplicationHandler for PlayerApp {
             },
             WindowEvent::RedrawRequested => self.render(),
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+        let mut animating = false;
+        let mut changed = false;
+        if let Some(session) = &mut self.session {
+            changed = session.tick_typewriter(dt);
+            animating = !session.is_reveal_complete();
+        }
+        if changed {
+            if let Some(win) = &self.window {
+                win.request_redraw();
+            }
+        }
+        if animating {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(16)));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }

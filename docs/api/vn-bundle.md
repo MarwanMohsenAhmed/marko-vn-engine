@@ -22,7 +22,7 @@
 | Constant | Module | Summary |
 | --- | --- | --- |
 | `pub const BUNDLE_MAGIC: [u8` | `bundle` | 8-byte magic header identifying `.vnbundle` files. |
-| `pub const BUNDLE_FORMAT_VERSION: u32 = 1` | `bundle` | Current `.vnbundle` binary format version. |
+| `pub const BUNDLE_FORMAT_VERSION: u32 = 2` | `bundle` | Current `.vnbundle` binary format version (decoder supports v1 and v2). |
 | `pub const BUNDLE_HEADER_LEN: usize = 28` | `bundle` | Fixed byte length of the `.vnbundle` header. |
 | `pub const FNV1A64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325` | `checksum` | Standard FNV-1a 64-bit offset basis (`14695981039346656037`). |
 | `pub const FNV1A64_PRIME: u64 = 0x0100_0000_01b3` | `checksum` | Standard FNV-1a 64-bit prime (`1099511628211`). |

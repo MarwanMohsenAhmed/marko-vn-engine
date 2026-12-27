@@ -1,6 +1,6 @@
 # Marko VN Engine — Crate API Reference (`docs/api/`)
 
-Per-crate public API and function summaries generated directly from the final Phase 11 workspace source across all 15 crates, intended as a quick-reference surface for the upcoming UI editor and host shell integration.
+Per-crate public API and function summaries across all 20 workspace crates (15 core/runtime/presentation/tooling crates with per-crate API tables below, plus the 5 Phase C/D scripting, playback, player, and editor crates).
 
 | Crate | Public Types | Free Functions | Public Methods | Workspace Deps | Summary |
 | --- | ---: | ---: | ---: | --- | --- |
@@ -19,4 +19,9 @@ Per-crate public API and function summaries generated directly from the final Ph
 | [`vn-gpu`](vn-gpu.md) | 2 | 0 | 35 | `vn-ui`, `vn-media` | Cross-platform wgpu + WGSL GPU renderer for vn-ui draw lists (Windows DX12/Vulkan, Linux Vulkan/GLES3, macOS Metal, Android Vulkan/GLES3, WebGPU). |
 | [`vn-audio`](vn-audio.md) | 19 | 1 | 63 | `vn-core`, `vn-story` | Deterministic multi-channel audio mixer, voice ducking, crossfade, and pluggable backends for the Marko VN Engine |
 | [`vn-tools`](vn-tools.md) | 32 | 23 | 49 | `vn-core`, `vn-i18n`, `vn-state`, `vn-story`, `vn-save`, `vn-actor`, `vn-world`, `vn-sim`, `vn-runtime`, `vn-bundle` | Deterministic headless content toolchain for the Marko VN Engine |
-| **Total (15 crates)** | **270** | **70** | **774** | — | — |
+| `vn-script` | — | — | — | `vn-core` | Sandboxed, integer-only, deterministic Rhai script compiler/evaluator with operation limits and transactional buffers |
+| `vn-player` | — | — | — | `vn-core`, `vn-i18n`, `vn-state`, `vn-story`, `vn-sim`, `vn-runtime`, `vn-bundle`, `vn-tools`, `vn-ui`, `vn-script` | Canonical headless `PlaySession`, DPI-scaled RTL/LTR dialogue/name-box/choice/backlog draw lists, typewriter reveal, menu hit-testing, and `std.run_rhai` host bridge |
+| `vn-app` | — | — | — | `vn-player`, `vn-gpu`, `vn-media`, `vn-audio`, `vn-story`, `vn-ui` | Standalone desktop game player shell (`winit` + `vn-gpu` + `vn-player`; zero editor dependency) |
+| `vn-editor-core` | — | — | — | `vn-player`, `vn-core`, `vn-i18n`, `vn-state`, `vn-story`, `vn-sim`, `vn-runtime`, `vn-bundle`, `vn-tools`, `vn-ui`, `vn-script` | Headless authoring backend: `Workspace`, multilingual `I18nDoc` + CSV/JSON round-trip, `GraphDoc`, `UiDoc`, `CatalogsDoc`, budget gate, and export packagers |
+| `vn-editor-app` | — | — | — | `vn-editor-core`, `vn-player`, `vn-gpu`, `vn-media`, `vn-audio`, `vn-i18n`, `vn-script`, `vn-story`, `vn-tools`, `vn-ui` | Native `egui`/`wgpu 30` docked desktop GUI editor with live `vn-gpu` preview viewport, RTL/grapheme-safe i18n table, UI Designer, graph/script/catalog editors, and Windows export |
+| **Total (20 crates)** | **270+** | **70+** | **774+** | — | 15 detailed Phase 11 API docs + 5 Phase C/D playback & editor crates |

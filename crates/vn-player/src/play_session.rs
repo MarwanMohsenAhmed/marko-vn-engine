@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use vn_bundle::{read_bundle_file, register_builtin_effects, BuiltinEffectBinding, PakArchive};
 use vn_core::{Id, Interner, Value};
 use vn_i18n::{Direction, Locale, Localizer};
@@ -14,8 +16,8 @@ use vn_runtime::{
 use vn_story::{Frame, FrameKind};
 use vn_tools::{compile_project, CompiledProject};
 use vn_ui::{
-    draw_list, hit_test, resolve, Align, ButtonStyle, DrawCmd, Layout, Node, Rect, Size, Theme,
-    UiState,
+    draw_list_scaled, hit_test, resolve_with_measurer, Align, ButtonStyle, DrawCmd, Layout, Node,
+    Rect, SafeAreaInsets, Size, TextMeasurer, Theme, UiState,
 };
 
 use crate::rhai_host::{
@@ -35,6 +37,9 @@ impl fmt::Display for PlayError {
 
 impl std::error::Error for PlayError {}
 
+/// Default typewriter reveal speed in grapheme clusters per second.
+pub const DEFAULT_TYPEWRITER_CPS: f32 = 45.0;
+
 /// Interactive Play Mode session shared by standalone `vn-app` and editor preview.
 pub struct PlaySession {
     engine: Engine,
@@ -45,6 +50,10 @@ pub struct PlaySession {
     asset_paths: BTreeMap<String, PathBuf>,
     pak: Option<PakArchive>,
     nvl_mode: bool,
+    typewriter_cps: f32,
+    reveal_elapsed_secs: f32,
+    reveal_total_clusters: usize,
+    reveal_complete: bool,
 }
 
 impl PlaySession {
@@ -202,7 +211,7 @@ impl PlaySession {
         let first = engine
             .step(EngineCommand::Continue)
             .map_err(|e| PlayError(format!("initial step: {e}")))?;
-        Ok(Self {
+        let mut session = Self {
             engine,
             localizer,
             active_locale,
@@ -211,7 +220,13 @@ impl PlaySession {
             asset_paths: BTreeMap::new(),
             pak,
             nvl_mode: false,
-        })
+            typewriter_cps: DEFAULT_TYPEWRITER_CPS,
+            reveal_elapsed_secs: 0.0,
+            reveal_total_clusters: 0,
+            reveal_complete: true,
+        };
+        session.reset_typewriter_for_current_frame();
+        Ok(session)
     }
 
     /// Toggles full-screen **NVL mode** presentation (does not affect `GameState`).
@@ -223,6 +238,139 @@ impl PlaySession {
     #[must_use]
     pub const fn is_nvl_mode(&self) -> bool {
         self.nvl_mode
+    }
+
+    /// Configured typewriter reveal speed in grapheme clusters per second (`0.0` = instant).
+    #[must_use]
+    pub const fn typewriter_speed(&self) -> f32 {
+        self.typewriter_cps
+    }
+
+    /// Configures the typewriter reveal speed in grapheme clusters per second.
+    ///
+    /// Pass `0.0` (or non-finite) for instant reveal. Does not affect `GameState`.
+    pub fn set_typewriter_speed(&mut self, clusters_per_sec: f32) {
+        self.typewriter_cps = if clusters_per_sec.is_finite() {
+            clusters_per_sec.max(0.0)
+        } else {
+            0.0
+        };
+        if self.typewriter_cps <= 0.0 {
+            self.reveal_complete = true;
+        } else if !self.reveal_complete {
+            let shown = (self.reveal_elapsed_secs * self.typewriter_cps).floor() as usize;
+            if shown >= self.reveal_total_clusters {
+                self.reveal_complete = true;
+            }
+        }
+    }
+
+    /// Returns the active cluster reveal limit for the current `Say` line, or `None`
+    /// when the line is fully revealed (or when no `Say` frame is active).
+    #[must_use]
+    pub fn current_reveal_clusters(&self) -> Option<usize> {
+        if self.reveal_complete || self.typewriter_cps <= 0.0 || self.reveal_total_clusters == 0 {
+            return None;
+        }
+        let shown = (self.reveal_elapsed_secs * self.typewriter_cps).floor() as usize;
+        if shown >= self.reveal_total_clusters {
+            None
+        } else {
+            Some(shown)
+        }
+    }
+
+    /// Total grapheme clusters in the current `Say` line (`0` for non-`Say` frames).
+    #[must_use]
+    pub const fn reveal_total_clusters(&self) -> usize {
+        self.reveal_total_clusters
+    }
+
+    /// Returns `true` when the current line's typewriter reveal has finished.
+    #[must_use]
+    pub fn is_reveal_complete(&self) -> bool {
+        self.current_reveal_clusters().is_none()
+    }
+
+    /// Immediately reveals the full current `Say` line.
+    ///
+    /// Returns `true` if the line was still mid-reveal before this call.
+    pub fn complete_reveal(&mut self) -> bool {
+        if self.is_reveal_complete() {
+            return false;
+        }
+        self.reveal_complete = true;
+        true
+    }
+
+    /// Advances the presentation-only typewriter reveal clock by `dt_secs`.
+    ///
+    /// Returns `true` if the visible cluster count changed (caller should redraw).
+    pub fn tick_typewriter(&mut self, dt_secs: f32) -> bool {
+        if self.reveal_complete
+            || self.typewriter_cps <= 0.0
+            || !dt_secs.is_finite()
+            || dt_secs <= 0.0
+        {
+            return false;
+        }
+        let before = self.current_reveal_clusters();
+        self.reveal_elapsed_secs += dt_secs;
+        let shown = (self.reveal_elapsed_secs * self.typewriter_cps).floor() as usize;
+        if shown >= self.reveal_total_clusters {
+            self.reveal_complete = true;
+        }
+        self.current_reveal_clusters() != before
+    }
+
+    /// Interactive click/advance handler shared by `vn-app` and `vn-editor-app`:
+    /// if the current `Say` line is still revealing, completes the line first and
+    /// returns `Ok(false)`; otherwise steps the story via [`Self::continue_step`]
+    /// and returns `Ok(true)`.
+    pub fn advance_or_complete(&mut self) -> Result<bool, PlayError> {
+        if self.engine.current_frame().map(|f| f.kind) == Some(FrameKind::Say)
+            && !self.is_reveal_complete()
+        {
+            self.complete_reveal();
+            return Ok(false);
+        }
+        let _ = self.continue_step()?;
+        Ok(true)
+    }
+
+    fn current_say_cluster_count(&self) -> usize {
+        let Some(frame) = self.engine.current_frame() else {
+            return 0;
+        };
+        if frame.kind != FrameKind::Say {
+            return 0;
+        }
+        let interner = self.engine.interner();
+        let raw_text = frame
+            .text
+            .and_then(|id| interner.resolve(id))
+            .map(|k| self.resolve_key_with_args(k, &frame.text_args))
+            .unwrap_or_default();
+        let plain = vn_ui::richtext::parse_rich_text(&raw_text).plain;
+        plain.graphemes(true).count()
+    }
+
+    fn reset_typewriter_for_current_frame(&mut self) {
+        self.reveal_elapsed_secs = 0.0;
+        self.reveal_total_clusters = self.current_say_cluster_count();
+        self.reveal_complete = self.reveal_total_clusters == 0 || self.typewriter_cps <= 0.0;
+    }
+
+    fn refresh_typewriter_total(&mut self) {
+        self.reveal_total_clusters = self.current_say_cluster_count();
+        if self.reveal_total_clusters == 0 || self.typewriter_cps <= 0.0 {
+            self.reveal_complete = true;
+        } else if !self.reveal_complete {
+            let shown = (self.reveal_elapsed_secs * self.typewriter_cps).floor() as usize;
+            if shown >= self.reveal_total_clusters {
+                self.reveal_complete = true;
+            }
+        }
     }
 
     /// Returns a clean plain-text announcement suitable for OS screen readers / TTS
@@ -407,12 +555,14 @@ impl PlaySession {
     pub fn set_locale(&mut self, locale: &str) {
         self.active_locale = Locale::new(locale);
         self.localizer.set_locale(self.active_locale.clone());
+        self.refresh_typewriter_total();
     }
 
     /// Hot-reloads updated localization strings without resetting `GameState`.
     pub fn set_localizer(&mut self, mut localizer: Localizer) {
         localizer.set_locale(self.active_locale.clone());
         self.localizer = localizer;
+        self.refresh_typewriter_total();
     }
 
     /// Number of selectable choices on the current frame (`0` unless resting on `FrameKind::Menu`).
@@ -428,6 +578,20 @@ impl PlaySession {
     /// current frame, returning the menu choice index if a menu option button was hit.
     #[must_use]
     pub fn hit_test_menu_choice(&self, x: f32, y: f32, width: f32, height: f32) -> Option<usize> {
+        self.hit_test_menu_choice_scaled(x, y, width, height, 1.0)
+    }
+
+    /// Hit-tests `(x, y)` in physical pixels against the canonical DPI-scaled
+    /// `vn-ui` layout tree, returning the menu choice index if a button was hit.
+    #[must_use]
+    pub fn hit_test_menu_choice_scaled(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        scale_factor: f32,
+    ) -> Option<usize> {
         let frame = self.engine.current_frame()?;
         if frame.kind != FrameKind::Menu {
             return None;
@@ -440,9 +604,17 @@ impl PlaySession {
         };
         let viewport = Rect::new(0.0, 0.0, w, h);
         let root = self.build_ui_tree(Some(frame));
-        let placed = resolve(&root, viewport, ui_dir);
+        let placed = resolve_with_measurer(
+            &root,
+            viewport,
+            SafeAreaInsets::default(),
+            ui_dir,
+            scale_factor,
+            None,
+        );
         let hit_id = hit_test(&placed, x, y)?;
-        hit_id.strip_prefix("opt_")?.parse::<usize>().ok()
+        let idx = hit_id.strip_prefix("opt_")?.parse::<usize>().ok()?;
+        (idx < frame.options.len()).then_some(idx)
     }
 
     /// Advances the story by one `Continue` command.
@@ -452,6 +624,7 @@ impl PlaySession {
             .step(EngineCommand::Continue)
             .map_err(|e| PlayError(humanize_ids(&e.to_string(), self.engine.interner())))?;
         self.last_output = Some(out);
+        self.reset_typewriter_for_current_frame();
         Ok(self.last_output.as_ref().expect("just set"))
     }
 
@@ -462,6 +635,7 @@ impl PlaySession {
             .step(EngineCommand::Choose(index))
             .map_err(|e| PlayError(humanize_ids(&e.to_string(), self.engine.interner())))?;
         self.last_output = Some(out);
+        self.reset_typewriter_for_current_frame();
         Ok(self.last_output.as_ref().expect("just set"))
     }
 
@@ -472,6 +646,7 @@ impl PlaySession {
             .step(EngineCommand::Undo)
             .map_err(|e| PlayError(e.to_string()))?;
         self.last_output = Some(out);
+        self.reset_typewriter_for_current_frame();
         Ok(self.last_output.as_ref().expect("just set"))
     }
 
@@ -482,6 +657,7 @@ impl PlaySession {
             .step(EngineCommand::Redo)
             .map_err(|e| PlayError(e.to_string()))?;
         self.last_output = Some(out);
+        self.reset_typewriter_for_current_frame();
         Ok(self.last_output.as_ref().expect("just set"))
     }
 
@@ -495,6 +671,7 @@ impl PlaySession {
             .jump_to_node(node_id)
             .map_err(|e| PlayError(e.to_string()))?;
         self.last_output = Some(out);
+        self.reset_typewriter_for_current_frame();
         Ok(self.last_output.as_ref().expect("just set"))
     }
 
@@ -681,6 +858,20 @@ impl PlaySession {
         height: f32,
         ui_state: &UiState,
     ) -> (vn_ui::Color, Vec<DrawCmd>) {
+        self.render_draw_list_scaled(width, height, 1.0, ui_state, None)
+    }
+
+    /// Canonical DPI-scaled [`vn_ui::DrawCmd`] builder shared by standalone `vn-app`
+    /// and the `vn-editor-app` preview viewport, with optional shaped [`TextMeasurer`].
+    #[must_use]
+    pub fn render_draw_list_scaled(
+        &self,
+        width: f32,
+        height: f32,
+        scale_factor: f32,
+        ui_state: &UiState,
+        measurer: Option<&dyn TextMeasurer>,
+    ) -> (vn_ui::Color, Vec<DrawCmd>) {
         let w = width.max(1.0);
         let h = height.max(1.0);
         let ui_dir = match self.direction() {
@@ -716,9 +907,116 @@ impl PlaySession {
 
         // 3. Retained `vn-ui` dialogue / menu / chrome overlay.
         let root = self.build_ui_tree(self.engine.current_frame());
-        let placed = resolve(&root, viewport, ui_dir);
-        cmds.extend(draw_list(&placed, &self.theme, ui_state, ui_dir));
+        let placed = resolve_with_measurer(
+            &root,
+            viewport,
+            SafeAreaInsets::default(),
+            ui_dir,
+            scale_factor,
+            measurer,
+        );
+        cmds.extend(draw_list_scaled(
+            &placed,
+            &self.theme,
+            ui_state,
+            ui_dir,
+            scale_factor,
+        ));
         (self.theme.clear, cmds)
+    }
+
+    /// Builds a canonical RTL/LTR-mirrored backlog overlay [`vn_ui::DrawCmd`] list
+    /// from the live `vn-runtime` backlog ring.
+    #[must_use]
+    pub fn render_backlog_draw_list_scaled(
+        &self,
+        width: f32,
+        height: f32,
+        scale_factor: f32,
+        scroll_y: f32,
+        measurer: Option<&dyn TextMeasurer>,
+    ) -> (vn_ui::Color, Vec<DrawCmd>) {
+        let w = width.max(1.0);
+        let h = height.max(1.0);
+        let ui_dir = match self.direction() {
+            Direction::Rtl => vn_ui::Direction::Rtl,
+            Direction::Ltr => vn_ui::Direction::Ltr,
+        };
+        let viewport = Rect::new(0.0, 0.0, w, h);
+        let root = self.build_backlog_ui_tree(scroll_y);
+        let placed = resolve_with_measurer(
+            &root,
+            viewport,
+            SafeAreaInsets::default(),
+            ui_dir,
+            scale_factor,
+            measurer,
+        );
+        let cmds = draw_list_scaled(
+            &placed,
+            &self.theme,
+            &UiState::default(),
+            ui_dir,
+            scale_factor,
+        );
+        (self.theme.clear, cmds)
+    }
+
+    fn build_backlog_ui_tree(&self, scroll_y: f32) -> Node {
+        let interner = self.engine.interner();
+        let header = Node::container(
+            "backlog_header",
+            Layout::Row,
+            vec![
+                Node::label("backlog_title", "Backlog", 26.0, Align::Start)
+                    .with_size(Size::Flex(1.0)),
+                Node::button("backlog_close", "Close", true)
+                    .with_button_style(ButtonStyle::Solid)
+                    .with_size(Size::Fixed(120.0)),
+            ],
+        )
+        .with_gap(12.0)
+        .with_size(Size::Fixed(48.0));
+
+        let mut entries = Vec::new();
+        for (i, entry) in self.engine.backlog().iter().enumerate() {
+            let mut row_children = Vec::new();
+            if let Some(spk_id) = entry.speaker {
+                let spk_raw = interner.resolve(spk_id).unwrap_or("?");
+                let spk_text = self.resolve_key(spk_raw);
+                row_children.push(
+                    Node::label(&format!("backlog_spk_{i}"), &spk_text, 18.0, Align::Start)
+                        .with_color(self.theme.accent)
+                        .with_size(Size::Fixed(28.0)),
+                );
+            }
+            let text_raw = interner
+                .resolve(entry.text)
+                .map(|k| self.resolve_key(k))
+                .unwrap_or_default();
+            let plain = vn_ui::richtext::parse_rich_text(&text_raw).plain;
+            row_children.push(
+                Node::label(&format!("backlog_txt_{i}"), &plain, 20.0, Align::Start)
+                    .with_size(Size::Flex(1.0)),
+            );
+            entries.push(
+                Node::panel(&format!("backlog_entry_{i}"), Layout::Column, row_children)
+                    .with_padding(12.0)
+                    .with_gap(6.0)
+                    .with_radius(8.0)
+                    .with_size(Size::Fixed(92.0)),
+            );
+        }
+
+        let scroll = Node::scroll_view("backlog_scroll", Layout::Column, scroll_y, entries)
+            .with_padding(12.0)
+            .with_gap(10.0)
+            .with_size(Size::Flex(1.0));
+
+        Node::panel("backlog_panel", Layout::Column, vec![header, scroll])
+            .with_padding(24.0)
+            .with_gap(14.0)
+            .with_radius(12.0)
     }
 
     fn build_ui_tree(&self, frame: Option<&Frame>) -> Node {
@@ -752,10 +1050,34 @@ impl PlaySession {
                 if let Some(speaker_id) = frame.speaker {
                     let speaker_raw = interner.resolve(speaker_id).unwrap_or("?");
                     let speaker_text = self.resolve_key(speaker_raw);
-                    box_children.push(
-                        Node::label("speaker", &speaker_text, 22.0, Align::Start)
-                            .with_color(self.theme.accent),
-                    );
+                    if self.nvl_mode {
+                        box_children.push(
+                            Node::label("speaker", &speaker_text, 22.0, Align::Start)
+                                .with_color(self.theme.accent),
+                        );
+                    } else {
+                        // Start-aligned name box mirrors to left in LTR and right in RTL.
+                        let name_box = Node::panel(
+                            "name_box",
+                            Layout::Column,
+                            vec![Node::label("speaker", &speaker_text, 22.0, Align::Start)
+                                .with_color(self.theme.accent)],
+                        )
+                        .with_padding(10.0)
+                        .with_radius(8.0)
+                        .with_size(Size::Fixed(280.0));
+                        let name_row = Node::container(
+                            "name_row",
+                            Layout::Row,
+                            vec![
+                                name_box,
+                                Node::container("name_spacer", Layout::Row, vec![])
+                                    .with_size(Size::Flex(1.0)),
+                            ],
+                        )
+                        .with_size(Size::Fixed(48.0));
+                        children.push(name_row);
+                    }
                 }
                 let raw_text = frame
                     .text
@@ -769,7 +1091,9 @@ impl PlaySession {
                     Size::Fixed(96.0)
                 };
                 box_children.push(
-                    Node::label("dialogue", &plain_text, 24.0, Align::Start).with_size(text_size),
+                    Node::label("dialogue", &plain_text, 24.0, Align::Start)
+                        .with_reveal_chars(self.current_reveal_clusters())
+                        .with_size(text_size),
                 );
                 let box_size = if self.nvl_mode {
                     Size::Flex(1.0)

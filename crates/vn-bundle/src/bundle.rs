@@ -3,7 +3,7 @@
 //! # Binary Layout (Little-Endian)
 //! - Header (28 bytes):
 //!   - `0..8`: Magic `b"VNBNDL\0\0"`
-//!   - `8..12`: Format version `u32` (`1`)
+//!   - `8..12`: Format version `u32` (`2`; decoder remains backward-compatible with v1 bundles)
 //!   - `12..16`: Flags `u32` (`0`)
 //!   - `16..20`: Payload length `u32`
 //!   - `20..28`: FNV-1a 64-bit checksum over `header[0..20]` + `payload`
@@ -14,6 +14,7 @@
 //!   - `ActorCatalog`, `WorldCatalog`, `SimCatalog`
 //!   - Sorted `AchievementDef` list, sorted/deduplicated `external_vars` and `required_effects`
 //!   - `vn_i18n::Localizer` catalogs (sorted locale and key order)
+//!   - Built-in host effect bindings (format v2+; omitted in v1 bundles)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

@@ -92,6 +92,11 @@ pub fn slider_value_from_x(rect: Rect, px: f32, min: f32, max: f32, direction: D
 
 /// Return the prefix of `text` containing at most `max_chars` Unicode scalar values,
 /// never splitting a multi-byte UTF-8 sequence.
+///
+/// Note: Do **not** call this before Arabic/RTL shaping — slicing raw text before
+/// HarfBuzz shaping breaks contextual letter joining and ligatures (`\u{0644}\u{0627}`).
+/// For typewriter reveal, pass full text with [`Node::with_reveal_chars`] so
+/// `vn-gpu` reveals by shaped clusters.
 pub fn slice_reveal_chars(text: &str, max_chars: usize) -> &str {
     match text.char_indices().nth(max_chars) {
         Some((byte_idx, _)) => &text[..byte_idx],
@@ -845,6 +850,12 @@ pub fn resolve_with_measurer<'a>(
             item.rect.y *= scale;
             item.rect.w *= scale;
             item.rect.h *= scale;
+            if let Some(clip) = &mut item.clip {
+                clip.x *= scale;
+                clip.y *= scale;
+                clip.w *= scale;
+                clip.h *= scale;
+            }
         }
     }
     placed
@@ -1215,6 +1226,25 @@ pub fn draw_list(
     state: &UiState,
     direction: Direction,
 ) -> Vec<DrawCmd> {
+    draw_list_scaled(placed, theme, state, direction, 1.0)
+}
+
+/// Emit a flat [`DrawCmd`] list from a resolved tree with explicit HiDPI
+/// `scale_factor` so font sizes, radii, borders, icons, paddings, and clip
+/// rects match [`resolve_with_measurer`] identically across editor preview and
+/// standalone player. Non-finite or non-positive `scale_factor` falls back to `1.0`.
+pub fn draw_list_scaled(
+    placed: &[Placed<'_>],
+    theme: &Theme,
+    state: &UiState,
+    direction: Direction,
+    scale_factor: f32,
+) -> Vec<DrawCmd> {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
     let mut cmds = Vec::new();
     let mut clip_depths: Vec<usize> = Vec::new();
 
@@ -1231,7 +1261,7 @@ pub fn draw_list(
         match &item.node.widget {
             Widget::Container => {}
             Widget::ScrollView { .. } => {
-                let inner = item.rect.inset(item.node.padding);
+                let inner = item.rect.inset(item.node.padding * scale);
                 let clip_rect = item.clip.map_or(inner, |c| c.intersect(inner));
                 cmds.push(DrawCmd::PushClip { rect: clip_rect });
                 clip_depths.push(item.depth);
@@ -1241,27 +1271,33 @@ pub fn draw_list(
                     Some(c) => (*c, *c),
                     None => (theme.panel_top.unwrap_or(theme.panel), theme.panel),
                 };
-                let r = *radius;
-                let has_rule =
-                    theme.inner_rule.is_some() && item.rect.w > 24.0 && item.rect.h > 24.0;
+                let r = *radius * scale;
+                let has_rule = theme.inner_rule.is_some()
+                    && item.rect.w > 24.0 * scale
+                    && item.rect.h > 24.0 * scale;
                 cmds.push(DrawCmd::Rect {
                     rect: item.rect,
                     fill_top: top,
                     fill_bot: bot,
                     radius: r,
                     border: Some(theme.border),
-                    border_width: theme.border_width,
+                    border_width: theme.border_width * scale,
                     inner_rule: if has_rule { theme.inner_rule } else { None },
-                    inner_rule_inset: 4.5,
+                    inner_rule_inset: 4.5 * scale,
                     shadow: theme.shadow,
-                    shadow_blur: 9.0,
-                    shadow_offset_y: 3.0,
+                    shadow_blur: 9.0 * scale,
+                    shadow_offset_y: 3.0 * scale,
                 });
             }
             Widget::Rule { color, thickness } => {
                 let c = color.or(theme.inner_rule).unwrap_or(theme.border);
                 cmds.push(DrawCmd::simple_rect(
-                    Rect::new(item.rect.x, item.rect.y, item.rect.w, (*thickness).max(1.0)),
+                    Rect::new(
+                        item.rect.x,
+                        item.rect.y,
+                        item.rect.w,
+                        (*thickness * scale).max(1.0),
+                    ),
                     c,
                     0.0,
                     None,
@@ -1273,7 +1309,7 @@ pub fn draw_list(
                     icon: *icon,
                     cx,
                     cy,
-                    size: *size,
+                    size: *size * scale,
                     color: color.unwrap_or(theme.text),
                 });
             }
@@ -1287,7 +1323,7 @@ pub fn draw_list(
                 cmds.push(DrawCmd::Text {
                     text: text.clone(),
                     rect: item.rect,
-                    size: *size,
+                    size: *size * scale,
                     color: color.unwrap_or(theme.text),
                     align: *align,
                     direction,
@@ -1351,14 +1387,14 @@ pub fn draw_list(
                             rect: r,
                             fill_top: top,
                             fill_bot: bot,
-                            radius: 6.0,
+                            radius: 6.0 * scale,
                             border: Some(border),
-                            border_width: bw,
+                            border_width: bw * scale,
                             inner_rule,
-                            inner_rule_inset: 2.5,
+                            inner_rule_inset: 2.5 * scale,
                             shadow,
-                            shadow_blur: if hot { 4.0 } else { 3.0 },
-                            shadow_offset_y: 1.5,
+                            shadow_blur: (if hot { 4.0 } else { 3.0 }) * scale,
+                            shadow_offset_y: 1.5 * scale,
                         });
                     }
                     ButtonStyle::Underline => {
@@ -1448,9 +1484,11 @@ pub fn draw_list(
                 let font_size = text_size.unwrap_or(match style {
                     ButtonStyle::Solid => theme.button_text_size,
                     ButtonStyle::Underline | ButtonStyle::Ghost => 14.5,
-                });
+                }) * scale;
                 if let Some(ic) = icon {
-                    let icon_size = (font_size * 0.86).clamp(11.0, 18.0).min(r.h.max(0.0));
+                    let icon_size = (font_size * 0.86)
+                        .clamp(11.0 * scale, 18.0 * scale)
+                        .min(r.h.max(0.0));
                     let pad = (icon_size * 0.5).min(r.w * 0.25);
                     let gap = (icon_size * 0.35).min(r.w * 0.15);
                     let icon_half = icon_size * 0.5;
@@ -1508,9 +1546,11 @@ pub fn draw_list(
                 let r = item.rect;
                 let ratio = slider_ratio(*value, *min, *max);
 
-                let track_h = (r.h * 0.22).clamp(4.0, 8.0).min(r.h.max(0.0));
+                let track_h = (r.h * 0.22)
+                    .clamp(4.0 * scale, 8.0 * scale)
+                    .min(r.h.max(0.0));
                 let thumb_size = (r.h * 0.56)
-                    .clamp(12.0, 22.0)
+                    .clamp(12.0 * scale, 22.0 * scale)
                     .min(r.h.max(0.0))
                     .min(r.w.max(0.0));
                 let pad = thumb_size * 0.5;
@@ -1621,7 +1661,9 @@ pub fn draw_list(
                 let pressed = state.pressed.as_deref() == Some(id);
                 let r = item.rect;
 
-                let track_h = (r.h * 0.6).clamp(16.0, 28.0).min(r.h.max(0.0));
+                let track_h = (r.h * 0.6)
+                    .clamp(16.0 * scale, 28.0 * scale)
+                    .min(r.h.max(0.0));
                 let track_w = (track_h * 1.85).min(r.w.max(0.0));
                 let knob_pad = (track_h * 0.14).max(2.0).min(track_h * 0.4);
                 let knob_size = (track_h - 2.0 * knob_pad).max(0.0);
@@ -1682,7 +1724,8 @@ pub fn draw_list(
                 ));
 
                 if let Some(lr) = label_rect {
-                    let font_size = (r.h * 0.45).clamp(12.0, theme.button_text_size);
+                    let font_size =
+                        (r.h * 0.45).clamp(12.0 * scale, theme.button_text_size * scale);
                     cmds.push(DrawCmd::Text {
                         text: label.clone(),
                         rect: lr,
@@ -1706,10 +1749,10 @@ pub fn draw_list(
                 cmds.push(DrawCmd::simple_rect(
                     r,
                     theme.panel,
-                    6.0,
-                    Some((border_col, theme.border_width)),
+                    6.0 * scale,
+                    Some((border_col, theme.border_width * scale)),
                 ));
-                let pad = 10.0;
+                let pad = 10.0 * scale;
                 let text_rect = Rect::new(r.x + pad, r.y, (r.w - pad * 2.0).max(1.0), r.h);
                 let (shown, color) = if value.is_empty() {
                     (placeholder.as_str(), theme.text_dim)
@@ -1722,7 +1765,7 @@ pub fn draw_list(
                 cmds.push(DrawCmd::Text {
                     text: shown.to_string(),
                     rect: text_rect,
-                    size: theme.button_text_size,
+                    size: theme.button_text_size * scale,
                     color,
                     align: Align::Start,
                     direction,
@@ -2049,5 +2092,151 @@ mod tests {
             c,
             DrawCmd::Text { text, .. } if text == "Enter name"
         )));
+    }
+
+    #[test]
+    fn phase_d_draw_list_scaled_scales_text_clip_and_panel_consistently() {
+        let root = Node::scroll_view(
+            "backlog_scroll",
+            Layout::Column,
+            0.0,
+            vec![Node::panel(
+                "card",
+                Layout::Column,
+                vec![
+                    Node::label("ar_line", AR_TITLE, 24.0, Align::Start).with_reveal_chars(Some(3))
+                ],
+            )
+            .with_padding(12.0)
+            .with_radius(10.0)],
+        )
+        .with_padding(16.0);
+
+        let view_1x = Rect::new(0.0, 0.0, 640.0, 360.0);
+        let view_2x = Rect::new(0.0, 0.0, 1280.0, 720.0);
+        let placed_1x = resolve_with_measurer(
+            &root,
+            view_1x,
+            SafeAreaInsets::default(),
+            Direction::Rtl,
+            1.0,
+            None,
+        );
+        let placed_2x = resolve_with_measurer(
+            &root,
+            view_2x,
+            SafeAreaInsets::default(),
+            Direction::Rtl,
+            2.0,
+            None,
+        );
+
+        let cmds_1x = draw_list_scaled(
+            &placed_1x,
+            &Theme::default(),
+            &UiState::default(),
+            Direction::Rtl,
+            1.0,
+        );
+        let cmds_2x = draw_list_scaled(
+            &placed_2x,
+            &Theme::default(),
+            &UiState::default(),
+            Direction::Rtl,
+            2.0,
+        );
+        assert_eq!(cmds_1x.len(), cmds_2x.len());
+
+        // PushClip rect must scale 2x in both origin and extent.
+        match (&cmds_1x[0], &cmds_2x[0]) {
+            (DrawCmd::PushClip { rect: r1 }, DrawCmd::PushClip { rect: r2 }) => {
+                assert!((r2.x - r1.x * 2.0).abs() < 0.01);
+                assert!((r2.y - r1.y * 2.0).abs() < 0.01);
+                assert!((r2.w - r1.w * 2.0).abs() < 0.01);
+                assert!((r2.h - r1.h * 2.0).abs() < 0.01);
+            }
+            other => panic!("expected PushClip, got {other:?}"),
+        }
+
+        // Panel radius and border must scale 2x.
+        match (&cmds_1x[1], &cmds_2x[1]) {
+            (
+                DrawCmd::Rect {
+                    radius: rad1,
+                    border_width: bw1,
+                    ..
+                },
+                DrawCmd::Rect {
+                    radius: rad2,
+                    border_width: bw2,
+                    ..
+                },
+            ) => {
+                assert!((rad2 - rad1 * 2.0).abs() < 0.01);
+                assert!((bw2 - bw1 * 2.0).abs() < 0.01);
+            }
+            other => panic!("expected Rect, got {other:?}"),
+        }
+
+        // Label font size must scale 2x while preserving full un-sliced Arabic text + reveal_clusters.
+        match (&cmds_1x[2], &cmds_2x[2]) {
+            (
+                DrawCmd::Text {
+                    text: t1,
+                    size: s1,
+                    reveal_clusters: rc1,
+                    direction: d1,
+                    ..
+                },
+                DrawCmd::Text {
+                    text: t2,
+                    size: s2,
+                    reveal_clusters: rc2,
+                    direction: d2,
+                    ..
+                },
+            ) => {
+                assert_eq!(t1, AR_TITLE);
+                assert_eq!(t2, AR_TITLE);
+                assert_eq!(*rc1, Some(3));
+                assert_eq!(*rc2, Some(3));
+                assert_eq!(*d1, Direction::Rtl);
+                assert_eq!(*d2, Direction::Rtl);
+                assert!((s2 - s1 * 2.0).abs() < 0.01);
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn phase_d_rtl_mirrors_name_box_and_menu_row_without_affecting_ltr() {
+        let name_row = Node::container(
+            "name_row",
+            Layout::Row,
+            vec![
+                Node::panel(
+                    "name_box",
+                    Layout::Column,
+                    vec![Node::label("speaker", AR_TITLE, 20.0, Align::Start)],
+                )
+                .with_size(Size::Fixed(220.0)),
+                Node::container("name_spacer", Layout::Row, vec![]).with_size(Size::Flex(1.0)),
+            ],
+        )
+        .with_size(Size::Fixed(44.0));
+
+        let view = Rect::new(0.0, 0.0, 1000.0, 44.0);
+        let ltr = resolve(&name_row, view, Direction::Ltr);
+        let rtl = resolve(&name_row, view, Direction::Rtl);
+
+        let nb_ltr = ltr.iter().find(|p| p.node.id == "name_box").unwrap().rect;
+        let nb_rtl = rtl.iter().find(|p| p.node.id == "name_box").unwrap().rect;
+
+        assert!((nb_ltr.x - 0.0).abs() < 0.01, "LTR name box starts at left");
+        assert!(
+            (nb_rtl.right() - 1000.0).abs() < 0.01,
+            "RTL name box mirrors to right edge, got {nb_rtl:?}"
+        );
+        assert!((nb_rtl.x - 780.0).abs() < 0.01);
     }
 }

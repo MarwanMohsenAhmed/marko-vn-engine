@@ -35,10 +35,11 @@ pub enum Direction {
 pub struct Locale(String);
 
 impl Locale {
-    /// Creates a locale from a BCP-47-ish code, normalized to lowercase ASCII.
+    /// Creates a locale from a BCP-47-ish code, normalized to lowercase ASCII
+    /// with POSIX underscores (`_`) canonicalized to BCP-47 hyphens (`-`).
     #[must_use]
     pub fn new(code: &str) -> Self {
-        Self(code.trim().to_ascii_lowercase())
+        Self(code.trim().replace('_', "-").to_ascii_lowercase())
     }
 
     /// The full normalized code, e.g. `ar-eg`.
@@ -70,23 +71,27 @@ impl Locale {
 
     /// Fallback chain ending at a configurable `default_locale`.
     ///
-    /// Order is deduplicated: `[self, self.language(), default_locale, default_locale.language()]`.
+    /// Walks BCP-47 parent subtags by stripping trailing `-subtag` segments
+    /// (e.g. `ar-arab-eg` -> `ar-arab` -> `ar` -> `default_locale`), deduplicated
+    /// in priority order.
     #[must_use]
     pub fn fallback_chain_with_default(&self, default_locale: &Locale) -> Vec<Locale> {
-        let mut chain = Vec::with_capacity(4);
-        let mut push_unique = |loc: Locale| {
-            if !loc.code().is_empty() && !chain.contains(&loc) {
-                chain.push(loc);
+        let mut chain = Vec::with_capacity(6);
+        let mut push_parents = |loc: &Locale| {
+            let mut cur = loc.code();
+            while !cur.is_empty() {
+                let candidate = Locale(cur.to_string());
+                if !chain.contains(&candidate) {
+                    chain.push(candidate);
+                }
+                match cur.rfind('-') {
+                    Some(idx) => cur = &cur[..idx],
+                    None => break,
+                }
             }
         };
-        push_unique(self.clone());
-        if self.language() != self.code() {
-            push_unique(Locale::new(self.language()));
-        }
-        push_unique(default_locale.clone());
-        if default_locale.language() != default_locale.code() {
-            push_unique(Locale::new(default_locale.language()));
-        }
+        push_parents(self);
+        push_parents(default_locale);
         chain
     }
 }
@@ -600,6 +605,87 @@ impl Localizer {
             .map(str::to_string)
             .collect()
     }
+
+    /// Checks every loaded catalog against `reference` for malformed `{placeholder}`
+    /// syntax or placeholder-set drift (`missing` / `extra` placeholders).
+    ///
+    /// Results are returned in deterministic `(locale, key)` order.
+    #[must_use]
+    pub fn placeholder_parity_warnings(&self, reference: &Locale) -> Vec<PlaceholderParityWarning> {
+        let mut warnings = Vec::new();
+        let ref_catalog = self.catalogs.get(reference);
+        let mut ref_parsed: BTreeMap<&str, Result<BTreeSet<String>, String>> = BTreeMap::new();
+
+        if let Some(rc) = ref_catalog {
+            for (k, v) in rc.iter() {
+                let parsed = extract_placeholders(v);
+                if let Err(err) = &parsed {
+                    warnings.push(PlaceholderParityWarning {
+                        locale: reference.clone(),
+                        key: k.to_string(),
+                        missing: Vec::new(),
+                        extra: Vec::new(),
+                        syntax_error: Some(err.clone()),
+                    });
+                }
+                ref_parsed.insert(k, parsed);
+            }
+        }
+
+        for (loc, cat) in &self.catalogs {
+            if loc == reference {
+                continue;
+            }
+            for (k, v) in cat.iter() {
+                match extract_placeholders(v) {
+                    Err(err) => {
+                        warnings.push(PlaceholderParityWarning {
+                            locale: loc.clone(),
+                            key: k.to_string(),
+                            missing: Vec::new(),
+                            extra: Vec::new(),
+                            syntax_error: Some(err),
+                        });
+                    }
+                    Ok(actual) => {
+                        if let Some(Ok(expected)) = ref_parsed.get(k) {
+                            if actual != *expected {
+                                let missing: Vec<String> =
+                                    expected.difference(&actual).cloned().collect();
+                                let extra: Vec<String> =
+                                    actual.difference(expected).cloned().collect();
+                                warnings.push(PlaceholderParityWarning {
+                                    locale: loc.clone(),
+                                    key: k.to_string(),
+                                    missing,
+                                    extra,
+                                    syntax_error: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        warnings.sort_by(|a, b| a.locale.cmp(&b.locale).then_with(|| a.key.cmp(&b.key)));
+        warnings
+    }
+}
+
+/// A deterministic placeholder parity or syntax warning for a `(locale, key)` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaceholderParityWarning {
+    /// Locale where the issue was detected.
+    pub locale: Locale,
+    /// Localization key with mismatched or malformed placeholders.
+    pub key: String,
+    /// Placeholders present in the reference locale but missing here.
+    pub missing: Vec<String>,
+    /// Placeholders present here that do not exist in the reference locale.
+    pub extra: Vec<String>,
+    /// Parse error if `{...}` syntax in this string is invalid.
+    pub syntax_error: Option<String>,
 }
 
 fn loc_dir(locale: &Locale) -> Direction {
@@ -1121,5 +1207,131 @@ mod tests {
         assert_eq!(plural_category(&pl, 5), Plural::Many);
         assert_eq!(plural_category(&pl, 12), Plural::Many);
         assert_eq!(plural_category(&pl, 22), Plural::Few);
+    }
+
+    #[test]
+    fn phase_d_cldr_plural_spot_checks_ar_en_and_other_locales() {
+        let ar = Locale::new("ar");
+        let ar_eg = Locale::new("ar-EG");
+        let ar_uscore = Locale::new("ar_EG");
+        assert_eq!(ar_uscore.code(), "ar-eg");
+        assert_eq!(ar_uscore.direction(), Direction::Rtl);
+
+        let ar_cases = [
+            (0, Plural::Zero),
+            (1, Plural::One),
+            (2, Plural::Two),
+            (3, Plural::Few),
+            (10, Plural::Few),
+            (11, Plural::Many),
+            (99, Plural::Many),
+            (100, Plural::Other),
+            (101, Plural::Other),
+            (102, Plural::Other),
+            (103, Plural::Few),
+            (110, Plural::Few),
+            (111, Plural::Many),
+            (199, Plural::Many),
+            (200, Plural::Other),
+            (1000, Plural::Other),
+            (1002, Plural::Other),
+            (1003, Plural::Few),
+            (1011, Plural::Many),
+        ];
+        for (n, expected) in ar_cases {
+            assert_eq!(plural_category(&ar, n), expected, "ar n={n}");
+            assert_eq!(plural_category(&ar_eg, n), expected, "ar-EG n={n}");
+            assert_eq!(plural_category(&ar_uscore, n), expected, "ar_EG n={n}");
+        }
+
+        let en = Locale::new("en-US");
+        assert_eq!(en.direction(), Direction::Ltr);
+        for (n, expected) in [
+            (0, Plural::Other),
+            (1, Plural::One),
+            (2, Plural::Other),
+            (11, Plural::Other),
+            (21, Plural::Other),
+            (100, Plural::Other),
+        ] {
+            assert_eq!(plural_category(&en, n), expected, "en n={n}");
+        }
+    }
+
+    #[test]
+    fn phase_d_bcp47_fallback_chain_and_missing_key_sentinels() {
+        let chain = Locale::new("ar_Arab_EG").fallback_chain();
+        let codes: Vec<&str> = chain.iter().map(Locale::code).collect();
+        assert_eq!(codes, vec!["ar-arab-eg", "ar-arab", "ar", "en"]);
+
+        let zh = Locale::new("zh-Hans-CN").fallback_chain_with_default(&Locale::new("ar-EG"));
+        let zh_codes: Vec<&str> = zh.iter().map(Locale::code).collect();
+        assert_eq!(zh_codes, vec!["zh-hans-cn", "zh-hans", "zh", "ar-eg", "ar"]);
+
+        let loc = localizer();
+        assert_eq!(loc.text("does.not.exist"), "\u{27e6}does.not.exist\u{27e7}");
+        assert_eq!(
+            loc.format("does.not.exist", &[("n", "5")]),
+            "\u{27e6}does.not.exist\u{27e7}"
+        );
+        assert_eq!(
+            loc.plural("does.not.exist", 3),
+            "\u{27e6}does.not.exist\u{27e7}"
+        );
+        assert_eq!(
+            loc.gendered("does.not.exist", Gender::Fem),
+            "\u{27e6}does.not.exist\u{27e7}"
+        );
+        assert_eq!(
+            loc.gendered_plural_format("does.not.exist", Gender::Masc, 2, &[]),
+            "\u{27e6}does.not.exist\u{27e7}"
+        );
+    }
+
+    #[test]
+    fn phase_d_placeholder_parity_warnings_detect_missing_extra_and_syntax() {
+        let mut loc = Localizer::new();
+        let (en, _) = Catalog::from_pairs(
+            Locale::new("en"),
+            [
+                ("greet", "Hello {name}, you have {count} coins {{ok}}"),
+                ("bad_ref", "Broken {unclosed"),
+            ],
+        );
+        let (ar, _) = Catalog::from_pairs(
+            Locale::new("ar"),
+            [
+                (
+                    "greet",
+                    "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627} {name} {bonus}",
+                ),
+                ("bad_ar", "\u{062e}\u{0637}\u{0623} {123}"),
+            ],
+        );
+        loc.add_catalog(en);
+        loc.add_catalog(ar);
+
+        let warnings = loc.placeholder_parity_warnings(&Locale::new("en"));
+        assert_eq!(warnings.len(), 3, "got {warnings:?}");
+
+        let ar_bad = warnings
+            .iter()
+            .find(|w| w.locale == Locale::new("ar") && w.key == "bad_ar")
+            .unwrap();
+        assert!(ar_bad.syntax_error.is_some());
+
+        let ar_greet = warnings
+            .iter()
+            .find(|w| w.locale == Locale::new("ar") && w.key == "greet")
+            .unwrap();
+        assert_eq!(ar_greet.missing, vec!["count"]);
+        assert_eq!(ar_greet.extra, vec!["bonus"]);
+        assert!(ar_greet.syntax_error.is_none());
+
+        let en_bad = warnings
+            .iter()
+            .find(|w| w.locale == Locale::new("en") && w.key == "bad_ref")
+            .unwrap();
+        assert!(en_bad.syntax_error.is_some());
     }
 }

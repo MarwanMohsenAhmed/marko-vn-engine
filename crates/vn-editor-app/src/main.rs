@@ -15,6 +15,7 @@ mod catalogs_panel;
 mod fonts;
 mod graph_panel;
 mod i18n_panel;
+mod rtl_text;
 mod script_panel;
 mod theme;
 mod ui_designer_panel;

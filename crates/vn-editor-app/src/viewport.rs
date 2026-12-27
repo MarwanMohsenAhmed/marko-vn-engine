@@ -170,10 +170,19 @@ impl ViewportState {
             return;
         };
 
+        // Advance shared PlaySession typewriter reveal clock on every preview frame.
+        let dt = ui.input(|i| i.stable_dt);
+        if session.tick_typewriter(dt) {
+            self.dirty = true;
+        }
+        if !session.is_reveal_complete() {
+            ui.ctx().request_repaint();
+        }
+
         // Transport & multilingual preview bar.
         ui.horizontal_wrapped(|ui| {
             if ui.button("Continue").clicked() {
-                match session.continue_step() {
+                match session.advance_or_complete() {
                     Ok(_) => self.dirty = true,
                     Err(e) => *status_msg = format!("Step error: {e}"),
                 }
@@ -293,7 +302,17 @@ impl ViewportState {
                         }
                     }
                 }
-                let (clear, cmds) = session.render_draw_list(self.width as f32, self.height as f32);
+                let preview_scale = (self.width as f32 / 1280.0).max(0.5);
+                let (clear, cmds) = {
+                    let measurer = renderer.text_measurer();
+                    session.render_draw_list_scaled(
+                        self.width as f32,
+                        self.height as f32,
+                        preview_scale,
+                        &vn_ui::UiState::default(),
+                        Some(&measurer),
+                    )
+                };
 
                 if let (Some(_rs), Some(target)) = (&self.render_state, &self.shared) {
                     renderer.render_to_texture_view(
@@ -350,7 +369,17 @@ impl ViewportState {
                 draw_w = draw_h * aspect;
             }
             ui.centered_and_justified(|ui| {
-                ui.image((id, Vec2::new(draw_w, draw_h)));
+                let resp = ui.add(
+                    egui::Image::new((id, Vec2::new(draw_w, draw_h))).sense(egui::Sense::click()),
+                );
+                if resp.clicked()
+                    && session.engine().current_frame().map(|f| f.kind) != Some(FrameKind::Menu)
+                {
+                    match session.advance_or_complete() {
+                        Ok(_) => self.dirty = true,
+                        Err(e) => *status_msg = format!("Step error: {e}"),
+                    }
+                }
             });
         }
     }

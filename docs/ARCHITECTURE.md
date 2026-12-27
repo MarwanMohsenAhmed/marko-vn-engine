@@ -28,7 +28,7 @@ design review first, then land here.
    Arabic 6-form CLDR plurals, gender variants, and BiDi isolation;
    `vn-ui` mirrors layout for RTL/LTR; `vn-gpu` shapes text via
    `cosmic-text` (HarfBuzz/Rustybuzz + BiDi) into an R8 alpha-mask LRU
-   cache with glyph-cluster-safe typewriter reveal.
+   cache with shaped-cluster-safe Arabic typewriter reveal (constant `text_cache` entries per paragraph).
 7. **Weak-Android memory discipline:** WebP/PNG/JPEG assets are decoded
    to RGBA8 from filesystem or `.vnpak` archives via a single-thread
    background decode queue (`vn-media`), bounded by explicit byte-budget
@@ -101,13 +101,13 @@ design review first, then land here.
 ### Layer 4 — Packaging, media & GPU presentation
 - **`vn-bundle`** (`vn-core`, `vn-i18n`, `vn-story`, `vn-actor`,
   `vn-world`, `vn-sim`, `vn-runtime`) — versioned, FNV-1a64-checksummed,
-  deterministic binary `.vnbundle` content bundles and indexed `.vnpak`
+  deterministic binary `.vnbundle` content bundles (format v2, backward-compatible with v1) and indexed `.vnpak`
   asset archives (memory-mapped or byte-slice reading).
 - **`vn-media`** (`vn-bundle`, `image` for WebP/PNG/JPEG) — RGBA8 image
   decoding, asset manifest loading with path-traversal protection,
   `.vnpak` asset loading, byte-budget CPU LRU cache, and single-thread
   background `DecodeQueue`.
-- **`vn-gpu`** (`vn-ui`, `vn-media`, `wgpu 24`, `bytemuck`,
+- **`vn-gpu`** (`vn-ui`, `vn-media`, `wgpu 30`, `bytemuck`,
   `cosmic-text`, `pollster`) — cross-platform hardware GPU renderer
   (DX12, Vulkan, Metal, GLES3, Lavapipe headless) with instanced WGSL
   quads, SDF rounded panels/borders, vector icons, `PushClip`/`PopClip`
@@ -183,9 +183,9 @@ layout/draw behavior.
 ## Dependency rule
 
 A crate may depend only on crates in lower layers above. No cycles are
-permitted. Host game shells and the future desktop UI editor sit above
-the lower engine layers and consume their public Rust APIs (documented per crate
-in `docs/api/`).
+permitted. Host game shells (`vn-app`) and the desktop GUI editor (`vn-editor-core` +
+`vn-editor-app`) sit in Layer 6 above `vn-player` and consume the lower crates'
+public Rust APIs (documented per crate in `docs/api/`).
 
 ## Save & rollback invariants
 

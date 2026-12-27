@@ -7,6 +7,133 @@ use egui_extras::{Column, TableBuilder};
 use vn_editor_core::{EditorCommand, I18nDoc, I18nFilter, I18nRowStatus, Workspace};
 use vn_i18n::{plural_category, Direction, Locale};
 
+/// Active cell edit buffer tracked across frames so IME preedit frames never
+/// spam the undo stack, blur during preedit never commits half-composed text,
+/// and switching directly from Cell A to Cell B never drops Cell A's edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveCell {
+    key: String,
+    locale: String,
+    live_text: String,
+    /// Last text observed outside an active IME preedit.
+    clean_text: String,
+    original_before: Option<String>,
+    ime_composing: bool,
+}
+
+/// Snapshot of a single widget's edit events on the current frame.
+#[derive(Debug, Clone, Copy)]
+struct CellFrameInput<'a> {
+    key: &'a str,
+    locale: &'a str,
+    existing: Option<&'a str>,
+    buf: &'a str,
+    gained_focus: bool,
+    has_focus: bool,
+    changed: bool,
+    lost_focus: bool,
+    ime_composing: bool,
+    ime_cancelled_on_blur: bool,
+}
+
+/// Pure state machine managing active cell edits, IME preedit safety, and cell switching.
+#[derive(Debug, Default)]
+struct CellEditTracker {
+    active_cell: Option<ActiveCell>,
+}
+
+impl CellEditTracker {
+    fn is_active(&self, key: &str, locale: &str) -> bool {
+        self.active_cell
+            .as_ref()
+            .is_some_and(|c| c.key == key && c.locale == locale)
+    }
+
+    fn buffer_for(&self, key: &str, locale: &str, existing: Option<&str>) -> String {
+        if let Some(c) = &self.active_cell {
+            if c.key == key && c.locale == locale {
+                return c.live_text.clone();
+            }
+        }
+        existing.unwrap_or_default().to_string()
+    }
+
+    fn finalize_cell(cell: ActiveCell, discard_preedit: bool) -> Option<EditorCommand> {
+        let committed_text = if discard_preedit || cell.ime_composing {
+            cell.clean_text
+        } else {
+            cell.live_text
+        };
+        let after = if committed_text.is_empty() {
+            None
+        } else {
+            Some(committed_text)
+        };
+        if after != cell.original_before {
+            Some(EditorCommand::EditI18nCell {
+                key: cell.key,
+                locale: cell.locale,
+                before: cell.original_before,
+                after,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn process_cell(&mut self, input: CellFrameInput<'_>) -> Option<EditorCommand> {
+        let mut flushed_cmd: Option<EditorCommand> = None;
+        let matches_active = self.is_active(input.key, input.locale);
+
+        if (input.gained_focus || input.changed) && !matches_active {
+            if let Some(prev) = self.active_cell.take() {
+                flushed_cmd = Self::finalize_cell(prev, false);
+            }
+            let clean_text = if input.ime_composing || input.ime_cancelled_on_blur {
+                input.existing.unwrap_or_default().to_string()
+            } else {
+                input.buf.to_string()
+            };
+            self.active_cell = Some(ActiveCell {
+                key: input.key.to_string(),
+                locale: input.locale.to_string(),
+                live_text: input.buf.to_string(),
+                clean_text,
+                original_before: input.existing.map(ToOwned::to_owned),
+                ime_composing: input.ime_composing,
+            });
+        }
+
+        if let Some(cell) = self.active_cell.as_mut() {
+            if cell.key == input.key && cell.locale == input.locale {
+                if input.changed || input.has_focus || input.ime_composing {
+                    cell.live_text.clear();
+                    cell.live_text.push_str(input.buf);
+                }
+                cell.ime_composing = input.ime_composing;
+                if !input.ime_composing && !input.ime_cancelled_on_blur {
+                    cell.clean_text.clear();
+                    cell.clean_text.push_str(input.buf);
+                }
+            }
+        }
+
+        let should_finalize_matching = self.is_active(input.key, input.locale)
+            && !input.ime_composing
+            && (input.lost_focus || (input.changed && !input.has_focus));
+
+        if should_finalize_matching {
+            if let Some(cell) = self.active_cell.take() {
+                if let Some(cmd) = Self::finalize_cell(cell, input.ime_cancelled_on_blur) {
+                    flushed_cmd = Some(cmd);
+                }
+            }
+        }
+
+        flushed_cmd
+    }
+}
+
 /// UI state for the multilingual i18n table panel.
 #[derive(Debug, Default)]
 pub struct I18nPanelState {
@@ -14,6 +141,7 @@ pub struct I18nPanelState {
     new_locale: String,
     new_key: String,
     plural_sample_n: u64,
+    tracker: CellEditTracker,
 }
 
 impl I18nPanelState {
@@ -178,7 +306,7 @@ impl I18nPanelState {
             locales.len()
         ));
 
-        let mut pending_edit: Option<EditorCommand> = None;
+        let mut pending_edits: Vec<EditorCommand> = Vec::new();
 
         let mut builder = TableBuilder::new(ui)
             .striped(true)
@@ -230,42 +358,262 @@ impl I18nPanelState {
                     for loc in &locales {
                         let is_rtl = I18nDoc::direction_for(loc) == Direction::Rtl;
                         let existing = ws.i18n().get(&item.key, loc).map(ToOwned::to_owned);
-                        let mut buf = existing.clone().unwrap_or_default();
+                        let mut buf = self.tracker.buffer_for(&item.key, loc, existing.as_deref());
                         row.col(|ui| {
-                            let resp = if is_rtl {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut buf)
-                                            .desired_width(ui.available_width()),
-                                    )
-                                })
-                                .inner
-                            } else {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut buf)
-                                        .desired_width(ui.available_width()),
-                                )
-                            };
-                            if resp.changed() {
-                                let after = if buf.is_empty() { None } else { Some(buf) };
-                                pending_edit = Some(EditorCommand::EditI18nCell {
-                                    key: item.key.clone(),
-                                    locale: loc.clone(),
-                                    before: existing,
-                                    after,
-                                });
+                            let edit = crate::rtl_text::rtl_singleline_edit(
+                                ui,
+                                &mut buf,
+                                is_rtl,
+                                ui.available_width(),
+                            );
+                            if let Some(cmd) = self.tracker.process_cell(CellFrameInput {
+                                key: &item.key,
+                                locale: loc,
+                                existing: existing.as_deref(),
+                                buf: &buf,
+                                gained_focus: edit.response.gained_focus(),
+                                has_focus: edit.response.has_focus(),
+                                changed: edit.response.changed(),
+                                lost_focus: edit.response.lost_focus(),
+                                ime_composing: edit.ime_composing,
+                                ime_cancelled_on_blur: edit.ime_cancelled_on_blur,
+                            }) {
+                                pending_edits.push(cmd);
                             }
                         });
                     }
                 });
             });
 
-        if let Some(cmd) = pending_edit {
+        for cmd in pending_edits {
             if ws.execute(cmd).is_ok() {
                 changed = true;
             }
         }
 
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_cell_a_to_b_preserves_a_edit_regardless_of_iteration_order() {
+        // Order 1: Cell B is visited BEFORE Cell A on the switch frame (the bug case where
+        // naive active_cell overwrote A and then A's lost_focus took B).
+        let mut tracker = CellEditTracker::default();
+
+        // Frame 1: Focus and edit Cell A ("line.2", "ar").
+        let edited_a = "\u{0633}\u{0644}\u{0627}\u{0645}";
+        assert!(tracker
+            .process_cell(CellFrameInput {
+                key: "line.2",
+                locale: "ar",
+                existing: Some("\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}"),
+                buf: edited_a,
+                gained_focus: true,
+                has_focus: true,
+                changed: true,
+                lost_focus: false,
+                ime_composing: false,
+                ime_cancelled_on_blur: false,
+            })
+            .is_none());
+
+        // Frame 2: User clicks Cell B ("line.1", "ar"), which iterates BEFORE Cell A.
+        let cmd_from_b = tracker.process_cell(CellFrameInput {
+            key: "line.1",
+            locale: "ar",
+            existing: Some("orig_b"),
+            buf: "orig_b",
+            gained_focus: true,
+            has_focus: true,
+            changed: false,
+            lost_focus: false,
+            ime_composing: false,
+            ime_cancelled_on_blur: false,
+        });
+        assert!(
+            matches!(
+                cmd_from_b,
+                Some(EditorCommand::EditI18nCell {
+                    ref key,
+                    ref locale,
+                    after: Some(ref after),
+                    ..
+                }) if key == "line.2" && locale == "ar" && after == edited_a
+            ),
+            "switching to B must flush and preserve A's pending edit, got {cmd_from_b:?}"
+        );
+
+        // Later on Frame 2: Cell A sees lost_focus — must NOT clobber Cell B's active session.
+        let cmd_from_a = tracker.process_cell(CellFrameInput {
+            key: "line.2",
+            locale: "ar",
+            existing: Some("\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}"),
+            buf: "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}",
+            gained_focus: false,
+            has_focus: false,
+            changed: false,
+            lost_focus: true,
+            ime_composing: false,
+            ime_cancelled_on_blur: false,
+        });
+        assert!(cmd_from_a.is_none());
+        assert!(
+            tracker.is_active("line.1", "ar"),
+            "Cell B must remain active after Cell A's lost_focus fires"
+        );
+    }
+
+    #[test]
+    fn switching_cell_a_to_b_top_to_bottom_commits_a_and_activates_b() {
+        let mut tracker = CellEditTracker::default();
+        assert!(tracker
+            .process_cell(CellFrameInput {
+                key: "line.1",
+                locale: "en",
+                existing: Some("old"),
+                buf: "new_a",
+                gained_focus: true,
+                has_focus: true,
+                changed: true,
+                lost_focus: false,
+                ime_composing: false,
+                ime_cancelled_on_blur: false,
+            })
+            .is_none());
+
+        // Frame 2: Cell A loses focus first, then Cell B gains focus.
+        let cmd_a = tracker.process_cell(CellFrameInput {
+            key: "line.1",
+            locale: "en",
+            existing: Some("old"),
+            buf: "new_a",
+            gained_focus: false,
+            has_focus: false,
+            changed: false,
+            lost_focus: true,
+            ime_composing: false,
+            ime_cancelled_on_blur: false,
+        });
+        assert!(matches!(
+            cmd_a,
+            Some(EditorCommand::EditI18nCell {
+                ref key,
+                after: Some(ref after),
+                ..
+            }) if key == "line.1" && after == "new_a"
+        ));
+
+        let cmd_b = tracker.process_cell(CellFrameInput {
+            key: "line.2",
+            locale: "en",
+            existing: Some("b_orig"),
+            buf: "b_orig",
+            gained_focus: true,
+            has_focus: true,
+            changed: false,
+            lost_focus: false,
+            ime_composing: false,
+            ime_cancelled_on_blur: false,
+        });
+        assert!(cmd_b.is_none());
+        assert!(tracker.is_active("line.2", "en"));
+    }
+
+    #[test]
+    fn ime_preedit_never_commits_on_focus_loss_and_commits_after_real_commit() {
+        let mut tracker = CellEditTracker::default();
+
+        // Frame 1: Cell gains focus with active IME preedit.
+        assert!(tracker
+            .process_cell(CellFrameInput {
+                key: "k1",
+                locale: "ja",
+                existing: Some("base"),
+                buf: "baseka",
+                gained_focus: true,
+                has_focus: true,
+                changed: true,
+                lost_focus: false,
+                ime_composing: true,
+                ime_cancelled_on_blur: false,
+            })
+            .is_none());
+
+        // Frame 2: Focus lost while preedit was still uncommitted -> must NOT commit "baseka".
+        let blur_cmd = tracker.process_cell(CellFrameInput {
+            key: "k1",
+            locale: "ja",
+            existing: Some("base"),
+            buf: "baseka",
+            gained_focus: false,
+            has_focus: false,
+            changed: false,
+            lost_focus: true,
+            ime_composing: false,
+            ime_cancelled_on_blur: true,
+        });
+        assert!(
+            blur_cmd.is_none(),
+            "uncommitted IME preedit must never be committed on focus loss"
+        );
+
+        // Now test real IME commit followed by focus loss.
+        assert!(tracker
+            .process_cell(CellFrameInput {
+                key: "k1",
+                locale: "ja",
+                existing: Some("base"),
+                buf: "baseka",
+                gained_focus: true,
+                has_focus: true,
+                changed: true,
+                lost_focus: false,
+                ime_composing: true,
+                ime_cancelled_on_blur: false,
+            })
+            .is_none());
+
+        // Frame N: IME commits final text while still focused.
+        assert!(tracker
+            .process_cell(CellFrameInput {
+                key: "k1",
+                locale: "ja",
+                existing: Some("base"),
+                buf: "base\u{304b}",
+                gained_focus: false,
+                has_focus: true,
+                changed: true,
+                lost_focus: false,
+                ime_composing: false,
+                ime_cancelled_on_blur: false,
+            })
+            .is_none());
+
+        // Frame N+1: User blurs cell -> commits final committed text.
+        let final_cmd = tracker.process_cell(CellFrameInput {
+            key: "k1",
+            locale: "ja",
+            existing: Some("base"),
+            buf: "base\u{304b}",
+            gained_focus: false,
+            has_focus: false,
+            changed: false,
+            lost_focus: true,
+            ime_composing: false,
+            ime_cancelled_on_blur: false,
+        });
+        assert!(matches!(
+            final_cmd,
+            Some(EditorCommand::EditI18nCell {
+                ref key,
+                after: Some(ref after),
+                ..
+            }) if key == "k1" && after == "base\u{304b}"
+        ));
     }
 }

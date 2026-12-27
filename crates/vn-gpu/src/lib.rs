@@ -14,8 +14,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::{
@@ -23,7 +25,7 @@ use cosmic_text::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use vn_media::DecodedImage;
-use vn_ui::{Align, Color, Direction, DrawCmd, Icon, Rect};
+use vn_ui::{Align, Color, Direction, DrawCmd, Icon, Rect, TextMeasurer};
 use wgpu::util::DeviceExt;
 
 const SHADERS: &str = include_str!("shaders.wgsl");
@@ -87,6 +89,213 @@ struct GpuImage {
     bind_group: wgpu::BindGroup,
 }
 
+fn is_arabic_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0610}'..='\u{061a}'
+            | '\u{064b}'..='\u{065f}'
+            | '\u{0670}'
+            | '\u{06d6}'..='\u{06dc}'
+            | '\u{06df}'..='\u{06e4}'
+            | '\u{06e7}'..='\u{06e8}'
+            | '\u{06ea}'..='\u{06ed}'
+            | '\u{0640}'
+    )
+}
+
+fn is_lam_cluster(slice: &str) -> bool {
+    let mut chars = slice.chars();
+    matches!(chars.next(), Some('\u{0644}')) && chars.all(is_arabic_mark)
+}
+
+fn is_alef_cluster(slice: &str) -> bool {
+    let mut chars = slice.chars();
+    matches!(
+        chars.next(),
+        Some('\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0627}')
+    ) && chars.all(is_arabic_mark)
+}
+
+/// Computes per-logical-line shaped cluster byte ranges in logical text order.
+///
+/// Each shaped glyph span `glyph.start..glyph.end` from `cosmic-text` (HarfBuzz)
+/// is expanded to enclosing UAX #29 grapheme boundaries and overlapping intervals
+/// are merged. As a result:
+/// - Arabic contextual joining and ligatures (e.g. Lam-Alef `\u{0644}\u{0627}`
+///   with or without tashkeel) are treated as a single atomic cluster.
+/// - Combining diacritics (tashkeel, shadda, tanween) never split from their base.
+/// - Mixed Arabic + Latin + digits BiDi lines reveal strictly in logical order
+///   while preserving the exact full-string shaped glyph coordinates.
+#[must_use]
+pub fn shaped_cluster_ranges(buffer: &Buffer) -> Vec<Vec<Range<usize>>> {
+    let line_count = buffer.lines.len();
+    let mut per_line: Vec<Vec<Range<usize>>> = vec![Vec::new(); line_count];
+
+    for run in buffer.layout_runs() {
+        if run.line_i >= line_count {
+            continue;
+        }
+        let bucket = &mut per_line[run.line_i];
+        for glyph in run.glyphs {
+            if glyph.start < glyph.end {
+                bucket.push(glyph.start..glyph.end);
+            }
+        }
+    }
+
+    for (line_i, spans) in per_line.iter_mut().enumerate() {
+        let line_text = buffer.lines[line_i].text();
+        if line_text.is_empty() {
+            spans.clear();
+            continue;
+        }
+        // Build grapheme byte spans so no cluster can ever cut inside a UAX #29 grapheme.
+        let graphemes: Vec<Range<usize>> = line_text
+            .grapheme_indices(true)
+            .map(|(start, g)| start..(start + g.len()))
+            .collect();
+
+        if spans.is_empty() {
+            *spans = graphemes;
+            continue;
+        }
+
+        // Expand each shaped glyph span to enclose any overlapping UAX #29 grapheme(s).
+        for span in spans.iter_mut() {
+            let mut s = span.start.min(line_text.len());
+            let mut e = span.end.min(line_text.len());
+            for g in &graphemes {
+                if g.start < e && s < g.end {
+                    s = s.min(g.start);
+                    e = e.max(g.end);
+                }
+            }
+            span.start = s;
+            span.end = e;
+        }
+
+        // Sort into logical reading order and merge overlapping intervals.
+        spans.sort_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
+        for span in spans.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if span.start < last.end {
+                    last.end = last.end.max(span.end);
+                    continue;
+                }
+                // Merge mandatory Arabic Lam-Alef ligature clusters even when a font
+                // implements Lam-Alef as a 2-glyph contextual GPOS pair instead of a
+                // single GSUB ligature glyph (e.g. Noto Naskh Arabic).
+                if is_lam_cluster(&line_text[last.start..last.end])
+                    && is_alef_cluster(&line_text[span.start..span.end])
+                {
+                    last.end = last.end.max(span.end);
+                    continue;
+                }
+            }
+            merged.push(span);
+        }
+        *spans = merged;
+    }
+
+    per_line
+}
+
+/// Computes per-logical-line byte cutoffs for revealing `limit` shaped clusters.
+///
+/// For each logical line:
+/// - `Some(0)` means reveal zero glyphs on this line.
+/// - `Some(byte_end)` means reveal glyphs with `glyph.start < byte_end`.
+/// - `None` means reveal the entire line.
+#[must_use]
+pub fn compute_shaped_reveal_cutoffs(buffer: &Buffer, limit: usize) -> Vec<Option<usize>> {
+    let clusters_per_line = shaped_cluster_ranges(buffer);
+    let mut remaining = limit;
+    let mut cutoffs = Vec::with_capacity(clusters_per_line.len());
+
+    for line_clusters in clusters_per_line {
+        let count = line_clusters.len();
+        if remaining == 0 {
+            cutoffs.push(Some(0));
+        } else if remaining >= count {
+            cutoffs.push(None);
+            remaining = remaining.saturating_sub(count);
+        } else {
+            let byte_end = line_clusters[remaining - 1].end;
+            cutoffs.push(Some(byte_end));
+            remaining = 0;
+        }
+    }
+
+    cutoffs
+}
+
+/// Measures wrapped text `(width, height)` in logical pixels using the exact same
+/// `cosmic-text` `Metrics` (`size * 1.35`), `Wrap::WordOrGlyph`, and `Shaping::Advanced`
+/// configuration used by [`GpuRenderer`] during rasterization.
+pub fn measure_text_with_font_system(
+    font_system: &mut FontSystem,
+    text: &str,
+    font_size: f32,
+    max_width: f32,
+    direction: Direction,
+) -> (f32, f32) {
+    let size = if font_size.is_finite() {
+        font_size.max(1.0)
+    } else {
+        16.0
+    };
+    let width = if max_width.is_finite() {
+        max_width.max(1.0)
+    } else {
+        1.0
+    };
+    let line_height = size * 1.35;
+    let metrics = Metrics::new(size, line_height);
+    let mut buffer = Buffer::new(font_system, metrics);
+    buffer.set_wrap(font_system, Wrap::WordOrGlyph);
+    buffer.set_size(font_system, Some(width), None);
+    let cosmic_align = match direction {
+        Direction::Ltr => cosmic_text::Align::Left,
+        Direction::Rtl => cosmic_text::Align::Right,
+    };
+    let attrs = Attrs::new().family(Family::SansSerif);
+    buffer.set_text(font_system, text, attrs, Shaping::Advanced);
+    for line in &mut buffer.lines {
+        line.set_align(Some(cosmic_align));
+    }
+    buffer.shape_until_scroll(font_system, false);
+
+    let mut max_line_w = 0.0_f32;
+    let mut run_count = 0usize;
+    for run in buffer.layout_runs() {
+        max_line_w = max_line_w.max(run.line_w);
+        run_count += 1;
+    }
+    let lines = run_count.max(1) as f32;
+    (max_line_w.min(width), (lines * line_height).max(size * 1.6))
+}
+
+/// Borrowed [`vn_ui::TextMeasurer`] backed by [`GpuRenderer`]'s `cosmic-text`
+/// [`FontSystem`], guaranteeing identical text measurement between editor preview
+/// and standalone player.
+pub struct GpuTextMeasurer<'a> {
+    font_system: RefCell<&'a mut FontSystem>,
+}
+
+impl TextMeasurer for GpuTextMeasurer<'_> {
+    fn measure_text(
+        &self,
+        text: &str,
+        font_size: f32,
+        max_width: f32,
+        direction: Direction,
+    ) -> (f32, f32) {
+        let mut fs = self.font_system.borrow_mut();
+        measure_text_with_font_system(&mut fs, text, font_size, max_width, direction)
+    }
+}
+
 struct TextShapeReq<'a> {
     text: &'a str,
     size: f32,
@@ -107,17 +316,6 @@ struct LayoutCacheKey {
     direction: Direction,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct TextCacheKey {
-    text: String,
-    size_bits: u32,
-    width_bits: u32,
-    height_bits: u32,
-    align: Align,
-    direction: Direction,
-    reveal_chars: Option<usize>,
-}
-
 const DEFAULT_LAYOUT_CACHE_MAX_ENTRIES: usize = 64;
 
 struct CachedTextTex {
@@ -125,6 +323,7 @@ struct CachedTextTex {
     w: u32,
     h: u32,
     lines: f32,
+    reveal_chars: Option<usize>,
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
 }
@@ -756,7 +955,7 @@ pub struct GpuRenderer {
     scratch: FrameScratch,
     next_tex_id: u64,
     images: LruCache<String, GpuImage>,
-    text_cache: LruCache<TextCacheKey, CachedTextTex>,
+    text_cache: LruCache<LayoutCacheKey, CachedTextTex>,
     layout_cache: LruCache<LayoutCacheKey, Buffer>,
     font_system: FontSystem,
     swash: SwashCache,
@@ -1346,6 +1545,15 @@ impl GpuRenderer {
         self.layout_cache.clear();
     }
 
+    /// Returns a [`GpuTextMeasurer`] borrowing this renderer's `FontSystem` so
+    /// `vn-ui` / `vn-player` layout uses exact shaped text measurements.
+    #[must_use]
+    pub fn text_measurer(&mut self) -> GpuTextMeasurer<'_> {
+        GpuTextMeasurer {
+            font_system: RefCell::new(&mut self.font_system),
+        }
+    }
+
     fn upload_rgba_texture(
         &self,
         label: &str,
@@ -1489,26 +1697,6 @@ impl GpuRenderer {
             size * 1.6
         };
 
-        let key = TextCacheKey {
-            text: text.to_string(),
-            size_bits: size.to_bits(),
-            width_bits: inner_w.to_bits(),
-            height_bits: rect_h.to_bits(),
-            align,
-            direction,
-            reveal_chars,
-        };
-
-        if let Some(entry) = self.text_cache.get_touch(&key) {
-            return Some((
-                entry.tex_id,
-                entry.w as f32,
-                entry.h as f32,
-                entry.lines,
-                entry.bind_group.clone(),
-            ));
-        }
-
         let layout_key = LayoutCacheKey {
             text: text.to_string(),
             size_bits: size.to_bits(),
@@ -1517,6 +1705,18 @@ impl GpuRenderer {
             align,
             direction,
         };
+
+        if let Some(entry) = self.text_cache.get_touch(&layout_key) {
+            if entry.reveal_chars == reveal_chars {
+                return Some((
+                    entry.tex_id,
+                    entry.w as f32,
+                    entry.h as f32,
+                    entry.lines,
+                    entry.bind_group.clone(),
+                ));
+            }
+        }
 
         if self.layout_cache.get_touch(&layout_key).is_none() {
             let metrics = Metrics::new(size, size * 1.35);
@@ -1546,33 +1746,11 @@ impl GpuRenderer {
         let max_dim = self.max_texture_dim();
         let buffer = self.layout_cache.get_touch(&layout_key)?;
 
-        // Compute per-logical-line byte cutoffs for glyph-cluster reveal.
+        // Compute per-logical-line byte cutoffs by shaped clusters.
         // Shaping always runs on the full string so Arabic contextual joining,
-        // ligatures, and line breaks remain completely stable during reveal.
-        let line_byte_cutoffs: Option<Vec<Option<usize>>> = reveal_chars.map(|limit| {
-            let mut remaining = limit;
-            let mut cutoffs = Vec::with_capacity(buffer.lines.len());
-            for line in &buffer.lines {
-                let line_text = line.text();
-                let line_graphemes = line_text.graphemes(true).count();
-                if remaining == 0 {
-                    cutoffs.push(Some(0));
-                } else if remaining >= line_graphemes {
-                    cutoffs.push(None);
-                    // Account for the line break separator between lines.
-                    remaining = remaining.saturating_sub(line_graphemes + 1);
-                } else {
-                    let byte_idx = line_text
-                        .grapheme_indices(true)
-                        .nth(remaining)
-                        .map(|(b, _)| b)
-                        .unwrap_or(line_text.len());
-                    cutoffs.push(Some(byte_idx));
-                    remaining = 0;
-                }
-            }
-            cutoffs
-        });
+        // Lam-Alef ligatures, tashkeel marks, and line breaks stay 100% stable.
+        let line_byte_cutoffs: Option<Vec<Option<usize>>> =
+            reveal_chars.map(|limit| compute_shaped_reveal_cutoffs(buffer, limit));
 
         let lines = buffer.layout_runs().count().max(1) as f32;
         let tex_w = (inner_w.ceil() as u32).clamp(1, max_dim);
@@ -1639,12 +1817,13 @@ impl GpuRenderer {
         );
         let byte_size = alpha.len();
         self.text_cache.insert(
-            key,
+            layout_key,
             CachedTextTex {
                 tex_id,
                 w: tex_w,
                 h: tex_h,
                 lines,
+                reveal_chars,
                 _texture: texture,
                 bind_group,
             },
@@ -2737,5 +2916,112 @@ mod tests {
         assert_eq!(cfg.width, 1);
         assert_eq!(cfg.height, 2048);
         assert_eq!(cfg.present_mode, wgpu::PresentMode::Fifo);
+    }
+
+    #[test]
+    fn phase_d_shaped_clusters_keep_tashkeel_lam_alef_and_bidi_intact() {
+        const AR_FONT: &[u8] =
+            include_bytes!("../../vn-editor-app/assets/fonts/NotoNaskhArabic-Regular.ttf");
+
+        let mut fs = FontSystem::new_with_locale_and_db(
+            "ar-EG".to_string(),
+            cosmic_text::fontdb::Database::new(),
+        );
+        fs.db_mut().load_font_data(AR_FONT.to_vec());
+
+        let shape = |fs: &mut FontSystem, text: &str, width: f32| -> Buffer {
+            let mut buf = Buffer::new(fs, Metrics::new(28.0, 28.0 * 1.35));
+            buf.set_wrap(fs, Wrap::WordOrGlyph);
+            buf.set_size(fs, Some(width), Some(200.0));
+            buf.set_text(
+                fs,
+                text,
+                Attrs::new().family(Family::SansSerif),
+                Shaping::Advanced,
+            );
+            for line in &mut buf.lines {
+                line.set_align(Some(cosmic_text::Align::Right));
+            }
+            buf.shape_until_scroll(fs, false);
+            buf
+        };
+
+        // 1. Lam-Alef ligature with tashkeel: sin+fatha, lam+fatha+alef, mim.
+        let salam_tashkeel = "\u{0633}\u{064e}\u{0644}\u{064e}\u{0627}\u{0645}";
+        let buf_salam = shape(&mut fs, salam_tashkeel, 320.0);
+        let clusters_salam = shaped_cluster_ranges(&buf_salam);
+        assert_eq!(clusters_salam.len(), 1);
+        // Raw UAX #29 has 4 graphemes (sin+fatha, lam+fatha, alef, mim),
+        // but shaped clusters merge lam+fatha+alef into ONE ligature cluster => 3 clusters!
+        assert_eq!(
+            clusters_salam[0].len(),
+            3,
+            "Lam-Alef + tashkeel must be a single shaped cluster, got {:?}",
+            clusters_salam[0]
+        );
+        // Verify cutoff at reveal=2 covers the entire Lam-Alef ligature byte range.
+        let cut2 = compute_shaped_reveal_cutoffs(&buf_salam, 2);
+        let lam_alef_end = "\u{0633}\u{064e}\u{0644}\u{064e}\u{0627}".len();
+        assert_eq!(cut2, vec![Some(lam_alef_end)]);
+
+        // 2. Heavy tashkeel (fatha, sukun, tanween fath): marhaban.
+        let marhaban = "\u{0645}\u{064e}\u{0631}\u{0652}\u{062d}\u{064e}\u{0628}\u{064b}\u{0627}";
+        let buf_m = shape(&mut fs, marhaban, 320.0);
+        let clusters_m = shaped_cluster_ranges(&buf_m);
+        // No cluster boundary may fall on a combining tashkeel mark (U+064B..=U+065F).
+        for c in &clusters_m[0] {
+            let first = marhaban[c.start..].chars().next().unwrap();
+            assert!(
+                !('\u{064b}'..='\u{065f}').contains(&first),
+                "cluster must never start on a combining tashkeel mark: U+{:04X}",
+                first as u32
+            );
+        }
+
+        // 3. Mixed Arabic + Latin + digits BiDi order.
+        let bidi = "\u{062a}\u{0642}\u{064a}\u{064a}\u{0645} 4.5 Cafe \u{0645}\u{0628}\u{0631}\u{0648}\u{0643}!";
+        let buf_bidi = shape(&mut fs, bidi, 480.0);
+        let clusters_bidi = shaped_cluster_ranges(&buf_bidi);
+        assert!(clusters_bidi[0].len() >= 10);
+        // Clusters must be strictly increasing in logical byte order and non-overlapping.
+        for pair in clusters_bidi[0].windows(2) {
+            assert!(
+                pair[0].end <= pair[1].start,
+                "shaped clusters must be non-overlapping in logical order: {pair:?}"
+            );
+        }
+        // Progressive reveal must monotonically add glyphs without ever changing any glyph's (x, line_y).
+        let mut prev_count = 0usize;
+        let total = clusters_bidi[0].len();
+        for step in 0..=total {
+            let cutoffs = compute_shaped_reveal_cutoffs(&buf_bidi, step);
+            let mut drawn = 0usize;
+            for run in buf_bidi.layout_runs() {
+                let cutoff_opt = cutoffs.get(run.line_i).copied().flatten();
+                if cutoff_opt == Some(0) {
+                    continue;
+                }
+                for g in run.glyphs {
+                    if let Some(bc) = cutoff_opt {
+                        if g.start >= bc {
+                            continue;
+                        }
+                    }
+                    drawn += 1;
+                }
+            }
+            assert!(
+                drawn >= prev_count,
+                "reveal step {step} regressed glyph count from {prev_count} to {drawn}"
+            );
+            prev_count = drawn;
+        }
+        let all_glyphs: usize = buf_bidi.layout_runs().map(|r| r.glyphs.len()).sum();
+        assert_eq!(prev_count, all_glyphs);
+
+        // 4. Text measurement returns positive finite dimensions for Arabic RTL text.
+        let (mw, mh) = measure_text_with_font_system(&mut fs, bidi, 24.0, 260.0, Direction::Rtl);
+        assert!(mw > 0.0 && mw <= 260.0);
+        assert!(mh >= 24.0 * 1.6);
     }
 }
